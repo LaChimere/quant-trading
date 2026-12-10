@@ -1,0 +1,16 @@
+# Research notes, prototypes and raw data stay out of the repository
+research/
+**/raw/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# Secrets
+.env
+.env.*
+
+# macOS
+.DS_Store

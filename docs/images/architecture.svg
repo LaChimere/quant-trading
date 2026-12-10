@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Architecture: our code decides what to hold and reads IB&#39;s records through ib_async; NautilusTrader only submits orders</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="960" height="560" fill="#ffffff"/>
+
+  <!-- Our code -->
+  <rect x="20" y="20" width="920" height="150" rx="10" fill="#eef4fb" stroke="#7a9cc6"/>
+  <text x="36" y="44" font-size="14" font-weight="600" fill="#2b4a72">Our code</text>
+
+  <g font-size="13" fill="#222" text-anchor="middle">
+    <rect x="40" y="60" width="190" height="80" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="135" y="88" font-weight="600">Price download</text>
+    <text x="135" y="107">ib_async: ADJUSTED_LAST</text>
+    <text x="135" y="124">and TRADES bars</text>
+
+    <rect x="270" y="60" width="190" height="80" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="365" y="88" font-weight="600">Signals and</text>
+    <text x="365" y="105" font-weight="600">target positions</text>
+    <text x="365" y="124">also called by the backtest</text>
+
+    <rect x="500" y="60" width="190" height="80" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="595" y="88" font-weight="600">Orders and</text>
+    <text x="595" y="105" font-weight="600">pre-trade checks</text>
+    <text x="595" y="124">owner approves on the CLI</text>
+
+    <rect x="730" y="60" width="190" height="80" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="825" y="88" font-weight="600">Ledger and recovery</text>
+    <text x="825" y="107">SQLite; IB records read</text>
+    <text x="825" y="124">through ib_async; reports</text>
+  </g>
+
+  <g stroke="#444" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <line x1="230" y1="100" x2="268" y2="100"/>
+    <line x1="460" y1="100" x2="498" y2="100"/>
+    <line x1="690" y1="100" x2="728" y2="100"/>
+  </g>
+
+  <!-- Parquet store -->
+  <g font-size="13" fill="#222" text-anchor="middle">
+    <path d="M65,225 v55 a55,12 0 0 0 110,0 v-55" fill="#fff8e6" stroke="#444"/>
+    <ellipse cx="120" cy="225" rx="55" ry="12" fill="#fff8e6" stroke="#444"/>
+    <text x="120" y="258" font-weight="600">Parquet price</text>
+    <text x="120" y="275" font-weight="600">snapshots</text>
+  </g>
+  <line x1="120" y1="140" x2="120" y2="211" stroke="#444" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Nautilus and gateway -->
+  <g font-size="13" fill="#222" text-anchor="middle">
+    <rect x="500" y="210" width="190" height="70" rx="6" fill="#f3eefb" stroke="#444"/>
+    <text x="595" y="235" font-weight="600">NautilusTrader node</text>
+    <text x="595" y="253">one per batch</text>
+    <text x="595" y="270">submits orders, then exits</text>
+
+    <rect x="500" y="320" width="190" height="60" rx="6" fill="#f3eefb" stroke="#444"/>
+    <text x="595" y="345" font-weight="600">IB Gateway</text>
+    <text x="595" y="364">paper and live sessions</text>
+  </g>
+  <g stroke="#444" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <line x1="595" y1="140" x2="595" y2="208"/>
+    <line x1="595" y1="280" x2="595" y2="318"/>
+  </g>
+
+  <!-- IBKR -->
+  <rect x="20" y="420" width="920" height="120" rx="10" fill="#f4f4f4" stroke="#999"/>
+  <text x="36" y="444" font-size="14" font-weight="600" fill="#444">IBKR</text>
+  <g font-size="13" fill="#222" text-anchor="middle">
+    <rect x="40" y="455" width="200" height="60" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="140" y="480" font-weight="600">Historical daily bars</text>
+    <text x="140" y="499">ADJUSTED_LAST, TRADES</text>
+
+    <rect x="420" y="455" width="160" height="60" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="500" y="480" font-weight="600">Paper account</text>
+    <text x="500" y="499">first</text>
+
+    <rect x="610" y="455" width="160" height="60" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="690" y="480" font-weight="600">Live account</text>
+    <text x="690" y="499">after paper passes</text>
+
+    <rect x="790" y="455" width="130" height="60" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="855" y="480" font-weight="600">Flex reports</text>
+    <text x="855" y="499">executions</text>
+  </g>
+  <g stroke="#444" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <line x1="560" y1="380" x2="505" y2="448"/>
+    <line x1="630" y1="380" x2="685" y2="448"/>
+  </g>
+  <line x1="215" y1="455" x2="215" y2="142" stroke="#444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="855" y1="455" x2="855" y2="142" stroke="#444" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="865" y="300" font-size="12" fill="#444">fills older</text>
+  <text x="865" y="315" font-size="12" fill="#444">than a day</text>
+  <line x1="770" y1="140" x2="692" y2="335" stroke="#444" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="742" y="250" font-size="12" fill="#444">ib_async</text>
+</svg>

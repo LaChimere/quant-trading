@@ -1,0 +1,318 @@
+# Personal quant signal system: MVP design
+
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Nothing is implemented yet.
+> Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
+
+## How to read this document
+
+- Evidence levels:
+  - **a**: our own experiment, run from the research prototypes or the review's scripts.
+  - **b**: a primary source, such as official docs, source code pinned to a commit, or an exchange or regulator publication.
+  - **c**: a secondary source or an inference.
+- IBKR is the company and its apps. IB means its trading systems and API.
+- D1 to D17 are design decisions (section 5). O1 to O7 are the review questions (section 8.2).
+- "Research note N" and paths under `research/prototypes/` refer to the research notes, experiment scripts and results that preceded this design. They are kept in the owner's research archive, not in this repository.
+
+## 1. Goals and scope
+
+| Item | Scope |
+|---|---|
+| What | A personal system that computes signals and target positions for US ETFs, turns them into orders and places them at Interactive Brokers (IBKR). Pre-tax |
+| Instruments | US ETFs, not leveraged or inverse. Options come after the MVP, standalone or on top of ETF holdings; the first option phase is covered calls, cash-secured puts, protective puts and collars |
+| Frequency | Daily, weekly or monthly, chosen per strategy. No intraday or high-frequency trading |
+| Objectives | Excess return, risk-adjusted return and drawdown control, compared side by side; none chosen in advance |
+| Benchmarks | SPY and QQQ buy-and-hold with dividends reinvested, two separate lines for every strategy |
+| Broker | IBKR first; Schwab may come later |
+| MVP | ETFs only, one plumbing strategy, on the IBKR paper account and then the live account (D1, D15) |
+| Owner's location | Varies; the owner may be in any time zone. All times here are US Eastern (ET), and no step may need the owner at a fixed ET time (O1) |
+
+## 2. Constraints
+
+- **Out-of-sample lock.** Research reads only data dated 2020-12-31 or earlier (owner, 2026-11-29; dates in `research/prototypes/periods.json`). Raw data is downloaded in full. The lock covers research and strategy selection, not the operating pipeline (O5):
+  - Research code reads prices only through one loader that cuts the data off at the lock date, with a test of the cutoff. Reading later rows needs the owner's approval and an explicit loader argument. The loader is built before strategy research; the MVP does not use it.
+  - The operating pipeline reads current prices without asking, because it does not choose or tune strategies.
+  - Paper and live results are not evidence for choosing or tuning a strategy, and batch reports show no performance statistics over the locked period.
+- **Keep research light.** No heavy installs and no data purchases without the owner's agreement.
+- **Accounts and keys.** The owner registers all accounts. Keys reach the code only through environment variables or a git-ignored `.env`. Before an experiment that needs an account, key or paid trial, list what it needs and what it costs. The assistant does not log in to the brokerage or place orders. The owner runs anything that needs the login, including the tests in section 9.
+- **Schwab.** No automated access to Schwab websites (owner's rule). Schwab's developer portal terms also forbid it.
+- **No self-built trading engine.** Use an existing framework with at least 10,000 GitHub stars.
+
+## 3. Architecture
+
+![Architecture: our code computes targets, orders and the ledger and reads IB's records through ib_async; a NautilusTrader node submits orders through IB Gateway](images/architecture.svg)
+
+- Orders = target positions − (current positions + open orders). IB is the record. Positions and open orders are read from IB, and the ledger is checked against IB.
+- Each batch is bound to one IB account id, and a run stops if the connected account differs. Every read from IB is filtered by that account id. A login with several accounts returns all of them (ib_async `positions()` without an account; b).
+- We set each order's `client_order_id` to the batch id plus a sequence number, in ASCII and without `:`. Nautilus writes it into IB's `orderRef` and drops text after the last `:` when reading back ([R4]).
+- Backtests call the same target and order functions as live trading. Only the order type differs, because Nautilus backtests reject auction orders (D7).
+
+## 4. One rebalance
+
+![One rebalance: steps a to g in one run, then step h in a later run after the fill session](images/rebalance.svg)
+
+![Weekly timeline in ET: the submit window, resting orders, the opening auction and the later settlement run](images/timeline.svg)
+
+- **Timing (O1).** Steps a to g are one run, started any time between the evaluation day's close and the fill session's submit cutoff. Step h is any later run. The run does not stay connected until the fill. As the timeline shows, the wait would cross IB Gateway's daily restart and, over a weekend, the Sunday token expiry that needs a manual login (research note 18).
+- **Condition and fallback (D5).** Paper tests must show that orders survive the disconnect, the daily restart and a Gateway logout, and that a later run can read their fills (section 9). If not, the run sends a plain day order during the regular session and stays connected until it is final. This fallback needs the owner at the computer between 09:30 and 16:00 ET, which relaxes the rule in section 1. Its fill price then differs from the auction price the backtests assume, by an amount not yet measured.
+- **One run per account at a time.** A run holds the account's run lock, an operating-system file lock, from start to exit, and writes its process id into the lock file. The operating system releases the lock when the process ends, even after a crash. Without it, two runs started minutes apart can both send the same order (a, state model, 2026-12-08).
+
+### 4.1 Order states and recovery
+
+![Order states: solid arrows are seen by the submitting run, dashed arrows are set by recovery from IB's record](images/order-states.svg)
+
+- **Only IB's order record makes a state final.** The exception is `denied`, which Nautilus sets before the order leaves the process. The IB adapter denies orders only before sending them (`execution/commands.rs` lines 138 to 194; b). Nautilus emits the same `OrderRejected` and `OrderCanceled` events for its own reconciliation and for IB's `Inactive` status, without an IB error code ([R6]). Such an event moves the order to `submit_unknown`, and recovery settles it. Keep Nautilus's default of retaining unresolved orders.
+- **Cancel requests are recorded before sending.** This separates `cancelled` from `expired`. A manual cancel in IBKR's apps needs no record; such an order ends `expired`.
+- **IB ids.** On acknowledgment the ledger stores the client id and the venue order id that Nautilus reports. It is `PERM-<permId>` when IB has assigned a `permId`, and IB's `orderId` otherwise (`execution/parse.rs` lines 482 to 488; b). Recovery fills in whichever id is missing from the raw lists. Each fill is stored with its execution id.
+- **Batches.**
+  - A batch is `prepared`, then `approved` or `rejected`, then `sent` once its orders are `planned`. It is `closed` when every order is final (`filled`, `cancelled`, `expired` or `denied`) and no reconciliation difference is open.
+  - A batch is `skipped` if the cutoff passes before sending. It is `stopped` if the run stops before any order is `planned`, for example after a recompute difference, the kill switch or a node that fails to start. A rerun before the cutoff prepares and approves a new batch.
+  - Recovery marks as `stopped` any `prepared` or `approved` batch without `planned` orders whose run has ended, for example after SIGKILL.
+- **Recovery runs first in every run** (step a), for the connected account, through ib_async rather than Nautilus:
+  - Open orders come from the raw `reqAllOpenOrders` list, classified by each order's IB status. ib_async counts `Inactive` as done, so its `openTrades()`, `openOrders()` and `isDone()` hide orders that IB still holds (`order.py` line 395, `ib.py` lines 1058 to 1076; b). Recovery and the kill switch do not use them.
+  - API executions cover the current day only, and IB lists completed orders for a limited time ([R7]; research note 18).
+  - Older fills come from the Flex query, a Flex Trade Confirmation query. It carries Order Reference but holds trades only, not order status (research note 18). Each account has its own query and token. The query's period is set in IBKR's Client Portal and must cover the longest expected gap between runs. The period is also kept in configuration, because ib_async's Flex download takes only a token and a query id (`flexreport.py` lines 116 to 120; b).
+  - Fills from all sources are merged by execution id. IB sends a correction as the same execution again, under an execution id that differs only after the final period. The same execution has the same `permId`, account, contract, side, shares and cumulative quantity. Recovery keeps only the highest revision. ib_async keeps both and counts both in `Trade.filled()` (`wrapper.py` lines 490 to 503 and 1346 to 1370; research note 15), so recovery does not use that sum.
+  - The first matching row decides:
+
+  | IB evidence | New state |
+  |---|---|
+  | Listed in open orders, any status including `Inactive` | `submitted` or `partially_filled`. Normal before the fill session; the run stops. After the fill session the owner uses the single-order cancel (section 4.4) |
+  | Not open, and the next row does not apply yet | `submit_unknown`; the run stops |
+  | Not open, and either IB's completed orders show it cancelled before its fill session, or its time in force has ended and a source covers the fill session | `filled` if the merged fills equal the order quantity; else `cancelled` if a cancel was recorded; else `expired`. Each carries the merged quantity, zero if none |
+
+  A source covers the fill session when it holds all of the session's fills:
+  - The API, while IB still lists the completed order and its executions add up to the order's filled quantity. This usually holds on the session day.
+  - The Flex query, when the session date lies inside the report's period (`fromDate` to `toDate`) and the report was generated on a later day (`whenGenerated`). This usually holds from the next day. These report attributes are inferred (c) and tested in section 9.
+
+  Merged fills above the order quantity go to owner resolution. A MOO order's time in force ends with its opening auction.
+- **Owner resolution.** When IB evidence cannot settle an order, the owner records an order-resolution event with the state, quantity and evidence. Three cases need it:
+  - an unresolved order older than the configured Flex period;
+  - Flex data without Order Reference, which is possible on paper (section 9);
+  - more than one `permId` under one `orderRef`. The Nautilus adapter treats such IB orders as distinct (`execution/incarnations.rs`; b). The resolution names both IB orders, and an adjustment event explains any extra shares.
+- **Never resent.** An order whose run crashed before sending ends `expired` once its time in force ends. Its approval has expired too, so the rebalance waits for the next evaluation day. Shortfalls from unfilled or part-filled orders are not chased. The next run's order formula covers them.
+- **One unfinished batch per account.** No new batch starts on an account with an order in `planned`, `submitted`, `partially_filled` or `submit_unknown`, or with an open reconciliation difference. Paper and live do not block each other.
+- **Reconciliation** runs per account when a run closes a batch, and compares:
+  - positions derived from the ledger with IB's positions;
+  - for a batch closed from API data, its fills with the Flex trades at the next run, in quantity and price.
+
+  The program has its own account (O3), so every position and order there should be in the ledger. Adjustment events count in every comparison. A difference stops new batches until the owner records an adjustment event that explains it, such as a manual trade or a split. The first run records opening positions the same way. Cash is read from IB for the checks and is not reconciled, with one exception: negative cash at IB is a difference. It clears only when IB's cash is zero or more again, after the owner deposits cash and records the deposit as an adjustment event.
+- **Drill.** Crash a run once before sending and once after, then rerun. The drill passes when no order was sent twice, each order reaches the state the table gives, and no new batch starts before then.
+
+### 4.2 Pre-trade checks and recompute
+
+- **Checks,** with limits in versioned configuration:
+  - the instrument is on the program's list;
+  - every target is zero or more, and no sell is larger than the position IB reports, so the program never sells short;
+  - order value is under the per-order cap, except a sell that takes a position to zero, and the order count is under a cap;
+  - the order is at least the minimum trade size, except a sell that takes a position to zero;
+  - projected cash after the batch, with a cash buffer, is not negative.
+
+  A failing order is left out and listed as blocked in the approval report (D10). The projected cash is computed without the blocked orders.
+- **Per-order cap.** One value in versioned configuration, for buys and partial sells. Each batch's node gets it as `max_notional_per_order`, raised to the value of that batch's largest full exit if that is higher, because Nautilus applies the limit to sells too.
+- **IBKR's precautionary limit** on order value is one value in versioned configuration, first set to the capital times a margin above one, and IBKR's setting is kept equal to it. It is the outer limit for every order, full exits included. The per-order cap must not exceed it, and the owner reviews both when the capital changes. A full exit worth more than the limit is listed as blocked in the approval report instead of being sent. The owner then raises the limit in IBKR's settings and in configuration, or sells in IBKR's apps and records an adjustment event. This limit holds only while the Gateway's "bypass order precautions for API orders" setting is off (section 6).
+- **Capital** for share counts is a configured amount; its size is open (section 8.3). With its own account (O3), the program could size from the account's value instead. That choice is made with the capital size.
+- **Fixed at approval:** targets, prices used for share counts, capital. **Re-read at step f through ib_async:** account id, positions, open orders, cash. The checks rerun, and the same order function recomputes the orders. Any difference in instrument, side, quantity or order type stops the batch. The comparison uses the ledger's approved orders, because Nautilus reads IB's MOC and LOC orders back as plain market and limit orders ([R4]).
+- **Send order.** Sells before buys. Any outcome other than IB's acknowledgment, such as a denial or a rejection, stops further sends.
+- **Cash.** Nautilus registers IB accounts as margin accounts with no margin requirement for equities, so it never refuses a buy for lack of cash (IB adapter `factories.rs` line 184, `model/src/instruments/equity.rs`; b). The projected-cash check above is the only one.
+- **Manual target (O7).** An explicit command-line argument replaces the rule's target with the owner's, on paper or live. The batch is marked as manual in the ledger and the approval report. Its buys are held to a separate low cap and must meet the minimum trade size. Its sells are not held to that low cap. A manual run may start between any session's close and the next cutoff, with that close as its evaluation day. It is never combined with an approval-skipping run.
+
+### 4.3 Approval expiry
+
+An approval is valid for one named session and only until its submit cutoff. The node starts, connects and loads its prices first. The cutoff is then checked before the orders are written as `planned`, with a margin for sending, and again inside the node before each order is sent. An order not sent by the cutoff stays `planned` and ends `expired`, and the rebalance is skipped (O6). The cutoff is configured conservatively until the cutoff test in section 9. There is no forced delay before approving (owner, 2026-12-08).
+
+### 4.4 Kill switch and single-order cancel
+
+- **Kill switch.** A flag per account in the ledger, checked before every submit. Setting it runs an ib_async tool, separate from Nautilus:
+  1. If a run holds the account's run lock, the tool sends SIGTERM to the process id in the lock file, then SIGKILL after a short timeout. Before each signal it checks that the lock is still held, so a reused process id is never signalled. The tool then holds the run lock until the tool finishes.
+  2. It reads the raw open-order list for the account. It cancels every program order, meaning one whose `orderRef` carries a program batch id, in any IB status. Each cancel is recorded first and sent with the client id in IB's open-order record.
+  3. It reads the list again and cancels any program order that has appeared. It stops when two reads, at least the acknowledgment timeout apart, show no program order working, or when a time limit passes. An order sent just before the kill can take that long to appear. A cancel counts only when IB's list no longer shows the order.
+  4. It reports the result. If an order is still working, or any order of the account is still `planned` or `submit_unknown`, it says it cannot confirm, and the owner uses the manual fallback.
+- **Clearing** is a separate command. It waits for the account's run lock. It then checks that no program order is open on that account and that recovery has nothing unresolved, and records the clearing with the owner's reason.
+- **Single-order cancel** uses the same tool for one named order without setting the flag. It waits for the run lock instead of ending a run.
+- **Limits.** The kill switch needs IB Gateway logged in, and between runs nothing reacts by itself. MOO orders cannot be cancelled after the exchange cutoff, for example 09:29 ET on NYSE Arca (research note 18). That IB lets the tool cancel orders placed under the same client id by an earlier process is inferred (c) and tested in section 9.
+- **Manual fallback.** Cancel in IBKR Mobile or Client Portal with a second username. A login with the Gateway's username can stop the Gateway from reconnecting (research note 15).
+- **Drill.** Start with no order of the account left `planned`, then set the flag. The drill passes when IB shows no program order working, the next run sends nothing, and the first run after clearing proceeds.
+
+### 4.5 Nautilus node
+
+- **Lifetime.** One node per batch, started at step g inside the run's process, with no persisted cache. Ending the run's process therefore ends the node. The run gives it the approved orders, the cutoff and the account id, and loads the latest bar from the snapshot as its price. The run writes each acknowledgment to the ledger as it arrives. It stops once every order is acknowledged or a timeout passes. Under D5's fallback it stays until the orders are final. A run that loses its connection stops, and recovery settles its orders.
+- **No resubmission.** IB Gateway's setting `maintainAndResubmitOrdersOnReconnect` is turned off. It resends orders after a reconnect, which could send an order after the run has given up on it (research note 15).
+- **Startup.** Startup reconciliation only queries IB. It does not cancel, modify or submit orders (`crates/live/src/execution/manager.rs`; b). Our code never reads Nautilus's positions or cash.
+- **Submitting strategy.** One small strategy in the node submits the approved orders with their `client_order_id`s, in the send order of section 4.2. Before each order it checks the cutoff and the kill switch flag, and it waits for `OrderAccepted` before sending the next. Any other outcome stops the sending.
+- **No market exit on stop.** The strategy's `manage_stop` stays off, which is Nautilus's default. When on, stopping a strategy cancels its orders and closes its positions, which would cancel the resting MOO orders (`crates/trading/src/strategy/config.rs`; b).
+- **Client id.** All steps use one client id, one connection at a time, because the adapter cancels or modifies only orders of its own client id ([R7]). The client id must not be a multiple of 1000 (`execution/core.rs` line 482; b). IB refuses an order id at or below one the same client id used before (error 103). After a long gap with no open order, the adapter may start below that id (Nautilus `docs/integrations/interactive_brokers.md` lines 34 to 41; b). IB then rejects the order; it does not duplicate it. Section 9 tests this. If it happens, the owner configures a new client id, and the ledger keeps the client id per order.
+- **Price for market orders.** Nautilus's risk engine refuses a market order without a cached quote, trade or bar ([R8]), so the node loads a price for each instrument before submitting. The risk engine is not bypassed, which would also turn off `max_notional_per_order` ([R8]).
+
+### 4.6 Data
+
+![Price data checks: download, basic checks, snapshot comparison, dividend steps, yfinance cross-check, store](images/data-checks.svg)
+
+- **Series.** IB's daily `TRADES` bars are adjusted for splits but not for dividends, and IB has no fully unadjusted type ([R2]; research note 01). `ADJUSTED_LAST` is adjusted for both and anchored to the download date ([R2]). Signals and backtests use `ADJUSTED_LAST`. Share counts use the latest `TRADES` close.
+- **Snapshots.** IB rewrites both series after a split and `ADJUSTED_LAST` after every dividend. Each download is therefore a full-history snapshot, named by download time and content hash. It becomes the current series, and the previous snapshot is kept. Appending to an older series would add a false jump at each ex-dividend date. Snapshots are written to a temporary file and renamed, because paper and live runs may download at the same time. Each batch and backtest records its snapshot.
+- **Checks** run in step b as the diagram shows, and a failure stops the run. Two cases go to the approval report instead:
+  - yfinance cannot be reached. The report carries a warning (O4).
+  - `TRADES` was rescaled and yfinance could not confirm a split. The owner must confirm the split before approving.
+
+  A rescale of `ADJUSTED_LAST` must be explained by that split or by a new dividend step. The snapshot comparison skips bars that may not have been final when the previous snapshot was taken.
+- **yfinance** runs with `auto_adjust=False` and `repair=False`. Its defaults return dividend-adjusted or repaired closes (research note 12). By default it does not retry or back off on HTTP 429, so failed requests are expected. The owner accepts that automated use conflicts with Yahoo's terms for this low-volume check (D8).
+- **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6).
+- **Cash.** Buys are sized at the evaluation close and fill later, so a cash buffer is kept. A Nautilus prototype used 0.5% without measuring the need (a, `research/prototypes/04-backtest-engines/nautilus/toy_nautilus.py`).
+
+## 5. Decisions
+
+| ID | Topic | Decision | Date | Rejected |
+|---|---|---|---|---|
+| D1 | MVP endpoint and host | Paper first, then live; the owner approves every batch. Unattended trading after the MVP. Runs on this Mac or an always-on home machine, no macOS-only dependencies. Weekly manual login with 2FA is acceptable | 2026-12-06, rev. 12-08 | none |
+| D2 | Layering | Target positions are the seam (section 3) | 2026-12-06 | Framework does everything; target function inside a framework strategy; self-written submitter; one strategy across frameworks |
+| D3 | Framework | NautilusTrader 2.x submits orders. Under D5, our recovery reads fills through ib_async | 2026-12-06, rev. 12-08 | LEAN |
+| D4 | Modes | The program always submits. Manual mode: after the owner approves each batch. Automatic mode: approval skipped by rule; not in the MVP | 2026-12-08 | Owner submits a TWS basket CSV |
+| D5 | One batch | Recover, prepare, approve, recompute, submit, wait for acknowledgment, disconnect; a later run settles (section 4). Conditional on the paper tests; fallback is an in-session day order | 2026-12-06, rev. 12-08 | Staying connected until the fill; approve and submit as separate steps; a process running across days |
+| D6 | Control rollout | Tiers in section 6 | 2026-12-06, rev. 12-08 | none |
+| D7 | Backtest | Nautilus backtest with our target and order functions. Adjusted prices stand in for dividends. The wrapper swaps auction orders for market orders and feeds each daily bar as flat open and close points. It holds an opening-auction order until the next open point, and a closing-auction order until the next close point. Built for strategy research, not the MVP. Accepted only if it reproduces research note 10's results within a few bp a year and parameter sweeps finish within a time the owner sets. Otherwise the alternatives in O2 are reconsidered | 2026-12-07, rev. 12-08 | Self-written backtest ledger; vectorbt; bt |
+| D8 | Price data | IB for history and live signals through our ib_async script (`ADJUSTED_LAST`, `TRADES`); yfinance as an automatic cross-check only (O4) | 2026-12-07 | Tiingo; paid data; yfinance as a source |
+| D9 | Fill timing | Signals from the evaluation day's close. Next-day open (MOO/LOO) and close (MOC/LOC) both supported; each strategy picks one by backtest | 2026-12-07 | Fill at the signal day's close (deferred) |
+| D10 | Approval | On the command line, with a Markdown approval report per batch: holdings, targets, orders, blocked orders, decision | 2026-12-07 | Local web page; phone message |
+| D11 | Notifications | None in the MVP; the command line, logs and reports | 2026-12-07 | Email or push (before automatic live) |
+| D12 | Trigger | The owner runs the command | 2026-12-07 | cron or launchd (before automatic live) |
+| D13 | Storage | SQLite ledger; Parquet price files; a Nautilus catalog copy only for backtests, rewritten from the snapshots | 2026-12-07 | QuestDB |
+| D14 | MVP strategy | SPY 210-day moving average: hold SPY above it, else cash. Weekly; MOO at the next open (O1). Plumbing only, not a recommendation | 2026-12-07 | none |
+| D15 | Done criteria | Section 7 | 2026-12-07, rev. 12-08 | none |
+| D16 | Account type | The program's live account is a margin account. A sell's proceeds can then pay for a buy in the same batch (c). The pre-trade checks (section 4.2) keep planned cash from going negative and forbid short sales, so the program does not plan to borrow. An opening gap larger than the cash buffer can still leave a small debit, which reconciliation reports | 2026-12-09 | Cash account |
+| D17 | Language | Python for all of our code, on Python 3.15. NautilusTrader 2.x supports Python 3.13 to 3.15 (b, Nautilus `README.md`), and ib_async 3.x supports 3.11 to 3.15 (b, ib_async `README.md`). If another dependency has no 3.15 build when the environment is set up, the project falls back to 3.14, then 3.13 | 2026-12-09 | Python with the Nautilus strategy in Rust; all Rust, which would mean writing our own IB client |
+
+### Evidence
+
+- **D2.** pysystemtrade, LEAN (`PortfolioTarget`), QuantRocket Moonshot and qlib all compute orders from targets at execution time (b). Lumibot's unified order API emulates some order types only while the program runs. StrateQueue had a position desync (#31), and its signals agreed across engines only 61% to 82% of the time (#15) (b). Moonshot and Nautilus put strategy or batch ids in IB's `orderRef`. Research note 20.
+- **D3.** Among 10,000+ star repositories that trade live at IBKR, only Nautilus and LEAN fit (research note 19). Nautilus supports MOO, MOC, LOO and LOC, writes `orderRef`, and has per-order value caps. It cannot cancel orders placed outside it ([R7]). LEAN does not write `orderRef` (#255), ignores TWS fills (#264) and can lose fills in a disconnect (#249). Its IB module sends machine and user details for a licence check (research note 18). Nautilus 2.0 was at rc10 with eight open IB issues. Recheck both before the first live run.
+- **D7.** Nautilus does not book equity dividends in backtests (c09af0c; b). Its matching engine rejects at-the-open and at-the-close orders ([R5]). Without a latency model, a market order sent while bar N is processed fills at bar N's close, at the same timestamp (`crates/backtest/src/engine.rs` lines 1069 to 1083, `exchange.rs` lines 1001 to 1006; b). Splitting bars alone therefore fills at the signal day's close, so the wrapper holds each order. A fixed latency fails across weekends and holidays (a, model, 2026-12-08). The wrapper has not run in Nautilus (c). A self-written engine matched bt within 2.3 bp a year (a, research note 04); the owner rejected it as reinventing the wheel.
+- **D8.** The Nautilus IB adapter requests only `TRADES` bars, because `AdjustedLast` is not wired ([R1]). `ADJUSTED_LAST` needs an empty end date and is "up to now" ([R2]). IB has no delisted securities, so IB-only backtests have survivorship bias. IB's pacing limit is 60 requests per 10 minutes ([R3]). yfinance is not used as a source for three reasons: Yahoo's terms §2(d)(ix) forbid automated collection, it has no delisted ETFs, and it does not back off on HTTP 429 (research notes 01 and 12). ib_async 3.0.0 (2026-12-02) needs IB Gateway 10.51 or later, and 2.x is unsupported after December 2026 (b).
+- **D9 and D14.** SPY 210-day rule, 1993-12-02 to 2020-12-31, 5 bp one-way cost (a, research note 10):
+
+  | Evaluation | Order days per year | Cost drag (pp/yr) | Sharpe, next open | Sharpe, next close | Return, close minus open (pp/yr) |
+  |---|---|---|---|---|---|
+  | Daily | 6.58 | 0.36 | 0.52 | 0.59 | +0.95 |
+  | Weekly | 3.33 | 0.18 | 0.51 | 0.50 | −0.03 |
+  | Monthly | 1.18 | 0.07 | 0.65 | 0.67 | +0.22 |
+
+  No Sharpe difference is significant (Jobson–Korkie, p ≥ 0.09 in every comparison). For the monthly rule, the choice of day within the month moved Sharpe between 0.46 and 0.69 (a, research note 17). One slow signal does not rank frequencies for other strategies.
+- **D13.** DuckDB can query the Parquet files later without migration. QuestDB is an always-on server, which is heavy for a few thousand bars. In the Nautilus catalog, adjusted and `TRADES` bars share one bar type, and overlapping writes fail ([R9]).
+
+## 6. Control rollout
+
+| Done before | Controls |
+|---|---|
+| First paper run | The automated tests of section 11, layers 1 to 3; disconnect and fill read-back tests (section 9), with D5's fallback if either fails; IBKR precautionary settings on the paper account, with the bypass setting off; IB Gateway 10.51 or later; the Flex query; data checks; versioned limits; minimum trade size and cash buffer; approval expiry and a conservative cutoff; the run lock; Gateway's resubmit-on-reconnect setting off; dedup id in `orderRef` and IB ids in the ledger; order states, recovery, reconciliation and adjustment events; account binding and filtering; kill switch with clearing and single-order cancel; recompute before submit |
+| First live run | IBKR precautionary settings, with the Gateway's "bypass order precautions for API orders" setting off and recorded in configuration; dividend reinvestment off in the program's account; a written manual cancel procedure; recheck of Nautilus 2.0 status and IB issues; the program's own account opened as a margin account (O3, D16) and funded; capital size decided (section 8.3) |
+| Strategy research | The research loader and its cutoff test (section 2); the backtest wrapper and its acceptance check (D7) |
+| Automatic live run | Change records and staged rollout; an override procedure; the automatic approval rule |
+
+## 7. MVP done criteria
+
+1. **Paper.** One buy and one sell, each approved and closed by a later run. One submit-unknown drill and one kill-switch drill with clearing (sections 4.1 and 4.4). A shorter moving average or a manual target may force the sell.
+2. **Live.** After step 1 and the "first live run" tier. At least one buy, approved, submitted by the program, read back and reconciled. If the rule says cash at go-live, the owner sets a small manual target at or above the minimum trade size (O7). The next regular run sells it, which also tests a live sell. This buy can be the small live order that the cutoff test in section 9 needs.
+
+After both pass, D14's rule is replaced by researched strategies.
+
+## 8. Deferred and open items
+
+### 8.1 Before automatic live trading
+
+- The automatic approval rule, and how the owner is reached when a batch falls outside it.
+- Scheduling, notifications and remote approval.
+- The last tier of section 6.
+
+### 8.2 Review questions (all decided 2026-12-08)
+
+| ID | Decision | Main alternatives considered |
+|---|---|---|
+| O1 | Submit after approval and disconnect; the MVP uses MOO (section 4, D5) | Stay connected with the owner present before the session; separate approve and submit steps; MOC, LOO, LOC; a day order (kept as D5's fallback) |
+| O2 | Translate auction orders in the backtest wrapper, built for strategy research and checked against prototype results (D7) | Share only the target function and compute fills outside Nautilus (common for daily strategies, first fallback); wait for upstream support; another framework |
+| O3 | The program trades in its own IBKR account | Same account with an instrument list and a capital cap; same account with the owner avoiding the program's instruments |
+| O4 | Automatic yfinance cross-check every run; unreachable only warns (section 4.6) | Manual check; another free source; no outside source |
+| O5 | The lock covers research only, enforced by the loader (section 2) | The rule without a loader; asking before every run |
+| O6 | A missed rebalance is skipped | Run late on the missed signal; re-evaluate on the latest close |
+| O7 | A manual target with limits for the live buy when the rule says cash (sections 4.2 and 7) | Wait for the signal to turn |
+
+### 8.3 Other open decisions for the owner
+
+- **Maximum drawdown.** Fix the measure first. In our data, daily drawdowns are 1.5 to 4.4 pp deeper than month-end ones (a, `research/prototypes/decision-drawdowns/`). QQQ's figure depends on whether 2000 to 2002 is included.
+- **Capital size.** Needed before the first live run. It sets the per-order cap and the buy size. Whole-share rounding error grows with price divided by capital, and options need 100 shares per contract.
+- **Option level.** The IBKR option permission level, needed before the options phase. The account type is decided (D16).
+
+### 8.4 Extending the design
+
+Built in now, to avoid a later migration:
+- `strategy_id` on targets. The order formula nets strategies into one order per instrument, so a `strategy_id` on fills could not record who got which shares (a, 2026-12-08). A second strategy therefore brings an allocation table (fill, strategy, quantity); the MVP's fills backfill it with one row each.
+- Instruments by IB contract id. Each fill keeps its own contract id and a link to its order, because combo orders fill per leg (Nautilus `execution/spreads.rs`; b).
+- Order type, time in force and limit price per order.
+- Adjustment events as a general type with a source (owner or IB record) and an evidence reference, so option assignments and expiries can later be recorded from IB's records.
+
+Decided later:
+- **Several strategies in one account:** the allocation rule, and two strategies that want different fill timings for one instrument. Nautilus lets only one strategy claim an instrument's external orders in a netting account (`docs/concepts/execution/reconciliation.md`; b).
+- **Options:** limit orders with repricing, combo orders (Nautilus issues #5619, #5620), assignments and expiries, and a separate data source for option prices and unadjusted ETF prices with cash dividends. Research notes 02, 06, 09, 13 and 16.
+- **Schwab:** Nautilus has no Schwab adapter (research note 19), so Schwab needs a new decision under D2 and D3.
+
+## 9. Tests on the owner's account
+
+These need a brokerage login, so the owner runs them.
+
+| Test | Affects | Before |
+|---|---|---|
+| MOO orders sent after the previous close, including on a weekend, survive the API disconnect, the Gateway's restart and a logout | D5 | First paper run |
+| A fill at least four days old is read through the Flex query, matched by Order Reference or IB order id; the report's period and generation attributes; how Flex shows a corrected trade; whether a fill has the same execution id in the API and in Flex; whether the Flex service accepts a date range per request | Recovery | First paper run |
+| The paper account's Flex carries Order Reference | Recovery on paper | First paper run |
+| The paper account accepts and fills MOO orders. If not, the owner decides what paper runs use, and MOO is first tested by the small live order | Paper runs | First paper run |
+| The node gets a price for MOO orders from the free or delayed feed | Section 4.5 | First paper run |
+| How long IB lists completed orders; node startup with ETF positions across Gateway restarts; a submit after a gap longer than that (error 103; Nautilus #5277, #5428, #5598) | Sections 4.1 and 4.5 | First paper run |
+| With the bypass setting off, an order beyond the precautionary settings is rejected or held `Inactive`, and appears in ib_async's raw open-order list | Sections 4.1 and 4.2 | First paper run |
+| The kill-switch tool cancels with the same client id after the node exits, after a Gateway restart and after a new login | Section 4.4 | First paper run |
+| When the evaluation day's bar is final, and what a download before the next open returns | Earliest run time; section 4.6 | First paper run |
+| The date `ADJUSTED_LAST` is anchored to, and how both series change on a later download | Snapshots | First paper run |
+| The free market-data feed is enough for daily history; the paper login needs 2FA or not | Data subscription; paper operation | First paper run |
+| MOO submit and cancel cutoffs. Paper accounts do not run real auctions, so this needs IBKR support or a small live order (research note 18) | The cutoff (4.3); kill switch limits | Refined after the first live order |
+| A second account under the same login, and which paper account belongs to it | O3; account filtering | First live run |
+| An IBKR Mobile login with the Gateway's username disturbs the Gateway | Manual cancel | First live run |
+| An open auction order across a split; the same tests for MOC, LOO and LOC | Section 4.2; D9 | When first needed |
+| Earliest SPY daily bar; 30 years in one request | Backtest depth; download pacing | Strategy research |
+
+## 10. Known and accepted risks
+
+- **Survivorship bias.** IB has no delisted ETFs ([R3]).
+- **Adjusted prices are approximate.** Nautilus backtests book no dividends, and reproducibility depends on kept snapshots. Deriving dividends from the `ADJUSTED_LAST` to `TRADES` ratio is an inference (c).
+- **Pre-lock price levels in later snapshots.** They carry later dividends and splits (a, synthetic test, 2026-12-08). Returns are unaffected, so research uses returns, not levels.
+- **A pre-release framework places live orders** (Nautilus 2.x; D3, D4).
+- **The program can trade the live account.** Approval, the recompute and IBKR's precautionary settings limit the loss from a program error.
+- **Nothing watches resting orders.** The kill switch cannot act after auction cutoffs or while IB Gateway is logged out (section 4.4).
+- **Framework switch cost is unproven.** D2 confines Nautilus to submission, but no documented case shows a cheap switch (c).
+
+## 11. Verification
+
+Each layer passes before the next starts. Layers 1 to 3 need no brokerage login and run automatically on every change.
+
+| Layer | Covers | How | Run by |
+|---|---|---|---|
+| 1. Unit tests | The order formula, pre-trade checks, signal, calendar, ledger states, the recovery table, fill merging, data checks, the run lock and approval expiry | Synthetic data and hand-written IB records | Automated |
+| 2. Simulated end-to-end | A whole rebalance, steps a to h, started from the command line as a real process | A simulated IB stands in for ib_async and for the Nautilus node, behind the two interfaces our code uses to read IB and to submit orders. It keeps positions, orders, fills and cash in a file, so its state outlives the run's process. Scenarios end the run at chosen points and start it again | Automated |
+| 3. Replay of IB records | Parsing and recovery against IB's real formats | API and Flex responses saved by the section 9 scripts, with account ids removed | Automated |
+| 4. Account tests | The assumptions marked (c) | Section 9, on the paper account | Owner |
+| 5. Paper run | The whole pipeline with IB Gateway and Nautilus | Section 7, step 1 | Owner |
+| 6. First live order | Behaviour on the live account | Section 7, step 2 | Owner |
+
+- **Layer 2 scenarios.** A buy and a sell, each closed by a later run. The crash drill of section 4.1 and the kill-switch drill of section 4.4. A passed cutoff, a recompute difference, a partial fill, an expired order, a corrected fill and a reconciliation difference.
+- **Rules checked in every scenario.** No order is sent twice. No order is sent without a valid approval. No sale exceeds the position. No batch is left unable to close. The ledger agrees with the simulated IB.
+- **Limit.** The simulated IB encodes our reading of IB's behaviour. Layer 2 therefore tests our code and not ib_async, the Nautilus node or IB Gateway. When a layer 3 or layer 4 result contradicts the simulation, the simulation is corrected first.
+
+## Sources
+
+Local clones: NautilusTrader develop at c09af0c (and v2.0.0rc10 where noted); ib_async at 3c2bfa4. Accessed 2026-12-07 and 2026-12-08. Paths without a repository name are in the Nautilus IB adapter (`crates/adapters/interactive_brokers/src/`) or in ib_async (`ib_async/`).
+
+- [R1] Nautilus `data/convert.rs` lines 246 to 256 (`price_type_to_ib_what_to_show`).
+- [R2] IBKR TWS API, Historical Bar Data: https://interactivebrokers.github.io/tws-api/historical_bars.html (accessed 2026-12-07).
+- [R3] IBKR TWS API, Historical Data Limitations: https://interactivebrokers.github.io/tws-api/historical_limitations.html (accessed 2026-12-07).
+- [R4] Nautilus `execution/commands.rs` line 182 (`orderRef` from `client_order_id`); `execution/parse.rs` lines 490 to 499 (text after the last `:` dropped); `common/enums/order.rs` lines 336 and 475 (MOC read back as market, AUC as DAY).
+- [R5] Nautilus `crates/execution/src/matching_engine/mod.rs` lines 4435 to 4476 (at-the-open and at-the-close rejected, also in rc10); `docs/concepts/backtesting/bar-execution.md` lines 112 to 152 (no next-bar-open fill mode).
+- [R6] Nautilus `docs/concepts/execution/policies.md` lines 258 to 271 and 291; `execution/updates.rs` line 1141 and lines 1826 to 1846 (`Inactive` to `OrderRejected` or `OrderCanceled`); `crates/model/src/events/order/rejected.rs` (no venue error code).
+- [R7] Nautilus `execution/core.rs` lines 3079 to 3110 and `docs/integrations/interactive_brokers.md` lines 30 to 40 and 249 to 257 (own client id only; one client id per process; completed orders listed for a limited time).
+- [R8] Nautilus `crates/risk/src/engine/mod.rs` lines 585 (`bypass`), 1622 to 1660 (market order price) and 2336 to 2375 (denied without a price).
+- [R9] Nautilus `crates/model/src/enums.rs` lines 2039 to 2056; `crates/persistence/src/backend/parquet/catalog/write.rs` lines 155 to 164 and 255 to 264.
+- Research notes 01 to 20, with their own sources, and the experiment scripts and results under `research/prototypes/`. Both are kept outside this repository.

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 740" width="760" height="740" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>One rebalance: recover, prepare, approve, submit and disconnect in one run; settle in a later run</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="760" height="740" fill="#ffffff"/>
+
+  <g font-size="13" fill="#222" text-anchor="middle">
+    <rect x="40" y="20" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="380" y="44" font-weight="600">a. Take the run lock and recover earlier orders from IB</text>
+    <text x="380" y="64">stop if any order is unresolved or a reconciliation difference is open</text>
+    <rect x="40" y="100" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="380" y="124" font-weight="600">b. Download prices and run the data checks</text>
+    <text x="380" y="144">stop if a check fails; an unreachable yfinance only adds a warning</text>
+    <rect x="40" y="180" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="380" y="204" font-weight="600">c. Compute signals and target positions</text>
+    <text x="380" y="224">from the evaluation day&#39;s adjusted close</text>
+    <rect x="40" y="260" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="380" y="284" font-weight="600">d. Compute orders and run pre-trade checks</text>
+    <text x="380" y="304">positions and open orders read from IB; share counts from the TRADES close</text>
+    <rect x="40" y="340" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="380" y="364" font-weight="600">e. Owner approves on the command line</text>
+    <text x="380" y="384">Markdown report written</text>
+    <rect x="40" y="456" width="680" height="58" rx="6" fill="#f3eefb" stroke="#444"/>
+    <text x="380" y="480" font-weight="600">f. Re-read the account through ib_async and recompute</text>
+    <text x="380" y="500">stop if the orders differ from the approved ones</text>
+    <rect x="40" y="536" width="680" height="58" rx="6" fill="#f3eefb" stroke="#444"/>
+    <text x="380" y="560" font-weight="600">g. Start Nautilus, check the cutoff, write orders as planned, submit sells first</text>
+    <text x="380" y="580">wait for IB&#39;s acknowledgment, disconnect; the orders rest at IB</text>
+    <rect x="40" y="650" width="680" height="58" rx="6" fill="#fff8e6" stroke="#444"/>
+    <text x="380" y="674" font-weight="600">h. A later run reads the results from IB, reconciles and closes the batch</text>
+    <text x="380" y="694">fills from the API or the Flex query; IB&#39;s record decides each order</text>
+  </g>
+  <g stroke="#444" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <line x1="380" y1="78" x2="380" y2="98"/>
+    <line x1="380" y1="158" x2="380" y2="178"/>
+    <line x1="380" y1="238" x2="380" y2="258"/>
+    <line x1="380" y1="318" x2="380" y2="338"/>
+    <line x1="380" y1="398" x2="380" y2="454"/>
+    <line x1="380" y1="514" x2="380" y2="534"/>
+    <line x1="380" y1="594" x2="380" y2="648" stroke-dasharray="6 4"/>
+  </g>
+  <text x="392" y="431" font-size="12" fill="#444">same run, right after approval</text>
+  <text x="392" y="626" font-size="12" fill="#444">later run, any time after the fill session</text>
+</svg>

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Price data checks: download, basic checks, snapshot comparison, dividend steps, yfinance cross-check, store</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+    <marker id="arrowr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a33"/>
+    </marker>
+  </defs>
+  <rect width="960" height="300" fill="#ffffff"/>
+  <text x="20" y="34" font-size="14" font-weight="600" fill="#222">Price data checks in step b</text>
+  <g font-size="11" fill="#222" text-anchor="middle">
+    <rect x="20" y="60" width="140" height="125" rx="6" fill="#eef4fb" stroke="#444"/>
+    <text x="90" y="82" font-size="12" font-weight="600">1. Download</text>
+    <text x="90" y="104">ADJUSTED_LAST and</text>
+    <text x="90" y="119">TRADES from IB,</text>
+    <text x="90" y="134">regular hours only;</text>
+    <text x="90" y="149">no bars after the</text>
+    <text x="90" y="164">evaluation day</text>
+    <rect x="178" y="60" width="140" height="125" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="248" y="82" font-size="12" font-weight="600">2. Basic checks</text>
+    <text x="248" y="104">latest bar is the</text>
+    <text x="248" y="119">evaluation day;</text>
+    <text x="248" y="134">no missing sessions;</text>
+    <text x="248" y="149">no large unexplained</text>
+    <text x="248" y="164">jumps</text>
+    <rect x="336" y="60" width="140" height="125" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="406" y="82" font-size="12" font-weight="600">3. Last snapshot</text>
+    <text x="406" y="104">same except a uniform</text>
+    <text x="406" y="119">rescaling; a TRADES</text>
+    <text x="406" y="134">rescale is a split and</text>
+    <text x="406" y="149">needs yfinance or the</text>
+    <text x="406" y="164">owner to confirm it</text>
+    <rect x="494" y="60" width="140" height="125" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="564" y="82" font-size="12" font-weight="600">4. Dividend steps</text>
+    <text x="564" y="104">each step in the ratio</text>
+    <text x="564" y="119">of ADJUSTED_LAST to</text>
+    <text x="564" y="134">TRADES is listed with</text>
+    <text x="564" y="149">its implied yield,</text>
+    <text x="564" y="164">which must be plausible</text>
+    <rect x="652" y="60" width="140" height="125" rx="6" fill="#ffffff" stroke="#444"/>
+    <text x="722" y="82" font-size="12" font-weight="600">5. yfinance check</text>
+    <text x="722" y="104">closes and dividend</text>
+    <text x="722" y="119">dates; called with</text>
+    <text x="722" y="134">auto_adjust=False</text>
+    <text x="722" y="149">and repair=False</text>
+    <rect x="810" y="60" width="140" height="125" rx="6" fill="#e9f6ec" stroke="#444"/>
+    <text x="880" y="82" font-size="12" font-weight="600">6. Store snapshot</text>
+    <text x="880" y="104">full history, named</text>
+    <text x="880" y="119">by time and hash; it</text>
+    <text x="880" y="134">becomes current, older</text>
+    <text x="880" y="149">ones are kept</text>
+  </g>
+  <g stroke="#444" stroke-width="1.5" fill="none" marker-end="url(#arrow)">
+    <line x1="160" y1="122" x2="176" y2="122"/>
+    <line x1="318" y1="122" x2="334" y2="122"/>
+    <line x1="476" y1="122" x2="492" y2="122"/>
+    <line x1="634" y1="122" x2="650" y2="122"/>
+    <line x1="792" y1="122" x2="808" y2="122"/>
+  </g>
+  <rect x="178" y="240" width="614" height="30" rx="5" fill="#fdecea" stroke="#a33"/>
+  <text x="485" y="260" font-size="12" font-weight="600" fill="#a33" text-anchor="middle">any failure or mismatch stops the run</text>
+  <g stroke="#a33" stroke-width="1.5" fill="none" marker-end="url(#arrowr)">
+    <line x1="248" y1="185" x2="248" y2="238"/>
+    <line x1="406" y1="185" x2="406" y2="238"/>
+    <line x1="564" y1="185" x2="564" y2="238"/>
+    <line x1="722" y1="185" x2="722" y2="238"/>
+  </g>
+  <text x="414" y="206" font-size="11" fill="#5c4810">unconfirmed split: the owner</text>
+  <text x="414" y="220" font-size="11" fill="#5c4810">confirms it in the report</text>
+  <text x="730" y="206" font-size="11" fill="#5c4810">unreachable: warning in the</text>
+  <text x="730" y="220" font-size="11" fill="#5c4810">approval report; run continues</text>
+  <text x="20" y="290" font-size="11" fill="#444">Without check 3, a wrong rescale of TRADES would pass the other checks and double or halve share counts. Check 5 is the outside source (O4).</text>
+</svg>
