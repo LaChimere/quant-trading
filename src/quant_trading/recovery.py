@@ -14,9 +14,11 @@ class OrderFacts:
     recorded_fill_quantity: int
     """Shares the ledger already holds as filled for this order; zero if none.
 
-    These fills are part of `IbEvidence.merged_fill_quantity`. A merged
-    quantity below this one means IB took a fill back, or the caller left the
-    ledger out of the merge; either way the owner decides.
+    These fills are part of `IbEvidence.merged_fill_quantity`, so the merged
+    quantity is normally never smaller. If it is, the merge left the ledger
+    out or IB revised a fill downward, and the order goes to the owner. A
+    trade that IB removes altogether is not seen here, because the ledger's
+    copy stays in the merge; reconciliation of positions finds it.
     """
     cancel_recorded: bool
     """The ledger holds a cancel request for this order."""

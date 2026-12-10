@@ -160,6 +160,38 @@ def test_an_unknown_state_or_source_is_refused(current: Any, new: Any, source: A
 
 
 @pytest.mark.parametrize(
+    ('current', 'source'),
+    [
+        ('garbage', Source.OWNER),
+        ('garbage', Source.IB_RECORD),
+        (BatchState.SENT, Source.OWNER),
+        (None, Source.SUBMITTING_RUN),
+        (PLANNED, 'nobody'),
+        (PLANNED, None),
+        (FILLED, 'nobody'),
+        (DENIED, None),
+    ],
+)
+def test_no_allowed_states_are_given_for_an_unknown_state_or_source(
+    current: Any, source: Any
+):
+    """Also for a final order, whose answer would otherwise be the empty set."""
+    with pytest.raises(ValueError, match='is not a valid'):
+        allowed_order_states(current, source)
+
+
+@pytest.mark.parametrize('bad', ['garbage', 'SENT', PLANNED, None, 1])
+def test_an_unknown_batch_state_is_refused(bad: Any):
+    """A batch state that is not one must not read as a finished batch."""
+    with pytest.raises(ValueError, match='is not a valid'):
+        allowed_batch_states(bad)
+    with pytest.raises(ValueError, match='is not a valid'):
+        check_batch_transition(bad, BatchState.CLOSED)
+    with pytest.raises(ValueError, match='is not a valid'):
+        check_batch_transition(BatchState.SENT, bad)
+
+
+@pytest.mark.parametrize(
     ('current', 'new'),
     [
         (SUBMITTED, DENIED),
@@ -254,6 +286,20 @@ def test_a_batch_without_orders_is_an_error_not_a_finished_batch(no_orders: Any)
     """A sent batch always has orders; nothing at all must not close it."""
     with pytest.raises(ValueError, match='at least one order'):
         batch_can_close(no_orders, open_difference=False)
+
+
+@pytest.mark.parametrize('bad', [None, 0, 1, [], 'no'])
+def test_the_open_difference_must_be_true_or_false(bad: Any):
+    """A failed reconciliation read must not pass as "no difference"."""
+    with pytest.raises(TypeError, match='open_difference'):
+        batch_can_close([FILLED], open_difference=bad)
+
+
+@pytest.mark.parametrize('bad', ['garbage', 'FILLED', BatchState.CLOSED, None])
+def test_a_batch_with_a_value_that_is_not_an_order_state_is_an_error(bad: Any):
+    """An unknown value is neither finished nor unfinished."""
+    with pytest.raises(ValueError, match='is not a valid'):
+        batch_can_close([FILLED, bad], open_difference=False)
 
 
 def test_a_batch_is_judged_from_a_one_shot_iterator():

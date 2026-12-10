@@ -106,10 +106,10 @@ def allowed_order_states(current: OrderState, source: Source) -> frozenset[Order
     command that records the resolution checks this, because it needs IB's
     current evidence.
     """
-    current = OrderState(current)
+    current, source = OrderState(current), Source(source)
     if current in FINAL_ORDER_STATES:
         return frozenset()
-    match Source(source):
+    match source:
         case Source.SUBMITTING_RUN:
             return _RUN_TRANSITIONS.get(current, frozenset())
         case Source.IB_RECORD:
@@ -152,6 +152,13 @@ def check_batch_transition(current: BatchState, new: BatchState) -> None:
         raise InvalidTransitionError(message)
 
 
+def _require_bool(name: str, value: object) -> None:
+    """Reject a value that is not `True` or `False`, whatever its declared type."""
+    if type(value) is not bool:
+        message = f'{name} must be True or False, got {value!r}'
+        raise TypeError(message)
+
+
 def batch_can_close(
     order_states: Iterable[OrderState], *, open_difference: bool
 ) -> bool:
@@ -159,9 +166,12 @@ def batch_can_close(
 
     A batch closes when every order is final and no reconciliation difference
     is open on its account. A sent batch always has orders, so no orders at
-    all is an error and not a finished batch.
+    all is an error and not a finished batch. A value that is not an order
+    state raises `ValueError`, and `open_difference` must be `True` or
+    `False`: a failed reconciliation read is not "no difference".
     """
-    states = tuple(order_states)
+    _require_bool('open_difference', open_difference)
+    states = tuple(OrderState(state) for state in order_states)
     if not states:
         message = 'a sent batch has at least one order'
         raise ValueError(message)

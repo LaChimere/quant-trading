@@ -186,7 +186,7 @@ def test_fills_above_the_quantity_go_to_the_owner(*, listed_open: bool):
 def test_fewer_fills_than_the_ledger_holds_go_to_the_owner(
     merged: int, *, listed_open: bool
 ):
-    """IB took a fill back, or the ledger was left out of the merge: 40 shares must not vanish."""
+    """The merge left the ledger out, or IB revised a fill downward: 40 shares must not vanish."""
     result = recover_order(
         order(recorded=40),
         evidence(listed_open=listed_open, filled=merged, **COMPLETE),
@@ -203,6 +203,16 @@ def test_a_recorded_fill_still_counts_when_no_ib_source_shows_it_today():
     )
 
     assert result == Recovered(OrderState.SUBMIT_UNKNOWN, 40)
+
+
+def test_a_one_share_order_is_recovered_like_any_other():
+    """A small account buys single shares."""
+    assert recover_order(order(1), evidence(filled=1, **COMPLETE)) == Recovered(
+        OrderState.FILLED, 1
+    )
+    assert recover_order(order(1), evidence(**COMPLETE)) == Recovered(
+        OrderState.EXPIRED, 0
+    )
 
 
 def test_recorded_fills_confirmed_by_ib_settle_normally():
