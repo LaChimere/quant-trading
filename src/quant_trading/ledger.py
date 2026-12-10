@@ -1,0 +1,1179 @@
+"""The SQLite ledger of batches, orders, fills and account records (design 4.1, 4.4, 8.4, D13).
+
+The ledger is the program's record. IB's is the record of truth, and
+recovery brings the ledger in line with it. Every change here is one
+transaction that checks the state model first, so a crash leaves either the
+old rows or the new ones. Times are stored as UTC text, amounts as decimal text.
+"""
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any, Self
+lazy from collections.abc import Generator
+lazy from pathlib import Path
+
+from quant_trading.orders import Order, Side
+from quant_trading.states import (
+    UNFINISHED_ORDER_STATES,
+    BatchState,
+    OrderState,
+    Source,
+    batch_can_close,
+    check_batch_transition,
+    check_order_transition,
+)
+
+SCHEMA_VERSION = 1
+BUSY_SECONDS = 5.0
+"""How long a write waits for another connection before it fails."""
+_MAX_INTEGER = 2**63 - 1
+_MAX_AMOUNT = Decimal('1E+18')
+_PERM_PREFIX = 'PERM-'
+
+
+class OrderType(StrEnum):
+    """How an order is priced and where it fills."""
+
+    MARKET = 'market'
+    LIMIT = 'limit'
+    MARKET_ON_CLOSE = 'market_on_close'
+    LIMIT_ON_CLOSE = 'limit_on_close'
+
+
+class TimeInForce(StrEnum):
+    """How long an order stays at the exchange."""
+
+    OPENING_AUCTION = 'opening_auction'
+    """IB's `OPG`: with a market order this is market-on-open."""
+    DAY = 'day'
+
+
+class AdjustmentSource(StrEnum):
+    """Who an adjustment event comes from."""
+
+    OWNER = 'owner'
+    IB_RECORD = 'ib_record'
+
+
+_LIMIT_TYPES = frozenset({OrderType.LIMIT, OrderType.LIMIT_ON_CLOSE})
+_CLOSE_TYPES = frozenset({OrderType.MARKET_ON_CLOSE, OrderType.LIMIT_ON_CLOSE})
+
+
+def _one_of(values: type[StrEnum]) -> str:
+    """Return the SQL list of an enumeration's values."""
+    return ', '.join(f"'{value}'" for value in values)
+
+
+SCHEMA = f"""
+CREATE TABLE batch (
+    batch_id TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ({_one_of(BatchState)})),
+    manual INTEGER NOT NULL CHECK (manual IN (0, 1)),
+    evaluation_day TEXT NOT NULL,
+    fill_session TEXT NOT NULL,
+    cutoff TEXT NOT NULL,
+    capital TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+) STRICT;
+CREATE TABLE batch_event (
+    batch_id TEXT NOT NULL REFERENCES batch,
+    at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    note TEXT NOT NULL
+) STRICT;
+CREATE TABLE target (
+    batch_id TEXT NOT NULL REFERENCES batch,
+    strategy_id TEXT NOT NULL,
+    contract_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    price TEXT NOT NULL,
+    PRIMARY KEY (batch_id, strategy_id, contract_id)
+) STRICT;
+CREATE TABLE "order" (
+    client_order_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batch,
+    contract_id INTEGER NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ({_one_of(Side)})),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    order_type TEXT NOT NULL CHECK (order_type IN ({_one_of(OrderType)})),
+    time_in_force TEXT NOT NULL CHECK (time_in_force IN ({_one_of(TimeInForce)})),
+    limit_price TEXT,
+    state TEXT CHECK (state IN ({_one_of(OrderState)})),
+    filled_quantity INTEGER NOT NULL CHECK (filled_quantity BETWEEN 0 AND quantity),
+    client_id INTEGER,
+    venue_order_id TEXT,
+    cancel_requested_at TEXT
+) STRICT;
+CREATE UNIQUE INDEX order_batch_contract ON "order" (batch_id, contract_id);
+CREATE TABLE order_event (
+    client_order_id TEXT NOT NULL REFERENCES "order",
+    at TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ({_one_of(Source)})),
+    state TEXT NOT NULL,
+    filled_quantity INTEGER NOT NULL,
+    note TEXT NOT NULL
+) STRICT;
+CREATE INDEX order_event_order ON order_event (client_order_id);
+CREATE TABLE fill (
+    execution_id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL REFERENCES "order",
+    contract_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    price TEXT NOT NULL,
+    at TEXT NOT NULL,
+    origin TEXT NOT NULL
+) STRICT;
+CREATE INDEX fill_order ON fill (client_order_id);
+CREATE TABLE adjustment (
+    adjustment_id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    at TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ({_one_of(AdjustmentSource)})),
+    kind TEXT NOT NULL,
+    contract_id INTEGER,
+    quantity INTEGER,
+    evidence TEXT NOT NULL,
+    note TEXT NOT NULL
+) STRICT;
+CREATE TABLE difference (
+    difference_id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    description TEXT NOT NULL,
+    closed_at TEXT,
+    adjustment_id INTEGER REFERENCES adjustment
+) STRICT;
+CREATE TABLE kill_switch_event (
+    account TEXT NOT NULL,
+    at TEXT NOT NULL,
+    is_set INTEGER NOT NULL CHECK (is_set IN (0, 1)),
+    reason TEXT NOT NULL
+) STRICT;
+"""
+
+
+def _expected_schema() -> frozenset[tuple[str, str, str]]:
+    """Return the type, name and SQL of every object a ledger file holds."""
+    scratch = sqlite3.connect(':memory:')
+    try:
+        for statement in SCHEMA.split(';'):
+            if statement.strip():
+                scratch.execute(statement)
+        return _schema_of(scratch)
+    finally:
+        scratch.close()
+
+
+def _schema_of(connection: sqlite3.Connection) -> frozenset[tuple[str, str, str]]:
+    """Return the type, name and SQL of every object the file's author created.
+
+    SQLite's own tables, such as the statistics `ANALYZE` writes, are left out.
+    """
+    rows = connection.execute(
+        'SELECT type, name, sql FROM sqlite_schema '
+        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+    ).fetchall()
+    return frozenset((str(kind), str(name), str(sql)) for kind, name, sql in rows)
+
+
+class LedgerError(ValueError):
+    """A change the ledger refuses, or a row or file it does not hold."""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderTerms:
+    """An order's type, time in force and limit price (design 8.4)."""
+
+    order_type: OrderType
+    time_in_force: TimeInForce
+    limit_price: Decimal | None = None
+    """Set for the two limit types and for no other."""
+
+
+MARKET_ON_OPEN = OrderTerms(OrderType.MARKET, TimeInForce.OPENING_AUCTION)
+"""The MVP's order (D14)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """One strategy's target position in one instrument, fixed at approval."""
+
+    strategy_id: str
+    contract_id: int
+    quantity: int
+    price: Decimal
+    """The price used for the share count."""
+
+
+@dataclass(frozen=True, slots=True)
+class NewOrder:
+    """An order as the approval report shows it."""
+
+    client_order_id: str
+    order: Order
+    terms: OrderTerms
+
+
+@dataclass(frozen=True, slots=True)
+class NewBatch:
+    """What a batch holds when it is prepared: the facts fixed at approval."""
+
+    batch_id: str
+    """The program's batch id; each order's IB `orderRef` carries it."""
+    account: str
+    manual: bool
+    """The owner replaced the rule's target (O7)."""
+    evaluation_day: date
+    fill_session: date
+    cutoff: datetime
+    capital: Decimal
+    snapshot: str
+    """The price snapshot the batch was computed from."""
+    targets: tuple[Target, ...]
+    orders: tuple[NewOrder, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRecord:
+    """One batch as the ledger holds it."""
+
+    batch_id: str
+    account: str
+    state: BatchState
+    manual: bool
+    evaluation_day: date
+    fill_session: date
+    cutoff: datetime
+    capital: Decimal
+    snapshot: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrderRecord:
+    """One order as the ledger holds it."""
+
+    client_order_id: str
+    batch_id: str
+    order: Order
+    terms: OrderTerms
+    state: OrderState | None
+    """None until the batch is sent: the order is approved or awaits approval."""
+    filled_quantity: int
+    client_id: int | None
+    venue_order_id: str | None
+    cancel_requested_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class IbIds:
+    """The ids an acknowledgment carries."""
+
+    client_id: int
+    venue_order_id: str
+    """`PERM-<permId>` once IB has assigned one, IB's order id before that."""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderUpdate:
+    """An order's state and filled quantity, and who reports them."""
+
+    state: OrderState
+    filled_quantity: int
+    source: Source
+    note: str = ''
+    """An owner resolution carries its evidence here."""
+    ids: IbIds | None = None
+    """Stored in the same transaction, as on an acknowledgment."""
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEvent:
+    """One recorded state of a batch, such as its approval."""
+
+    at: datetime
+    state: BatchState
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrderEvent:
+    """One recorded change of an order."""
+
+    at: datetime
+    source: Source
+    state: OrderState
+    filled_quantity: int
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
+class Fill:
+    """One execution, stored under IB's execution id."""
+
+    execution_id: str
+    client_order_id: str
+    contract_id: int
+    """The fill's own instrument; a combo order fills per leg."""
+    quantity: int
+    price: Decimal
+    at: datetime
+    origin: str
+    """Where the fill was read from, such as the API or the Flex query."""
+
+
+@dataclass(frozen=True, slots=True)
+class Adjustment:
+    """An event outside the program's orders that explains a position or cash change."""
+
+    account: str
+    at: datetime
+    source: AdjustmentSource
+    kind: str
+    """Such as an opening position, a manual trade, a split or a deposit."""
+    contract_id: int | None
+    quantity: int | None
+    """The signed change in shares; None when no position changes."""
+    evidence: str
+    note: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class Difference:
+    """An open reconciliation difference."""
+
+    difference_id: int
+    account: str
+    opened_at: datetime
+    description: str
+
+
+def _text(name: str, value: object) -> str:
+    """Refuse anything that is not a non-empty string."""
+    if type(value) is not str or not value.strip():
+        message = f'{name} must be a non-empty string, got {value!r}'
+        raise TypeError(message)
+    return value
+
+
+def _note(value: object) -> str:
+    """Refuse a note that is not a string; it may be empty."""
+    if type(value) is not str:
+        message = f'note must be a string, got {value!r}'
+        raise TypeError(message)
+    return value
+
+
+def _count(name: str, value: object, *, minimum: int) -> int:
+    """Refuse anything that is not a whole number from `minimum` to SQLite's largest."""
+    if type(value) is not int:
+        message = f'{name} must be a whole number, got {value!r}'
+        raise TypeError(message)
+    if not minimum <= value <= _MAX_INTEGER:
+        message = f'{name} must be from {minimum} to {_MAX_INTEGER}, got {value}'
+        raise ValueError(message)
+    return value
+
+
+def _moment(name: str, value: object) -> str:
+    """Return an aware time as UTC text; refuse a time that is not a moment."""
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        message = f'{name} must be a time with a time zone, got {value!r}'
+        raise TypeError(message)
+    return value.astimezone(UTC).isoformat(timespec='microseconds')
+
+
+def _day(name: str, value: object) -> str:
+    """Return a date as text; refuse a datetime, which is not a day."""
+    if type(value) is not date:
+        message = f'{name} must be a date, got {value!r}'
+        raise TypeError(message)
+    return value.isoformat()
+
+
+def _flag(name: str, value: object) -> int:
+    """Refuse anything that is not `True` or `False`."""
+    if type(value) is not bool:
+        message = f'{name} must be True or False, got {value!r}'
+        raise TypeError(message)
+    return int(value)
+
+
+def _amount(name: str, value: object) -> str:
+    """Return a positive amount below 1E+18 as text."""
+    if type(value) is not Decimal or not value.is_finite():
+        message = f'{name} must be a finite Decimal, got {value!r}'
+        raise TypeError(message)
+    if not 0 < value < _MAX_AMOUNT:
+        message = f'{name} must be above zero and below {_MAX_AMOUNT}, got {value}'
+        raise ValueError(message)
+    return str(value)
+
+
+def _terms(terms: object) -> tuple[str, str, str | None]:
+    """Return an order's terms as stored; a limit price goes with a limit type only."""
+    if type(terms) is not OrderTerms:
+        message = f'terms must be OrderTerms, got {terms!r}'
+        raise TypeError(message)
+    order_type, time_in_force = (
+        OrderType(terms.order_type),
+        TimeInForce(terms.time_in_force),
+    )
+    if order_type in _CLOSE_TYPES and time_in_force is not TimeInForce.DAY:
+        message = f'a {order_type} order is a day order, not {time_in_force}'
+        raise LedgerError(message)
+    if (order_type in _LIMIT_TYPES) != (terms.limit_price is not None):
+        wants = 'needs a' if order_type in _LIMIT_TYPES else 'takes no'
+        message = f'a {order_type} order {wants} limit price'
+        raise LedgerError(message)
+    limit = (
+        None if terms.limit_price is None else _amount('limit_price', terms.limit_price)
+    )
+    return order_type, time_in_force, limit
+
+
+def _ids_note(ids: IbIds) -> str:
+    """Describe IB ids for an order event."""
+    return f'ids: client {ids.client_id}, venue {ids.venue_order_id}'
+
+
+def _filled_fits(state: OrderState, filled: int, quantity: int) -> bool:
+    """Tell whether a filled quantity is possible in a state."""
+    match state:
+        case OrderState.PLANNED | OrderState.DENIED | OrderState.SUBMITTED:
+            return filled == 0
+        case OrderState.PARTIALLY_FILLED:
+            return filled > 0
+        case OrderState.FILLED:
+            return filled == quantity
+        case OrderState.CANCELLED | OrderState.EXPIRED:
+            return filled < quantity
+        case OrderState.SUBMIT_UNKNOWN:
+            return True
+
+
+def _order_record(row: tuple[Any, ...]) -> OrderRecord:
+    """Build an order record from a whole row of the order table, in column order."""
+    return OrderRecord(
+        client_order_id=row[0],
+        batch_id=row[1],
+        order=Order(row[2], Side(row[3]), row[4]),
+        terms=OrderTerms(
+            OrderType(row[5]),
+            TimeInForce(row[6]),
+            None if row[7] is None else Decimal(row[7]),
+        ),
+        state=None if row[8] is None else OrderState(row[8]),
+        filled_quantity=row[9],
+        client_id=row[10],
+        venue_order_id=row[11],
+        cancel_requested_at=None
+        if row[12] is None
+        else datetime.fromisoformat(row[12]),
+    )
+
+
+def _batch_record(row: tuple[Any, ...]) -> BatchRecord:
+    """Build a batch record from a whole row of the batch table, in column order."""
+    return BatchRecord(
+        batch_id=row[0],
+        account=row[1],
+        state=BatchState(row[2]),
+        manual=bool(row[3]),
+        evaluation_day=date.fromisoformat(row[4]),
+        fill_session=date.fromisoformat(row[5]),
+        cutoff=datetime.fromisoformat(row[6]),
+        capital=Decimal(row[7]),
+        snapshot=row[8],
+    )
+
+
+class Ledger:
+    """One SQLite ledger file. `create` it once, `open` it afterwards, and close it."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        """Wrap a connection that `create` or `open` has prepared."""
+        self._db = connection
+
+    @staticmethod
+    def _connect(path: Path, mode: str) -> sqlite3.Connection:
+        """Connect in read-write (`rw`) or create (`rwc`) mode."""
+        connection = sqlite3.connect(
+            f'{path.resolve().as_uri()}?mode={mode}',
+            uri=True,
+            isolation_level=None,
+            timeout=BUSY_SECONDS,
+        )
+        try:
+            connection.execute('PRAGMA foreign_keys = ON')
+            connection.execute('PRAGMA synchronous = FULL')
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    @classmethod
+    def create(cls, path: Path) -> Self:
+        """Create a new ledger file at `path`; refuse a path that already exists.
+
+        The file is claimed first, so of several processes one creates it. If
+        writing the tables fails, the file is removed again.
+        """
+        try:
+            path.open('x').close()
+        except OSError as error:
+            message = f'cannot create a ledger at {path}: {error}'
+            raise LedgerError(message) from error
+        try:
+            ledger = cls(cls._connect(path, 'rw'))
+            try:
+                with ledger._transaction():
+                    for statement in SCHEMA.split(';'):
+                        if statement.strip():
+                            ledger._db.execute(statement)
+                    ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+            except BaseException:
+                ledger.close()
+                raise
+        except BaseException:
+            path.unlink()
+            raise
+        return ledger
+
+    @classmethod
+    def open(cls, path: Path) -> Self:
+        """Open an existing ledger file.
+
+        A missing file is an error, so a mistyped path never gives an empty
+        ledger. A file that is not exactly a ledger of this schema version,
+        that cannot be written, or that another program has switched to
+        another journal mode is refused and never changed.
+        """
+        if path.is_file() and not (
+            os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)
+        ):
+            message = (
+                f'cannot open a ledger at {path}: the file or its folder is read-only'
+            )
+            raise LedgerError(message)
+        try:
+            connection = cls._connect(path, 'rw')
+        except sqlite3.DatabaseError as error:
+            message = f'cannot open a ledger at {path}: {error}'
+            raise LedgerError(message) from error
+        try:
+            problem = cls._problem(connection)
+        except sqlite3.DatabaseError as error:
+            problem = str(error)
+        if problem:
+            connection.close()
+            message = f'{path} is not a usable ledger: {problem}'
+            raise LedgerError(message)
+        return cls(connection)
+
+    @staticmethod
+    def _problem(connection: sqlite3.Connection) -> str:
+        """Say what is wrong with an opened file, or return an empty string."""
+        (version,) = connection.execute('PRAGMA user_version').fetchone()
+        if version != SCHEMA_VERSION:
+            return f'schema version {version}, not {SCHEMA_VERSION}'
+        if _schema_of(connection) != _expected_schema():
+            return "its tables are not the ledger's"
+        (journal,) = connection.execute('PRAGMA journal_mode').fetchone()
+        if journal != 'delete':
+            return f'journal mode {journal}, not delete'
+        return ''
+
+    def close(self) -> None:
+        """Close the file."""
+        self._db.close()
+
+    @contextmanager
+    def _transaction(self) -> Generator[None]:
+        """Run the block as one write transaction, undone if it or its commit fails."""
+        try:
+            self._db.execute('BEGIN IMMEDIATE')
+            yield
+            self._db.execute('COMMIT')
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute('ROLLBACK')
+            raise
+
+    # Batches.
+
+    def account_is_blocked(self, account: str) -> bool:
+        """Tell whether the account may not start or send a batch.
+
+        It may not while one of its orders is unfinished or one of its
+        reconciliation differences is open.
+        """
+        return bool(self.unfinished_orders(account)) or bool(
+            self.open_differences(account)
+        )
+
+    def _require_free(self, account: str) -> None:
+        """Refuse to go on while the account is blocked."""
+        if self.account_is_blocked(account):
+            message = f'account {account} has an unfinished order or an open difference'
+            raise LedgerError(message)
+
+    def create_batch(self, new: NewBatch, *, at: datetime) -> None:
+        """Record a new batch as `prepared`, with its targets and its orders.
+
+        The targets, their prices, the capital and the orders are what the
+        owner approves; they never change afterwards. Refused while the
+        account is blocked: one unfinished batch per account.
+        """
+        moment = _moment('at', at)
+        batch_row = (
+            _text('batch_id', new.batch_id),
+            _text('account', new.account),
+            BatchState.PREPARED,
+            _flag('manual', new.manual),
+            _day('evaluation_day', new.evaluation_day),
+            _day('fill_session', new.fill_session),
+            _moment('cutoff', new.cutoff),
+            _amount('capital', new.capital),
+            _text('snapshot', new.snapshot),
+        )
+        if not new.evaluation_day < new.fill_session:
+            message = 'the fill session must be after the evaluation day'
+            raise LedgerError(message)
+        target_rows = [
+            (
+                new.batch_id,
+                _text('strategy_id', target.strategy_id),
+                _count('contract_id', target.contract_id, minimum=1),
+                _count('target quantity', target.quantity, minimum=0),
+                _amount('target price', target.price),
+            )
+            for target in new.targets
+        ]
+        order_rows = [
+            (
+                _text('client_order_id', item.client_order_id),
+                new.batch_id,
+                _count('contract_id', item.order.contract_id, minimum=1),
+                Side(item.order.side),
+                _count('quantity', item.order.quantity, minimum=1),
+                *_terms(item.terms),
+            )
+            for item in new.orders
+        ]
+        with self._transaction():
+            self._require_free(new.account)
+            try:
+                self._db.execute(
+                    'INSERT INTO batch VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', batch_row
+                )
+                self._db.executemany(
+                    'INSERT INTO target VALUES (?, ?, ?, ?, ?)', target_rows
+                )
+                self._db.executemany(
+                    'INSERT INTO "order" VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL)',
+                    order_rows,
+                )
+            except sqlite3.IntegrityError as error:
+                message = f'batch {new.batch_id} cannot be stored: {error}'
+                raise LedgerError(message) from error
+            self._db.execute(
+                'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
+                (new.batch_id, moment, BatchState.PREPARED, ''),
+            )
+
+    def batch(self, batch_id: str) -> BatchRecord:
+        """Return one batch."""
+        row = self._db.execute(
+            'SELECT * FROM batch WHERE batch_id = ?', (_text('batch_id', batch_id),)
+        ).fetchone()
+        if row is None:
+            message = f'no batch {batch_id}'
+            raise LedgerError(message)
+        return _batch_record(row)
+
+    def batches(self, account: str, state: BatchState) -> list[BatchRecord]:
+        """Return the account's batches in one state, oldest first."""
+        rows = self._db.execute(
+            'SELECT * FROM batch WHERE account = ? AND state = ? ORDER BY rowid',
+            (_text('account', account), BatchState(state)),
+        ).fetchall()
+        return [_batch_record(row) for row in rows]
+
+    def targets(self, batch_id: str) -> list[Target]:
+        """Return the targets a batch was prepared from."""
+        self.batch(batch_id)
+        rows = self._db.execute(
+            'SELECT strategy_id, contract_id, quantity, price FROM target '
+            'WHERE batch_id = ? ORDER BY rowid',
+            (batch_id,),
+        ).fetchall()
+        return [Target(row[0], row[1], row[2], Decimal(row[3])) for row in rows]
+
+    def batch_events(self, batch_id: str) -> list[BatchEvent]:
+        """Return a batch's recorded states, oldest first."""
+        self.batch(batch_id)
+        rows = self._db.execute(
+            'SELECT at, state, note FROM batch_event WHERE batch_id = ? ORDER BY rowid',
+            (batch_id,),
+        ).fetchall()
+        return [
+            BatchEvent(datetime.fromisoformat(row[0]), BatchState(row[1]), row[2])
+            for row in rows
+        ]
+
+    def _set_batch_state(
+        self, batch: BatchRecord, new: BatchState, at: str, note: str
+    ) -> None:
+        """Write a checked batch state change; the caller holds the transaction."""
+        check_batch_transition(batch.state, new)
+        self._db.execute(
+            'UPDATE batch SET state = ? WHERE batch_id = ?', (new, batch.batch_id)
+        )
+        self._db.execute(
+            'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
+            (batch.batch_id, at, new, note),
+        )
+
+    def set_batch_state(
+        self, batch_id: str, new: BatchState, *, at: datetime, note: str = ''
+    ) -> None:
+        """Move a batch to `approved`, `rejected`, `skipped` or `stopped`.
+
+        `sent` and `closed` have their own methods, because each depends on
+        the batch's orders.
+        """
+        new = BatchState(new)
+        if new in {BatchState.SENT, BatchState.CLOSED}:
+            message = f'use plan_orders or close_batch to make a batch {new}'
+            raise LedgerError(message)
+        moment, note = _moment('at', at), _note(note)
+        with self._transaction():
+            self._set_batch_state(self.batch(batch_id), new, moment, note)
+
+    def plan_orders(self, batch_id: str, *, at: datetime) -> None:
+        """Mark an approved batch's orders as `planned` and the batch as `sent`.
+
+        Both happen together or not at all. Refused when the batch has no
+        order, at or after its cutoff, while the account's kill switch is
+        set, and while another order on the account is unfinished.
+        """
+        moment = _moment('at', at)
+        with self._transaction():
+            batch = self.batch(batch_id)
+            orders = self.orders(batch_id)
+            if not orders:
+                message = f'batch {batch_id} has no order to send'
+                raise LedgerError(message)
+            if at >= batch.cutoff:
+                message = (
+                    f'batch {batch_id} is past its cutoff of {batch.cutoff.isoformat()}'
+                )
+                raise LedgerError(message)
+            if self.kill_switch_is_set(batch.account):
+                message = f'the kill switch of account {batch.account} is set'
+                raise LedgerError(message)
+            self._require_free(batch.account)
+            self._set_batch_state(batch, BatchState.SENT, moment, '')
+            self._db.execute(
+                'UPDATE "order" SET state = ? WHERE batch_id = ?',
+                (OrderState.PLANNED, batch_id),
+            )
+            self._db.executemany(
+                'INSERT INTO order_event VALUES (?, ?, ?, ?, 0, ?)',
+                [
+                    (
+                        record.client_order_id,
+                        moment,
+                        Source.SUBMITTING_RUN,
+                        OrderState.PLANNED,
+                        '',
+                    )
+                    for record in orders
+                ],
+            )
+
+    def close_batch(self, batch_id: str, *, at: datetime) -> bool:
+        """Close a sent batch if it is finished, and tell whether it was closed.
+
+        It is finished when every order is final and the account has no open
+        reconciliation difference. A batch that is not `sent` is an error.
+        """
+        moment = _moment('at', at)
+        with self._transaction():
+            batch = self.batch(batch_id)
+            check_batch_transition(batch.state, BatchState.CLOSED)
+            states = [
+                record.state
+                for record in self.orders(batch_id)
+                if record.state is not None
+            ]
+            if not batch_can_close(
+                states, open_difference=bool(self.open_differences(batch.account))
+            ):
+                return False
+            self._set_batch_state(batch, BatchState.CLOSED, moment, '')
+            return True
+
+    # Orders.
+
+    def order(self, client_order_id: str) -> OrderRecord:
+        """Return one order."""
+        row = self._db.execute(
+            'SELECT * FROM "order" WHERE client_order_id = ?',
+            (_text('client_order_id', client_order_id),),
+        ).fetchone()
+        if row is None:
+            message = f'no order {client_order_id}'
+            raise LedgerError(message)
+        return _order_record(row)
+
+    def orders(self, batch_id: str) -> list[OrderRecord]:
+        """Return a batch's orders in the order they were given."""
+        self.batch(batch_id)
+        rows = self._db.execute(
+            'SELECT * FROM "order" WHERE batch_id = ? ORDER BY rowid',
+            (batch_id,),
+        ).fetchall()
+        return [_order_record(row) for row in rows]
+
+    def unfinished_orders(self, account: str) -> list[OrderRecord]:
+        """Return the account's planned orders that are not final, oldest first."""
+        rows = self._db.execute(
+            'SELECT * FROM "order" WHERE batch_id IN '
+            '(SELECT batch_id FROM batch WHERE account = ?) ORDER BY rowid',
+            (_text('account', account),),
+        ).fetchall()
+        records = [_order_record(row) for row in rows]
+        return [record for record in records if record.state in UNFINISHED_ORDER_STATES]
+
+    def order_events(self, client_order_id: str) -> list[OrderEvent]:
+        """Return an order's recorded changes, oldest first."""
+        self.order(client_order_id)
+        rows = self._db.execute(
+            'SELECT at, source, state, filled_quantity, note FROM order_event '
+            'WHERE client_order_id = ? ORDER BY rowid',
+            (client_order_id,),
+        ).fetchall()
+        return [
+            OrderEvent(
+                datetime.fromisoformat(row[0]),
+                Source(row[1]),
+                OrderState(row[2]),
+                row[3],
+                row[4],
+            )
+            for row in rows
+        ]
+
+    def _store_ids(self, record: OrderRecord, ids: IbIds) -> None:
+        """Write checked IB ids; the caller holds the transaction."""
+        client_id = _count('client_id', ids.client_id, minimum=0)
+        venue_order_id = _text('venue_order_id', ids.venue_order_id)
+        if record.state is None:
+            message = f'order {record.client_order_id} has not been sent'
+            raise LedgerError(message)
+        if record.client_id not in {None, client_id}:
+            message = (
+                f'order {record.client_order_id} was sent by client id '
+                f'{record.client_id}, not {client_id}'
+            )
+            raise LedgerError(message)
+        held = record.venue_order_id
+        to_perm_id = venue_order_id.startswith(_PERM_PREFIX)
+        if (
+            held is not None
+            and held != venue_order_id
+            and (held.startswith(_PERM_PREFIX) or not to_perm_id)
+        ):
+            message = (
+                f'order {record.client_order_id} already has {held}; '
+                f'{venue_order_id} needs an owner resolution'
+            )
+            raise LedgerError(message)
+        self._db.execute(
+            'UPDATE "order" SET client_id = ?, venue_order_id = ? WHERE client_order_id = ?',
+            (client_id, venue_order_id, record.client_order_id),
+        )
+
+    def set_order_state(
+        self, client_order_id: str, update: OrderUpdate, *, at: datetime
+    ) -> None:
+        """Record an order's state and filled quantity, if the state model allows.
+
+        The filled quantity never goes down and must be possible in the
+        state: none before an order works, all of it exactly when `filled`.
+        An owner resolution needs its evidence in the note.
+        """
+        new, source = OrderState(update.state), Source(update.source)
+        filled, note = (
+            _count('filled_quantity', update.filled_quantity, minimum=0),
+            _note(update.note),
+        )
+        moment = _moment('at', at)
+        if source is Source.OWNER and not note.strip():
+            message = 'an owner resolution needs its evidence in the note'
+            raise LedgerError(message)
+        with self._transaction():
+            record = self.order(client_order_id)
+            if record.state is None:
+                message = f'order {client_order_id} has not been sent'
+                raise LedgerError(message)
+            check_order_transition(record.state, new, source)
+            quantity = record.order.quantity
+            if not record.filled_quantity <= filled <= quantity or not _filled_fits(
+                new, filled, quantity
+            ):
+                message = (
+                    f'order {client_order_id} has {record.filled_quantity} of {quantity} '
+                    f'filled; it cannot be {new} with {filled}'
+                )
+                raise LedgerError(message)
+            if update.ids is not None:
+                self._store_ids(record, update.ids)
+                note = f'{_ids_note(update.ids)} {note}'.strip()
+            self._db.execute(
+                'UPDATE "order" SET state = ?, filled_quantity = ? WHERE client_order_id = ?',
+                (new, filled, client_order_id),
+            )
+            self._db.execute(
+                'INSERT INTO order_event VALUES (?, ?, ?, ?, ?, ?)',
+                (client_order_id, moment, source, new, filled, note),
+            )
+
+    def record_ib_ids(self, client_order_id: str, ids: IbIds, *, at: datetime) -> None:
+        """Store the client id and the venue order id of an order that was sent.
+
+        IB's order id gives way to `PERM-<permId>` once IB assigns one. The
+        client id never changes, and neither does a `permId`: a second one
+        under the same order is a case for the owner (design 4.1).
+        """
+        moment = _moment('at', at)
+        with self._transaction():
+            record = self.order(client_order_id)
+            self._store_ids(record, ids)
+            self._db.execute(
+                'INSERT INTO order_event VALUES (?, ?, ?, ?, ?, ?)',
+                (
+                    client_order_id,
+                    moment,
+                    Source.IB_RECORD,
+                    record.state,
+                    record.filled_quantity,
+                    _ids_note(ids),
+                ),
+            )
+
+    def record_cancel_request(self, client_order_id: str, *, at: datetime) -> None:
+        """Record that a cancel is about to be sent for an unfinished order.
+
+        It is recorded before sending, which is what later tells `cancelled`
+        from `expired`. The first request's time is kept.
+        """
+        moment = _moment('at', at)
+        with self._transaction():
+            record = self.order(client_order_id)
+            if record.state not in UNFINISHED_ORDER_STATES:
+                message = f'order {client_order_id} is not working: {record.state}'
+                raise LedgerError(message)
+            self._db.execute(
+                'UPDATE "order" SET cancel_requested_at = '
+                'coalesce(cancel_requested_at, ?) WHERE client_order_id = ?',
+                (moment, client_order_id),
+            )
+
+    # Fills.
+
+    def record_fill(self, fill: Fill) -> bool:
+        """Store one execution of an order that was sent, and tell whether it was new.
+
+        Storing the same execution again changes nothing. The same execution
+        id with other contents is refused: IB sends a correction under a new
+        execution id. Fills are evidence and are stored as IB gives them,
+        even beyond the order's quantity; recovery judges them.
+        """
+        row = (
+            _text('execution_id', fill.execution_id),
+            _text('client_order_id', fill.client_order_id),
+            _count('contract_id', fill.contract_id, minimum=1),
+            _count('quantity', fill.quantity, minimum=1),
+            _amount('price', fill.price),
+            _moment('at', fill.at),
+            _text('origin', fill.origin),
+        )
+        with self._transaction():
+            if self.order(fill.client_order_id).state is None:
+                message = f'order {fill.client_order_id} has not been sent'
+                raise LedgerError(message)
+            stored = self._db.execute(
+                'SELECT client_order_id, contract_id, quantity, price, at FROM fill '
+                'WHERE execution_id = ?',
+                (fill.execution_id,),
+            ).fetchone()
+            if stored is None:
+                self._db.execute('INSERT INTO fill VALUES (?, ?, ?, ?, ?, ?, ?)', row)
+                return True
+            if (*stored[:3], Decimal(stored[3]), stored[4]) != (
+                *row[1:4],
+                fill.price,
+                row[5],
+            ):
+                message = f'execution {fill.execution_id} is stored with other contents'
+                raise LedgerError(message)
+            return False
+
+    def fills(self, client_order_id: str) -> list[Fill]:
+        """Return an order's stored executions, oldest first.
+
+        Revisions of one execution are all here; the fill merge picks one.
+        """
+        self.order(client_order_id)
+        rows = self._db.execute(
+            'SELECT execution_id, client_order_id, contract_id, quantity, price, at, origin '
+            'FROM fill WHERE client_order_id = ? ORDER BY at, execution_id',
+            (client_order_id,),
+        ).fetchall()
+        return [
+            Fill(
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                Decimal(row[4]),
+                datetime.fromisoformat(row[5]),
+                row[6],
+            )
+            for row in rows
+        ]
+
+    # Adjustment events and reconciliation differences.
+
+    def record_adjustment(self, adjustment: Adjustment) -> int:
+        """Store an adjustment event and return its number.
+
+        A share change needs its instrument, and an instrument needs a share
+        change. Every adjustment needs an evidence reference.
+        """
+        if (adjustment.contract_id is None) != (adjustment.quantity is None):
+            message = (
+                'an adjustment has both an instrument and a share change, or neither'
+            )
+            raise LedgerError(message)
+        contract_id, quantity = adjustment.contract_id, adjustment.quantity
+        row = (
+            _text('account', adjustment.account),
+            _moment('at', adjustment.at),
+            AdjustmentSource(adjustment.source),
+            _text('kind', adjustment.kind),
+            None
+            if contract_id is None
+            else _count('contract_id', contract_id, minimum=1),
+            None
+            if quantity is None
+            else _count('quantity', quantity, minimum=-_MAX_INTEGER),
+            _text('evidence', adjustment.evidence),
+            _note(adjustment.note),
+        )
+        with self._transaction():
+            cursor = self._db.execute(
+                'INSERT INTO adjustment (account, at, source, kind, contract_id, quantity, '
+                'evidence, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                row,
+            )
+        return _count('adjustment_id', cursor.lastrowid, minimum=1)
+
+    def adjustments(self, account: str) -> list[Adjustment]:
+        """Return the account's adjustment events in the order they were recorded."""
+        rows = self._db.execute(
+            'SELECT account, at, source, kind, contract_id, quantity, evidence, note '
+            'FROM adjustment WHERE account = ? ORDER BY adjustment_id',
+            (_text('account', account),),
+        ).fetchall()
+        return [
+            Adjustment(
+                row[0],
+                datetime.fromisoformat(row[1]),
+                AdjustmentSource(row[2]),
+                *row[3:],
+            )
+            for row in rows
+        ]
+
+    def open_difference(self, account: str, description: str, *, at: datetime) -> int:
+        """Record a reconciliation difference and return its number."""
+        row = (
+            _text('account', account),
+            _moment('at', at),
+            _text('description', description),
+        )
+        with self._transaction():
+            cursor = self._db.execute(
+                'INSERT INTO difference (account, opened_at, description) VALUES (?, ?, ?)',
+                row,
+            )
+        return _count('difference_id', cursor.lastrowid, minimum=1)
+
+    def close_difference(
+        self, difference_id: int, adjustment_id: int, *, at: datetime
+    ) -> None:
+        """Close an open difference with the adjustment event that explains it.
+
+        The adjustment must be one of the same account.
+        """
+        moment = _moment('at', at)
+        _count('difference_id', difference_id, minimum=1)
+        _count('adjustment_id', adjustment_id, minimum=1)
+        with self._transaction():
+            changed = self._db.execute(
+                'UPDATE difference SET closed_at = ?, adjustment_id = ? '
+                'WHERE difference_id = ? AND closed_at IS NULL AND account = '
+                '(SELECT account FROM adjustment WHERE adjustment_id = ?)',
+                (moment, adjustment_id, difference_id, adjustment_id),
+            ).rowcount
+            if changed != 1:
+                message = (
+                    f'no open difference {difference_id} on the account of '
+                    f'adjustment {adjustment_id}'
+                )
+                raise LedgerError(message)
+
+    def open_differences(self, account: str) -> list[Difference]:
+        """Return the account's reconciliation differences that are still open."""
+        rows = self._db.execute(
+            'SELECT difference_id, account, opened_at, description FROM difference '
+            'WHERE account = ? AND closed_at IS NULL ORDER BY difference_id',
+            (_text('account', account),),
+        ).fetchall()
+        return [
+            Difference(row[0], row[1], datetime.fromisoformat(row[2]), row[3])
+            for row in rows
+        ]
+
+    # Kill switch.
+
+    def set_kill_switch(
+        self, account: str, *, is_set: bool, reason: str, at: datetime
+    ) -> None:
+        """Set or clear the account's kill switch, with the reason."""
+        row = (
+            _text('account', account),
+            _moment('at', at),
+            _flag('is_set', is_set),
+            _text('reason', reason),
+        )
+        with self._transaction():
+            self._db.execute('INSERT INTO kill_switch_event VALUES (?, ?, ?, ?)', row)
+
+    def kill_switch_is_set(self, account: str) -> bool:
+        """Tell whether the account's kill switch is set; the last record written decides."""
+        row = self._db.execute(
+            'SELECT is_set FROM kill_switch_event WHERE account = ? '
+            'ORDER BY rowid DESC LIMIT 1',
+            (_text('account', account),),
+        ).fetchone()
+        return row is not None and bool(row[0])
