@@ -15,6 +15,7 @@ from quant_trading.ledger import (
     SCHEMA_VERSION,
     Adjustment,
     AdjustmentSource,
+    BatchEvent,
     Fill,
     IbIds,
     Ledger,
@@ -356,6 +357,54 @@ def test_a_batch_is_not_sent_while_the_kill_switch_is_set(ledger: Ledger):
     ledger.plan_orders('b1', at=NOW)
 
 
+def test_a_batchs_states_are_recorded_with_their_times_and_notes(ledger: Ledger):
+    """The approval's time is here and nowhere else."""
+    later = NOW + timedelta(minutes=3)
+    ledger.create_batch(new_batch('b1'), at=NOW)
+    ledger.create_batch(new_batch('b2'), at=NOW)
+
+    ledger.set_batch_state(
+        'b1', BatchState.APPROVED, at=later, note='approved at the prompt'
+    )
+    ledger.plan_orders('b1', at=later)
+
+    assert ledger.batch_events('b1') == [
+        BatchEvent(NOW, BatchState.PREPARED, ''),
+        BatchEvent(later, BatchState.APPROVED, 'approved at the prompt'),
+        BatchEvent(later, BatchState.SENT, ''),
+    ]
+    assert ledger.batch_events('b2') == [BatchEvent(NOW, BatchState.PREPARED, '')]
+    with pytest.raises(LedgerError, match='no batch nope'):
+        ledger.batch_events('nope')
+
+
+def test_a_batch_has_one_order_per_instrument(ledger: Ledger):
+    """The order formula nets everything into one order per instrument."""
+    two = (
+        NewOrder('b1-1', BUY, MARKET_ON_OPEN),
+        NewOrder('b1-2', Order(SPY, Side.SELL, 1), MARKET_ON_OPEN),
+    )
+
+    with pytest.raises(LedgerError, match='cannot be stored'):
+        ledger.create_batch(new_batch(orders=two), at=NOW)
+
+
+@pytest.mark.parametrize(
+    'order_type', [OrderType.MARKET_ON_CLOSE, OrderType.LIMIT_ON_CLOSE]
+)
+def test_an_order_for_the_close_is_a_day_order(ledger: Ledger, order_type: OrderType):
+    """It cannot also be for the opening auction."""
+    limit = Decimal(5) if order_type is OrderType.LIMIT_ON_CLOSE else None
+    terms = OrderTerms(order_type, TimeInForce.OPENING_AUCTION, limit)
+
+    with pytest.raises(LedgerError, match='is a day order'):
+        ledger.create_batch(new_batch(orders=(NewOrder('b1-1', BUY, terms),)), at=NOW)
+
+    day = OrderTerms(order_type, TimeInForce.DAY, limit)
+    ledger.create_batch(new_batch(orders=(NewOrder('b1-1', BUY, day),)), at=NOW)
+    assert ledger.orders('b1')[0].terms == day
+
+
 # One unfinished batch per account.
 
 
@@ -417,8 +466,10 @@ def test_a_second_approved_batch_is_not_sent_while_the_first_is_unfinished(
     assert ledger.orders('b2')[0].state is None
 
 
-def test_an_open_difference_blocks_a_new_batch_until_it_is_explained(ledger: Ledger):
-    """A difference stops new batches until the owner explains it."""
+def test_an_open_difference_blocks_a_new_batch_until_an_adjustment_explains_it(
+    ledger: Ledger,
+):
+    """A difference stops new batches until the owner records an adjustment event."""
     number = ledger.open_difference(
         ACCOUNT, 'IB holds 3 shares more than the ledger', at=NOW
     )
@@ -433,28 +484,64 @@ def test_an_open_difference_blocks_a_new_batch_until_it_is_explained(ledger: Led
     with pytest.raises(LedgerError, match='open difference'):
         ledger.create_batch(new_batch(), at=NOW)
 
-    ledger.close_difference(number, 'manual trade on 2026-06-11', at=NOW)
+    explained_by = ledger.record_adjustment(adjustment(kind='manual trade', quantity=3))
+    ledger.close_difference(number, explained_by, at=NOW)
 
     assert ledger.open_differences(ACCOUNT) == []
     ledger.create_batch(new_batch(), at=NOW)
 
 
-def test_a_difference_is_closed_once_and_with_an_explanation(ledger: Ledger):
+def test_a_difference_is_closed_once_by_an_adjustment_of_its_account(ledger: Ledger):
     """An unexplained close would hide it."""
     number = ledger.open_difference(ACCOUNT, 'cash below zero', at=NOW)
+    elsewhere = ledger.record_adjustment(adjustment(account=OTHER_ACCOUNT))
+    deposit = ledger.record_adjustment(
+        adjustment(kind='deposit', contract_id=None, quantity=None)
+    )
     as_text: Any = str(number)
 
-    with pytest.raises(TypeError, match='explanation'):
-        ledger.close_difference(number, ' ', at=NOW)
+    with pytest.raises(LedgerError, match='no open difference'):
+        ledger.close_difference(number, elsewhere, at=NOW)
+    with pytest.raises(LedgerError, match='no open difference'):
+        ledger.close_difference(number, deposit + 5, at=NOW)
     with pytest.raises(TypeError, match='difference_id'):
-        ledger.close_difference(as_text, 'typed as text', at=NOW)
+        ledger.close_difference(as_text, deposit, at=NOW)
+    with pytest.raises(TypeError, match='adjustment_id'):
+        ledger.close_difference(number, as_text, at=NOW)
     assert ledger.open_differences(ACCOUNT)
 
-    ledger.close_difference(number, 'deposit recorded', at=NOW)
+    ledger.close_difference(number, deposit, at=NOW)
     with pytest.raises(LedgerError, match='no open difference'):
-        ledger.close_difference(number, 'again', at=NOW)
+        ledger.close_difference(number, deposit, at=NOW)
     with pytest.raises(LedgerError, match='no open difference'):
-        ledger.close_difference(number + 1, 'never opened', at=NOW)
+        ledger.close_difference(number + 1, deposit, at=NOW)
+
+
+def test_a_finished_batch_lets_the_next_approved_batch_be_sent(ledger: Ledger):
+    """Several batches may wait approved; they are sent one after another."""
+    approved_batch(ledger, 'b1')
+    approved_batch(ledger, 'b2')
+    ledger.plan_orders('b1', at=NOW)
+    ledger.set_order_state(
+        'b1-1', update(OrderState.DENIED, 0, Source.SUBMITTING_RUN), at=NOW
+    )
+
+    ledger.plan_orders('b2', at=NOW)
+
+    assert [b.batch_id for b in ledger.batches(ACCOUNT, BatchState.SENT)] == [
+        'b1',
+        'b2',
+    ]
+    assert [r.client_order_id for r in ledger.unfinished_orders(ACCOUNT)] == ['b2-1']
+
+
+def test_an_open_difference_stops_sending_too(ledger: Ledger):
+    """Not only preparing."""
+    approved_batch(ledger)
+    ledger.open_difference(ACCOUNT, 'position differs', at=NOW)
+
+    with pytest.raises(LedgerError, match='open difference'):
+        ledger.plan_orders('b1', at=NOW)
 
 
 # Closing a batch.
@@ -481,7 +568,9 @@ def test_a_batch_does_not_close_over_an_open_difference(ledger: Ledger):
 
     assert not ledger.close_batch('b1', at=NOW)
 
-    ledger.close_difference(number, 'split recorded', at=NOW)
+    ledger.close_difference(
+        number, ledger.record_adjustment(adjustment(kind='split')), at=NOW
+    )
     assert ledger.close_batch('b1', at=NOW)
 
 
@@ -541,7 +630,6 @@ def test_a_final_order_never_changes(ledger: Ledger):
         (OrderState.SUBMITTED, 5),
         (OrderState.SUBMITTED, 10),
         (OrderState.PARTIALLY_FILLED, 0),
-        (OrderState.PARTIALLY_FILLED, 10),
         (OrderState.FILLED, 9),
         (OrderState.FILLED, 0),
         (OrderState.EXPIRED, 10),
@@ -570,6 +658,7 @@ def test_the_filled_quantity_must_fit_the_state(
         (OrderState.SUBMITTED, 0),
         (OrderState.PARTIALLY_FILLED, 1),
         (OrderState.PARTIALLY_FILLED, 9),
+        (OrderState.PARTIALLY_FILLED, 10),
         (OrderState.FILLED, 10),
         (OrderState.CANCELLED, 9),
         (OrderState.EXPIRED, 0),
@@ -701,14 +790,17 @@ def test_a_refused_update_stores_no_ids(ledger: Ledger):
 def test_the_venue_id_becomes_the_perm_id_and_then_stays(ledger: Ledger):
     """A second permId under one order is a case for the owner."""
     order_id = sent_batch(ledger)
+    other = sent_batch(ledger, 'b2', OTHER_ACCOUNT)
 
     ledger.record_ib_ids(order_id, IbIds(7, '41'), at=NOW)
+    with pytest.raises(LedgerError, match='needs an owner resolution'):
+        ledger.record_ib_ids(order_id, IbIds(7, '42'), at=NOW)
     ledger.record_ib_ids(order_id, IbIds(7, 'PERM-123456789'), at=NOW)
     ledger.record_ib_ids(order_id, IbIds(7, 'PERM-123456789'), at=NOW)
 
-    for other in ('PERM-999', '41'):
+    for another in ('PERM-999', '41'):
         with pytest.raises(LedgerError, match='needs an owner resolution'):
-            ledger.record_ib_ids(order_id, IbIds(7, other), at=NOW)
+            ledger.record_ib_ids(order_id, IbIds(7, another), at=NOW)
     record = ledger.order(order_id)
     assert (record.client_id, record.venue_order_id) == (7, 'PERM-123456789')
     notes = [event.note for event in ledger.order_events(order_id)]
@@ -717,6 +809,28 @@ def test_the_venue_id_becomes_the_perm_id_and_then_stays(ledger: Ledger):
         'ids: client 7, venue 41',
         'ids: client 7, venue PERM-123456789',
         'ids: client 7, venue PERM-123456789',
+    ]
+    assert [event.note for event in ledger.order_events(other)] == ['']
+
+
+def test_an_acknowledgments_ids_are_in_its_event(ledger: Ledger):
+    """With the note, if there is one."""
+    order_id = sent_batch(ledger)
+
+    ledger.set_order_state(
+        order_id, update(OrderState.SUBMITTED, ids=IbIds(7, '41')), at=NOW
+    )
+    ledger.set_order_state(
+        order_id,
+        update(
+            OrderState.PARTIALLY_FILLED, 2, note='seen live', ids=IbIds(7, 'PERM-5')
+        ),
+        at=NOW,
+    )
+
+    assert [event.note for event in ledger.order_events(order_id)][1:] == [
+        'ids: client 7, venue 41',
+        'ids: client 7, venue PERM-5 seen live',
     ]
 
 
@@ -1003,15 +1117,16 @@ def test_a_ledger_is_created_once(tmp_path: Path):
     path = tmp_path / 'ledger.sqlite'
     Ledger.create(path).close()
 
-    with pytest.raises(LedgerError, match='already exists'):
+    with pytest.raises(LedgerError, match='cannot create a ledger'):
         Ledger.create(path)
+    Ledger.open(path).close()
 
 
 def test_a_mistyped_path_does_not_give_an_empty_ledger(tmp_path: Path):
     """An empty ledger has no unfinished order and no kill switch."""
     missing = tmp_path / 'ledgr.sqlite'
 
-    with pytest.raises(LedgerError, match='no ledger at'):
+    with pytest.raises(LedgerError, match='cannot open a ledger'):
         Ledger.open(missing)
     assert not missing.exists()
 
@@ -1024,7 +1139,7 @@ def test_a_ledger_of_another_schema_version_is_refused(tmp_path: Path):
     raw.execute(f'PRAGMA user_version = {SCHEMA_VERSION + 1}')
     raw.close()
 
-    with pytest.raises(LedgerError, match='not a ledger of schema version'):
+    with pytest.raises(LedgerError, match=f'schema version {SCHEMA_VERSION + 1}'):
         Ledger.open(path)
 
 
@@ -1038,7 +1153,7 @@ def test_another_database_is_refused_whatever_its_version(tmp_path: Path, versio
     raw.commit()
     raw.close()
 
-    with pytest.raises(LedgerError, match='not a ledger of schema version'):
+    with pytest.raises(LedgerError, match='is not a usable ledger'):
         Ledger.open(path)
 
 
@@ -1049,7 +1164,7 @@ def test_a_file_that_is_not_a_database_is_refused(tmp_path: Path):
         'this is not a database, and it is long enough to have a header ' * 4
     )
 
-    with pytest.raises(LedgerError, match='is not a ledger'):
+    with pytest.raises(LedgerError, match='ledger'):
         Ledger.open(path)
 
 
@@ -1075,6 +1190,84 @@ def test_the_database_itself_refuses_what_the_code_should_never_write(tmp_path: 
             raw.execute(insert, row)
     raw.execute(insert, ('o1', 'b1', SPY, 'buy', 'market', 'day', 'planned'))
     raw.close()
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        'ALTER TABLE fill ADD COLUMN extra TEXT',
+        'ALTER TABLE batch DROP COLUMN snapshot',
+        'CREATE TABLE extra (x)',
+        'DROP TABLE kill_switch_event',
+        'CREATE UNIQUE INDEX one_venue_id ON "order" (venue_order_id)',
+        'CREATE TRIGGER t AFTER INSERT ON fill BEGIN DELETE FROM fill; END',
+        'PRAGMA journal_mode = WAL',
+    ],
+)
+def test_a_ledger_that_another_program_changed_is_refused(tmp_path: Path, change: str):
+    """Its tables, indexes and journal mode must be exactly the ledger's."""
+    path = tmp_path / 'ledger.sqlite'
+    Ledger.create(path).close()
+    raw = sqlite3.connect(path)
+    raw.execute(change)
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(LedgerError, match='is not a usable ledger'):
+        Ledger.open(path)
+
+
+def test_a_ledger_that_cannot_be_written_is_refused_when_opened(tmp_path: Path):
+    """Not at the first write, in the middle of a run."""
+    path = tmp_path / 'ledger.sqlite'
+    Ledger.create(path).close()
+    path.chmod(0o400)
+
+    with pytest.raises(LedgerError, match='read-only'):
+        Ledger.open(path)
+
+
+def test_a_ledger_that_fails_to_be_created_leaves_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An empty file would be refused for ever by both create and open."""
+    path = tmp_path / 'ledger.sqlite'
+    monkeypatch.setattr(ledger_module, '_TABLES', 'CREATE TABLE broken (')
+
+    with pytest.raises(sqlite3.OperationalError):
+        Ledger.create(path)
+
+    assert not path.exists()
+
+
+def test_a_ledger_is_not_created_in_a_missing_directory(tmp_path: Path):
+    """With the ledger's own error."""
+    with pytest.raises(LedgerError, match='cannot create a ledger'):
+        Ledger.create(tmp_path / 'missing' / 'ledger.sqlite')
+
+
+def test_an_interrupt_inside_a_write_undoes_it_and_the_ledger_stays_usable(
+    ledger: Ledger,
+):
+    """Ctrl-C between two statements of one change."""
+    approved_batch(ledger)
+    interrupted = new_batch('b2', orders=(NewOrder('b2-1', BUY, MARKET_ON_OPEN),))
+
+    def interrupt(*_: object) -> str:
+        raise KeyboardInterrupt
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ledger_module, '_text', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            ledger.targets('b1')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ledger_module, 'check_batch_transition', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            ledger.plan_orders('b1', at=NOW)
+
+    assert ledger.batch('b1').state is BatchState.APPROVED
+    ledger.create_batch(interrupted, at=NOW)
+    ledger.plan_orders('b1', at=NOW)
 
 
 def test_two_connections_see_each_others_writes(tmp_path: Path):

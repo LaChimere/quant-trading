@@ -6,6 +6,7 @@ transaction that checks the state model first, so a crash leaves either the
 old rows or the new ones. Times are stored as UTC text, amounts as decimal text.
 """
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ class AdjustmentSource(StrEnum):
 
 
 _LIMIT_TYPES = frozenset({OrderType.LIMIT, OrderType.LIMIT_ON_CLOSE})
+_CLOSE_TYPES = frozenset({OrderType.MARKET_ON_CLOSE, OrderType.LIMIT_ON_CLOSE})
 
 
 def _one_of(values: type[StrEnum]) -> str:
@@ -108,7 +110,7 @@ CREATE TABLE "order" (
     venue_order_id TEXT,
     cancel_requested_at TEXT
 ) STRICT;
-CREATE INDEX order_batch ON "order" (batch_id);
+CREATE UNIQUE INDEX order_batch_contract ON "order" (batch_id, contract_id);
 CREATE TABLE order_event (
     client_order_id TEXT NOT NULL REFERENCES "order",
     at TEXT NOT NULL,
@@ -145,7 +147,7 @@ CREATE TABLE difference (
     opened_at TEXT NOT NULL,
     description TEXT NOT NULL,
     closed_at TEXT,
-    explanation TEXT
+    adjustment_id INTEGER REFERENCES adjustment
 ) STRICT;
 CREATE TABLE kill_switch_event (
     account TEXT NOT NULL,
@@ -154,19 +156,26 @@ CREATE TABLE kill_switch_event (
     reason TEXT NOT NULL
 ) STRICT;
 """
-_TABLE_NAMES = frozenset(
-    {
-        'batch',
-        'batch_event',
-        'target',
-        'order',
-        'order_event',
-        'fill',
-        'adjustment',
-        'difference',
-        'kill_switch_event',
-    }
-)
+
+
+def _expected_schema() -> frozenset[tuple[str, str, str]]:
+    """Return the type, name and SQL of every object a ledger file holds."""
+    scratch = sqlite3.connect(':memory:')
+    try:
+        for statement in _TABLES.split(';'):
+            if statement.strip():
+                scratch.execute(statement)
+        return _schema_of(scratch)
+    finally:
+        scratch.close()
+
+
+def _schema_of(connection: sqlite3.Connection) -> frozenset[tuple[str, str, str]]:
+    """Return the type, name and SQL of every object the file's author created."""
+    rows = connection.execute(
+        'SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL'
+    ).fetchall()
+    return frozenset((str(kind), str(name), str(sql)) for kind, name, sql in rows)
 
 
 class LedgerError(ValueError):
@@ -277,6 +286,15 @@ class OrderUpdate:
     """An owner resolution carries its evidence here."""
     ids: IbIds | None = None
     """Stored in the same transaction, as on an acknowledgment."""
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEvent:
+    """One recorded state of a batch, such as its approval."""
+
+    at: datetime
+    state: BatchState
+    note: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +420,9 @@ def _terms(terms: object) -> tuple[str, str, str | None]:
         OrderType(terms.order_type),
         TimeInForce(terms.time_in_force),
     )
+    if order_type in _CLOSE_TYPES and time_in_force is not TimeInForce.DAY:
+        message = f'a {order_type} order is a day order, not {time_in_force}'
+        raise LedgerError(message)
     if (order_type in _LIMIT_TYPES) != (terms.limit_price is not None):
         wants = 'needs a' if order_type in _LIMIT_TYPES else 'takes no'
         message = f'a {order_type} order {wants} limit price'
@@ -412,13 +433,18 @@ def _terms(terms: object) -> tuple[str, str, str | None]:
     return order_type, time_in_force, limit
 
 
+def _ids_note(ids: IbIds) -> str:
+    """Describe IB ids for an order event."""
+    return f'ids: client {ids.client_id}, venue {ids.venue_order_id}'
+
+
 def _filled_fits(state: OrderState, filled: int, quantity: int) -> bool:
     """Tell whether a filled quantity is possible in a state."""
     match state:
         case OrderState.PLANNED | OrderState.DENIED | OrderState.SUBMITTED:
             return filled == 0
         case OrderState.PARTIALLY_FILLED:
-            return 0 < filled < quantity
+            return filled > 0
         case OrderState.FILLED:
             return filled == quantity
         case OrderState.CANCELLED | OrderState.EXPIRED:
@@ -489,67 +515,75 @@ class Ledger:
 
     @classmethod
     def create(cls, path: Path) -> Self:
-        """Create a new ledger file at `path`; refuse a path that already exists."""
-        if path.exists():
-            message = f'{path} already exists'
-            raise LedgerError(message)
-        ledger = cls(cls._connect(path, 'rwc'))
+        """Create a new ledger file at `path`; refuse a path that already exists.
+
+        The file is claimed first, so of several processes one creates it. If
+        writing the tables fails, the file is removed again.
+        """
         try:
-            ledger._write_schema()
+            path.open('x').close()
+        except OSError as error:
+            message = f'cannot create a ledger at {path}: {error}'
+            raise LedgerError(message) from error
+        try:
+            ledger = cls(cls._connect(path, 'rw'))
+            try:
+                with ledger._transaction():
+                    for statement in _TABLES.split(';'):
+                        if statement.strip():
+                            ledger._db.execute(statement)
+                    ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+            except BaseException:
+                ledger.close()
+                raise
         except BaseException:
-            ledger.close()
+            path.unlink()
             raise
         return ledger
-
-    def _write_schema(self) -> None:
-        """Create the tables in an empty file, as one transaction."""
-        with self._transaction():
-            if self._db.execute('SELECT count(*) FROM sqlite_schema').fetchone() != (
-                0,
-            ):
-                message = 'the file was created by another process'
-                raise LedgerError(message)
-            for statement in _TABLES.split(';'):
-                if statement.strip():
-                    self._db.execute(statement)
-            self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
     @classmethod
     def open(cls, path: Path) -> Self:
         """Open an existing ledger file.
 
         A missing file is an error, so a mistyped path never gives an empty
-        ledger. A file that is not a ledger of this schema version is refused
-        and never changed.
+        ledger. A file that is not exactly a ledger of this schema version,
+        that cannot be written, or that another program has switched to
+        another journal mode is refused and never changed.
         """
-        try:
-            connection = cls._connect(path, 'rw')
-        except sqlite3.OperationalError as error:
-            message = f'no ledger at {path}: {error}'
-            raise LedgerError(message) from error
-        except sqlite3.DatabaseError as error:
-            message = f'{path} is not a ledger: {error}'
-            raise LedgerError(message) from error
-        try:
-            (version,) = connection.execute('PRAGMA user_version').fetchone()
-            tables = frozenset[str](
-                str(name)
-                for (name,) in connection.execute(
-                    "SELECT name FROM sqlite_schema WHERE type = 'table'"
-                )
-            )
-        except sqlite3.DatabaseError as error:
-            connection.close()
-            message = f'{path} is not a ledger: {error}'
-            raise LedgerError(message) from error
-        if version != SCHEMA_VERSION or tables != _TABLE_NAMES:
-            connection.close()
+        if path.is_file() and not (
+            os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)
+        ):
             message = (
-                f'{path} is not a ledger of schema version {SCHEMA_VERSION} '
-                f'(found version {version})'
+                f'cannot open a ledger at {path}: the file or its folder is read-only'
             )
             raise LedgerError(message)
+        try:
+            connection = cls._connect(path, 'rw')
+        except sqlite3.DatabaseError as error:
+            message = f'cannot open a ledger at {path}: {error}'
+            raise LedgerError(message) from error
+        try:
+            problem = cls._problem(connection)
+        except sqlite3.DatabaseError as error:
+            problem = str(error)
+        if problem:
+            connection.close()
+            message = f'{path} is not a usable ledger: {problem}'
+            raise LedgerError(message)
         return cls(connection)
+
+    @staticmethod
+    def _problem(connection: sqlite3.Connection) -> str:
+        """Say what is wrong with an opened file, or return an empty string."""
+        (version,) = connection.execute('PRAGMA user_version').fetchone()
+        if version != SCHEMA_VERSION:
+            return f'schema version {version}, not {SCHEMA_VERSION}'
+        if _schema_of(connection) != _expected_schema():
+            return "its tables are not the ledger's"
+        (journal,) = connection.execute('PRAGMA journal_mode').fetchone()
+        if journal != 'delete':
+            return f'journal mode {journal}, not delete'
+        return ''
 
     def close(self) -> None:
         """Close the file."""
@@ -558,8 +592,8 @@ class Ledger:
     @contextmanager
     def _transaction(self) -> Generator[None]:
         """Run the block as one write transaction, undone if it or its commit fails."""
-        self._db.execute('BEGIN IMMEDIATE')
         try:
+            self._db.execute('BEGIN IMMEDIATE')
             yield
             self._db.execute('COMMIT')
         except BaseException:
@@ -676,6 +710,18 @@ class Ledger:
             (batch_id,),
         ).fetchall()
         return [Target(row[0], row[1], row[2], Decimal(row[3])) for row in rows]
+
+    def batch_events(self, batch_id: str) -> list[BatchEvent]:
+        """Return a batch's recorded states, oldest first."""
+        self.batch(batch_id)
+        rows = self._db.execute(
+            'SELECT at, state, note FROM batch_event WHERE batch_id = ? ORDER BY rowid',
+            (batch_id,),
+        ).fetchall()
+        return [
+            BatchEvent(datetime.fromisoformat(row[0]), BatchState(row[1]), row[2])
+            for row in rows
+        ]
 
     def _set_batch_state(
         self, batch: BatchRecord, new: BatchState, at: str, note: str
@@ -835,10 +881,11 @@ class Ledger:
             )
             raise LedgerError(message)
         held = record.venue_order_id
+        to_perm_id = venue_order_id.startswith(_PERM_PREFIX)
         if (
             held is not None
-            and held.startswith(_PERM_PREFIX)
             and held != venue_order_id
+            and (held.startswith(_PERM_PREFIX) or not to_perm_id)
         ):
             message = (
                 f'order {record.client_order_id} already has {held}; '
@@ -885,6 +932,7 @@ class Ledger:
                 raise LedgerError(message)
             if update.ids is not None:
                 self._store_ids(record, update.ids)
+                note = f'{_ids_note(update.ids)} {note}'.strip()
             self._db.execute(
                 'UPDATE "order" SET state = ?, filled_quantity = ? WHERE client_order_id = ?',
                 (new, filled, client_order_id),
@@ -913,7 +961,7 @@ class Ledger:
                     Source.IB_RECORD,
                     record.state,
                     record.filled_quantity,
-                    f'ids: client {ids.client_id}, venue {ids.venue_order_id}',
+                    _ids_note(ids),
                 ),
             )
 
@@ -1067,22 +1115,27 @@ class Ledger:
         return _count('difference_id', cursor.lastrowid, minimum=1)
 
     def close_difference(
-        self, difference_id: int, explanation: str, *, at: datetime
+        self, difference_id: int, adjustment_id: int, *, at: datetime
     ) -> None:
-        """Close an open difference with the owner's explanation."""
-        row = (
-            _moment('at', at),
-            _text('explanation', explanation),
-            _count('difference_id', difference_id, minimum=1),
-        )
+        """Close an open difference with the adjustment event that explains it.
+
+        The adjustment must be one of the same account.
+        """
+        moment = _moment('at', at)
+        _count('difference_id', difference_id, minimum=1)
+        _count('adjustment_id', adjustment_id, minimum=1)
         with self._transaction():
             changed = self._db.execute(
-                'UPDATE difference SET closed_at = ?, explanation = ? '
-                'WHERE difference_id = ? AND closed_at IS NULL',
-                row,
+                'UPDATE difference SET closed_at = ?, adjustment_id = ? '
+                'WHERE difference_id = ? AND closed_at IS NULL AND account = '
+                '(SELECT account FROM adjustment WHERE adjustment_id = ?)',
+                (moment, adjustment_id, difference_id, adjustment_id),
             ).rowcount
             if changed != 1:
-                message = f'no open difference {difference_id}'
+                message = (
+                    f'no open difference {difference_id} on the account of '
+                    f'adjustment {adjustment_id}'
+                )
                 raise LedgerError(message)
 
     def open_differences(self, account: str) -> list[Difference]:
