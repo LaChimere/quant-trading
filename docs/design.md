@@ -57,10 +57,11 @@
 - **One run per account at a time.** A run holds the account's run lock, an operating-system file lock, from start to exit, and writes its process id into the lock file. The operating system releases the lock when the process ends, even after a crash. Without it, two runs started minutes apart can both send the same order (a, state model, 2026-12-08).
 
   Where the text above is silent, the code does the following. The owner has not confirmed these readings:
-  1. **Lock file.** One file per account, `<account>.lock`, in a folder given by configuration; the account id must be letters and digits. The file is created when missing and never deleted, so a stale process id may remain in an unheld file.
-  2. **Kind of lock.** A POSIX `flock`, which works on macOS and Linux and not on Windows. It belongs to the open file: a child process made by forking keeps it held after the run ends, so a run must not leave forked children behind.
-  3. **Waiting.** A run that finds the lock held stops at once and names the holder's process id. The kill-switch tool and the clearing command wait for a time they choose.
-  4. **Asking who holds it.** The question only probes the file. A run that starts in the instant of a probe finds the lock held and stops.
+  1. **Lock file.** One file per account, `<account>.lock`, in a folder given by configuration; the account id must be 1 to 32 letters and digits. The file is created when missing and never deleted. A symbolic link in its place is refused.
+  2. **Kind of lock.** A POSIX record lock (`fcntl`), on macOS and Linux only. A forked child does not inherit it. The process loses it by closing any descriptor of the lock file, so the module makes Python refuse to open a held lock file again in the holder's process; code that opens files without Python is not stopped. A BSD `flock` was tried first and dropped: a forked child keeps it held, it cannot name its holder, and a probe of it can refuse a starting run (review of the run lock, 2026-12-11).
+  3. **The holder's id.** The kernel reports it, so section 4.4's tool signals the process that holds the lock now, not an id left in the file. The id in the file is for a person to read. Between asking and signalling the holder can still end and its id be reused; the tool narrows that by asking again before each signal, as section 4.4 says, and nothing closes it entirely.
+  4. **Waiting.** A run that finds the lock held stops at once and names the holder's process id. The kill-switch tool, the clearing command and the single-order cancel wait for a time they choose, ten minutes at most, trying every 50 ms; a run started in between can take the lock first.
+  5. **Not told apart.** The lock does not record whether its holder is a run or a tool, and a lock file that is deleted while held lets a second process lock a new file of the same name.
 
 ### 4.1 Order states and recovery
 

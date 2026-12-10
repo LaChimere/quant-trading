@@ -1,5 +1,6 @@
 """The run lock of design sections 4 and 4.4."""
 
+import fcntl
 import os
 import signal
 import subprocess
@@ -9,12 +10,24 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from quant_trading.runlock import RunLock, RunLockHeldError, holder, lock_path
+from quant_trading.runlock import (
+    RunLock,
+    RunLockHeldError,
+    RunLockReopenedError,
+    holder,
+    lock_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+ASK = (
+    'import sys; from pathlib import Path; '
+    'from quant_trading.runlock import holder; '
+    "print('asking', flush=True)\n"
+    'while True: holder(Path(sys.argv[1]))'
+)
 HOLD = (
     'import sys, time; from pathlib import Path; '
     'from quant_trading.runlock import RunLock; '
@@ -58,18 +71,42 @@ def test_an_account_that_is_not_letters_and_digits_is_refused(tmp_path: Path, ba
 
 
 def test_a_held_lock_carries_the_holders_process_id(path: Path):
-    """The kill switch reads it from the file."""
+    """In the file for a person to read, and from the kernel for the program."""
     with RunLock.acquire(path):
-        assert path.read_text() == f'{os.getpid()}\n'
         assert holder(path) == os.getpid()
+
+    assert path.read_text() == f'{os.getpid()}\n'
+
+
+def test_the_holder_cannot_open_its_own_lock_file(path: Path):
+    """Closing any descriptor of the file would release the lock without notice."""
+    with RunLock.acquire(path):
+        with pytest.raises(
+            RunLockReopenedError, match='opening it would release the lock'
+        ):
+            path.read_text()
+        with pytest.raises(RunLockReopenedError):
+            os.open(path, os.O_RDONLY)
+        (path.parent / 'other.txt').write_text('other files open as usual')
+
+        other = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+            [sys.executable, '-c', HOLD, str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert f'process {os.getpid()} holds the run lock' in other.stderr
+
+    assert path.read_text() == f'{os.getpid()}\n'
 
 
 def test_a_new_holder_replaces_the_last_holders_process_id(path: Path):
     """A longer id left behind must not leave digits after the new one."""
     path.write_text('99999999999999\n')
 
-    with RunLock.acquire(path):
-        assert path.read_text() == f'{os.getpid()}\n'
+    RunLock.acquire(path).release()
+
+    assert path.read_text() == f'{os.getpid()}\n'
 
 
 def test_a_second_holder_is_refused_and_told_who_holds_the_lock(path: Path):
@@ -173,18 +210,132 @@ def test_a_negative_wait_is_refused(path: Path):
     assert not path.exists()
 
 
-def test_a_held_lock_without_a_process_id_is_reported_as_held(path: Path):
-    """A holder caught between locking and writing its id."""
-    with RunLock.acquire(path):
-        path.write_text('')
+def test_the_holder_comes_from_the_kernel_not_from_the_file(
+    path: Path, other_process: subprocess.Popen[str]
+):
+    """A stale or wrong id in the file is never reported, so it is never signalled."""
+    for content in ('', '1\n', '424242\n', 'not a number'):
+        _overwrite(path, content)
 
-        with pytest.raises(RunLockHeldError, match='another process holds') as refused:
-            holder(path)
-        with pytest.raises(RunLockHeldError) as again:
+        assert holder(path) == other_process.pid
+        with pytest.raises(RunLockHeldError) as refused:
             RunLock.acquire(path)
+        assert refused.value.pid == other_process.pid
 
-    assert refused.value.pid is None
-    assert again.value.pid is None
+
+def _overwrite(path: Path, content: str) -> None:
+    """Change a lock file's content the way another program might, keeping the file."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC)
+    try:
+        os.write(descriptor, content.encode())
+    finally:
+        os.close(descriptor)
+
+
+def test_asking_for_the_holder_never_gets_in_a_runs_way(path: Path):
+    """The question takes no lock: a run that starts meanwhile is not refused."""
+    asking = subprocess.Popen(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, '-c', ASK, str(path)], stdout=subprocess.PIPE, text=True
+    )
+    assert asking.stdout is not None
+    assert asking.stdout.readline().strip() == 'asking'
+    try:
+        for _ in range(2000):
+            RunLock.acquire(path).release()
+    finally:
+        asking.kill()
+        asking.wait()
+
+
+FORK = (
+    'import os, sys, time; from pathlib import Path; '
+    'from quant_trading.runlock import RunLock; '
+    'lock = RunLock.acquire(Path(sys.argv[1])); '
+    'child = os.fork(); '
+    "print(child or 'child', flush=True) if child else None; time.sleep(120)"
+)
+
+
+def test_a_forked_child_does_not_keep_the_lock(path: Path):
+    """A run that is killed frees the lock even if a child process lives on."""
+    parent = subprocess.Popen(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, '-c', FORK, str(path)], stdout=subprocess.PIPE, text=True
+    )
+    assert parent.stdout is not None
+    child = int(parent.stdout.readline())
+    try:
+        assert holder(path) == parent.pid
+
+        parent.kill()
+        parent.wait()
+
+        assert holder(path) is None
+        RunLock.acquire(path).release()
+    finally:
+        os.kill(child, signal.SIGKILL)
+
+
+def test_this_process_cannot_take_its_own_lock_twice(path: Path):
+    """Also not from another thread: the second attempt names this process."""
+    with RunLock.acquire(path):
+        with pytest.raises(RunLockHeldError) as refused:
+            RunLock.acquire(path)
+        assert refused.value.pid == os.getpid()
+        assert holder(path) == os.getpid()
+
+        other = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+            [sys.executable, '-c', HOLD, str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert f'process {os.getpid()} holds the run lock' in other.stderr
+
+
+@pytest.mark.parametrize('bad', [float('nan'), float('inf'), 1e308, 601])
+def test_a_wait_that_would_never_end_is_refused(path: Path, bad: float):
+    """The longest wait is ten minutes."""
+    with pytest.raises(ValueError, match='wait_seconds must be from 0 to'):
+        RunLock.acquire(path, wait_seconds=bad)
+
+
+@pytest.mark.parametrize('bad', [True, '1', None])
+def test_a_wait_that_is_not_a_number_is_refused(path: Path, bad: Any):
+    """True would be read as one second."""
+    with pytest.raises(TypeError, match='wait_seconds must be a number'):
+        RunLock.acquire(path, wait_seconds=bad)
+
+
+def test_a_lock_file_that_is_a_symbolic_link_is_refused(path: Path, tmp_path: Path):
+    """The lock must be the file itself, wherever a link points."""
+    target = tmp_path / 'elsewhere'
+    target.touch()
+    path.symlink_to(target)
+
+    with pytest.raises(OSError, match=r'symbolic link|Too many levels'):
+        RunLock.acquire(path)
+
+
+def test_a_lock_file_replaced_while_it_is_being_locked_is_refused(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The lock would be on a file that no longer has the account's name."""
+    real = fcntl.fcntl
+
+    def lock_then_replace(descriptor: int, command: int, argument: bytes) -> bytes:
+        answer = real(descriptor, command, argument)
+        if command == fcntl.F_SETLK:
+            path.rename(path.with_suffix('.moved'))
+            path.touch()
+        return answer
+
+    monkeypatch.setattr(fcntl, 'fcntl', lock_then_replace)
+
+    with pytest.raises(OSError, match='was replaced while it was being locked'):
+        RunLock.acquire(path)
+
+    monkeypatch.undo()
+    RunLock.acquire(path).release()
 
 
 def test_a_lock_in_a_missing_folder_is_an_error(tmp_path: Path):
