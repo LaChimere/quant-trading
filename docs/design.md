@@ -287,7 +287,7 @@ These need a brokerage login, so the owner runs them.
 
 ## 11. Verification
 
-Each layer passes before the next starts. Layers 1 to 3 need no brokerage login and run automatically on every change.
+Each layer passes before the next starts. Layers 1 to 3 need no brokerage login. GitHub Actions runs them on every pull request.
 
 | Layer | Covers | How | Run by |
 |---|---|---|---|

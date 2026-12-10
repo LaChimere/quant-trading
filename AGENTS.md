@@ -64,6 +64,9 @@ Pull requests are squash-merged. Do not use merge commits or rebase merges.
 - Do not name a directory under `src` or `tests` after an ignored one, such as
   `target`, `lib`, `build`, `env` or `logs`, or start its name with a dot. Git or
   a checker would skip it. `tests/test_layout.py` guards against this.
+- A pull request that changes `.github/workflows/`, `.pre-commit-config.yaml` or
+  a checker's configuration says so at the top of its description. Such a pull
+  request is judged by the checks it changes.
 
 ## Checks
 

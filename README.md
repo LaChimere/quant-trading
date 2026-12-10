@@ -28,6 +28,9 @@ Run the tests:
 uv run --locked pytest
 ```
 
+GitHub Actions runs the gate and the tests on every pull request
+(`.github/workflows/ci.yml`).
+
 ## Fix
 
 Apply safe lint fixes and formatting, then rerun the gate:
