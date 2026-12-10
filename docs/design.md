@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Section 4.2 holds two provisional rules that await the owner's decision.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -110,11 +110,19 @@
   A failing order is left out and listed as blocked in the approval report (D10). The projected cash is computed without the blocked orders.
 
   How the checks apply:
-  - Caps and the minimum trade size are order values at the price used for share counts. A value equal to a cap or to the minimum passes.
+  - Caps and the minimum trade size are order values at the price used for share counts. A buy or a partial sell must be worth less than the per-order cap and at least the minimum. No order may be worth more than IBKR's precautionary limit. A batch may send as many orders as the order cap.
   - A sell whose target is zero is a full exit, also when part of the exit is already working at IB.
-  - The cash buffer is a share of the batch's buy value.
-  - A batch with more orders than the cap sends nothing: every order is blocked. When cash does not cover the buys with the buffer, every buy is blocked and the sells go ahead.
-  - Four conditions stop the run instead of blocking an order: a held or on-order instrument without a target, a short position, working sells for more than is held, and an order without a price.
+  - Working orders are read as buys and sells separately. A sell together with the sells already working may not exceed the position. Cash must also cover the buys already working.
+  - The cash buffer covers both legs: cash must not go negative when the buys, new and working, fill dearer and the sells that fund them fill cheaper by the buffer rate. `cash` is IB's cash balance, never buying power.
+  - The run stops, with nothing planned, on negative cash, a short position, working sells for more than is held, a held or on-order instrument without a target, or an order or working buy without a price.
+
+  Provisional, until the owner decides. The design does not say which orders fail a batch-wide check:
+  - When cash does not cover the buys, every buy is blocked and the sells go ahead. A rotation can then sit in cash until the next evaluation. The alternative is to send nothing.
+  - When the batch would send more orders than the order cap, nothing is sent, full exits included, until the owner raises the cap. Orders blocked for another reason are not counted. The alternatives are to let full exits or all sells through.
+
+  What this asks of other steps:
+  - The target function sizes buys so that they pass the cash check: from the smaller of the capital and the account's value, less the buffer. A target of capital divided by price is blocked nearly every time.
+  - The comparison at step f covers the blocked orders as well as the orders to send. A position that changed can show only as a newly blocked order.
 - **Per-order cap.** One value in versioned configuration, for buys and partial sells. Each batch's node gets it as `max_notional_per_order`, raised to the value of that batch's largest full exit if that is higher, because Nautilus applies the limit to sells too.
 - **IBKR's precautionary limit** on order value is one value in versioned configuration, first set to the capital times a margin above one, and IBKR's setting is kept equal to it. It is the outer limit for every order, full exits included. The per-order cap must not exceed it, and the owner reviews both when the capital changes. A full exit worth more than the limit is listed as blocked in the approval report instead of being sent. The owner then raises the limit in IBKR's settings and in configuration, or sells in IBKR's apps and records an adjustment event. This limit holds only while the Gateway's "bypass order precautions for API orders" setting is off (section 6).
 - **Capital** for share counts is a configured amount; its size is open (section 8.3). With its own account (O3), the program could size from the account's value instead. That choice is made with the capital size.
