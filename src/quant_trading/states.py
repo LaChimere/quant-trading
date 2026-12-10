@@ -27,6 +27,8 @@ class BatchState(StrEnum):
     CLOSED = 'closed'
     SKIPPED = 'skipped'
     STOPPED = 'stopped'
+    NO_ORDERS = 'no_orders'
+    """The batch had no order to send and ended when it was prepared."""
 
 
 class Source(StrEnum):
@@ -82,6 +84,7 @@ _BATCH_TRANSITIONS: dict[BatchState, frozenset[BatchState]] = {
             BatchState.REJECTED,
             BatchState.SKIPPED,
             BatchState.STOPPED,
+            BatchState.NO_ORDERS,
         }
     ),
     BatchState.APPROVED: frozenset(

@@ -629,6 +629,10 @@ class Ledger:
         The targets, their prices, the capital and the orders are what the
         owner approves; they never change afterwards. Refused while the
         account is blocked: one unfinished batch per account.
+
+        A batch without an order ends at once as `no_orders`, and the
+        evaluation stays on record. Blocked orders are not stored, so this
+        includes a batch whose orders were all blocked.
         """
         moment = _moment('at', at)
         batch_row = (
@@ -686,6 +690,10 @@ class Ledger:
                 'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
                 (new.batch_id, moment, BatchState.PREPARED, ''),
             )
+            if not order_rows:
+                self._set_batch_state(
+                    self.batch(new.batch_id), BatchState.NO_ORDERS, moment, ''
+                )
 
     def batch(self, batch_id: str) -> BatchRecord:
         """Return one batch."""
@@ -745,12 +753,13 @@ class Ledger:
     ) -> None:
         """Move a batch to `approved`, `rejected`, `skipped` or `stopped`.
 
-        `sent` and `closed` have their own methods, because each depends on
-        the batch's orders.
+        `sent`, `closed` and `no_orders` are set by `plan_orders`,
+        `close_batch` and `create_batch`, because each depends on the
+        batch's orders.
         """
         new = BatchState(new)
-        if new in {BatchState.SENT, BatchState.CLOSED}:
-            message = f'use plan_orders or close_batch to make a batch {new}'
+        if new in {BatchState.SENT, BatchState.CLOSED, BatchState.NO_ORDERS}:
+            message = f'a batch becomes {new} through create_batch, plan_orders or close_batch'
             raise LedgerError(message)
         moment, note = _moment('at', at), _note(note)
         with self._transaction():
@@ -759,13 +768,16 @@ class Ledger:
     def plan_orders(self, batch_id: str, *, at: datetime) -> None:
         """Mark an approved batch's orders as `planned` and the batch as `sent`.
 
-        Both happen together or not at all. Refused when the batch has no
-        order, at or after its cutoff, while the account's kill switch is
-        set, and while another order on the account is unfinished.
+        Both happen together or not at all. Refused at or after the batch's
+        cutoff, while the account's kill switch is set, and while another
+        order on the account is unfinished. A batch without an order ends as
+        `no_orders` when it is prepared; should one be approved all the same,
+        it is refused here.
         """
         moment = _moment('at', at)
         with self._transaction():
             batch = self.batch(batch_id)
+            check_batch_transition(batch.state, BatchState.SENT)
             orders = self.orders(batch_id)
             if not orders:
                 message = f'batch {batch_id} has no order to send'

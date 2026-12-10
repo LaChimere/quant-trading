@@ -222,6 +222,7 @@ def test_batch_life_cycle():
         BatchState.REJECTED,
         BatchState.SKIPPED,
         BatchState.STOPPED,
+        BatchState.NO_ORDERS,
     }
     assert allowed_batch_states(BatchState.APPROVED) == {
         BatchState.SENT,
@@ -238,10 +239,11 @@ def test_batch_life_cycle():
         BatchState.CLOSED,
         BatchState.SKIPPED,
         BatchState.STOPPED,
+        BatchState.NO_ORDERS,
     ],
 )
 def test_a_finished_batch_never_changes(state: BatchState):
-    """A rejected, closed, skipped or stopped batch stays as it is."""
+    """A rejected, closed, skipped, stopped or order-less batch stays as it is."""
     assert allowed_batch_states(state) == frozenset()
 
 
@@ -253,6 +255,8 @@ def test_a_finished_batch_never_changes(state: BatchState):
         (BatchState.SENT, BatchState.SKIPPED),
         (BatchState.APPROVED, BatchState.REJECTED),
         (BatchState.CLOSED, BatchState.SENT),
+        (BatchState.APPROVED, BatchState.NO_ORDERS),
+        (BatchState.SENT, BatchState.NO_ORDERS),
         (BatchState.SENT, BatchState.SENT),
         (BatchState.PREPARED, BatchState.PREPARED),
     ],
