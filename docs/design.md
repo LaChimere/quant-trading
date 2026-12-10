@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Section 4.2 lists ten readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, and the rebalance schedule and the moving-average signal (section 4.6, D14); nothing connects to IB yet. Sections 4.2 and 4.6 list readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -173,6 +173,14 @@ An approval is valid for one named session and only until its submit cutoff. The
   A rescale of `ADJUSTED_LAST` must be explained by that split or by a new dividend step. The snapshot comparison skips bars that may not have been final when the previous snapshot was taken.
 - **yfinance** runs with `auto_adjust=False` and `repair=False`. Its defaults return dividend-adjusted or repaired closes (research note 12). By default it does not retry or back off on HTTP 429, so failed requests are expected. The owner accepts that automated use conflicts with Yahoo's terms for this low-volume check (D8).
 - **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6).
+
+  The library is `exchange-calendars`, pinned to one release, with the `XNYS` calendar. It covers twenty years back and one year ahead of today; a closure announced after the release is missing until the pin is raised, and the tests name special closures to check then. Where the text above is silent, the code does the following. The owner has not confirmed these readings:
+  1. **Week.** A week runs Monday to Sunday, so its last trading day is the last session before the next Monday.
+  2. **Boundaries.** A run may start at the moment of the evaluation day's close. At the moment of the cutoff the rebalance is already missed.
+  3. **Cutoff.** The cutoff is the fill session's open less a configured lead; a lead of two minutes gives 09:28 ET for a 09:30 open. The lead's value is not chosen yet (section 9).
+  4. **After a miss.** From the cutoff until the next evaluation day's close, the program reports the missed rebalance and prepares nothing.
+  5. **Signal.** The average is over the last 210 sessions' closes, the evaluation day's included, as in research note 10. A close equal to the average means cash. With fewer than 210 closes, or a series whose last close is not the evaluation day's, the run stops.
+  6. **Monthly.** No monthly evaluation day is defined; the code has daily (every session, also used by a manual run) and weekly only.
 - **Cash.** Buys are sized at the evaluation close and fill later, so a cash buffer is kept. A Nautilus prototype used 0.5% without measuring the need (a, `research/prototypes/04-backtest-engines/nautilus/toy_nautilus.py`).
 
 ## 5. Decisions

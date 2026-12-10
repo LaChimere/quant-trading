@@ -14,6 +14,7 @@
 [environment]
 python-version = "3.15"  # Target Python version for type checking
 python = "./.venv"       # Virtual environment path (ty auto-detects, but explicit is clearer)
+extra-paths = ["./src/stubs"]  # Project stubs for untyped packages; Pyright reads the same directory.
 # Use automatic discovery of both src and the project root.
 
 # ============================================================================

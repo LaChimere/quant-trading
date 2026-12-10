@@ -13,18 +13,15 @@ from enum import StrEnum
 from typing import cast
 lazy from collections.abc import Mapping
 
-MAX_SHARES = 10**12
-"""Largest share count accepted; anything beyond it is an error upstream."""
-MAX_CONTRACT_ID = 10**12
-"""IB contract ids are far below this."""
-MAX_AMOUNT = Decimal('1E+18')
-"""Amounts and prices must be below this."""
-MAX_DECIMAL_PLACES = 12
-"""Amounts, prices and rates may have at most this many decimal places."""
-
-# Within the bounds above every product and sum is exact at this precision.
-# `Inexact` is trapped so that a result is never rounded without notice.
-_EXACT = decimal.Context(prec=120, traps=[decimal.Inexact, decimal.InvalidOperation])
+from quant_trading._checks import (
+    EXACT,
+    MAX_SHARES,
+    require_amount,
+    require_contract_id,
+    require_flag,
+    require_shares,
+    show,
+)
 
 
 class PlanningStopError(ValueError):
@@ -76,11 +73,11 @@ class Order:
 
     def __post_init__(self) -> None:
         """Refuse an order that is not one."""
-        _require_contract_id('contract_id', self.contract_id)
+        require_contract_id('contract_id', self.contract_id)
         if type(self.side) is not Side:
-            message = f'side must be a Side, got {_show(self.side)}'
+            message = f'side must be a Side, got {show(self.side)}'
             raise TypeError(message)
-        _require_shares('quantity', self.quantity, minimum=1)
+        require_shares('quantity', self.quantity, minimum=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,97 +122,6 @@ class OrderPlan:
     """
 
 
-_PRINTABLE_BITS = 128
-_PRINTABLE_LENGTH = 80
-
-
-def _show(value: object) -> str:
-    """Describe a refused value without printing an enormous one."""
-    if isinstance(value, int) and value.bit_length() > _PRINTABLE_BITS:
-        return f'a whole number of {value.bit_length()} bits'
-    try:
-        text = repr(value)
-    except ValueError:
-        # Python refuses to write out a number of several thousand digits.
-        return f'a {type(value).__name__} too large to print'
-    if len(text) <= _PRINTABLE_LENGTH:
-        return text
-    return f'{text[: _PRINTABLE_LENGTH - 3]}...'
-
-
-def _require_contract_id(name: str, value: object) -> int:
-    """Return `value` if it is an IB contract id, and refuse anything else."""
-    # A bool is an int in Python, and True would pass as contract id 1.
-    if type(value) is not int:
-        message = (
-            f'{name} must hold IB contract ids as whole numbers, got {_show(value)}'
-        )
-        raise TypeError(message)
-    if not 1 <= value < MAX_CONTRACT_ID:
-        message = f'{name} must hold IB contract ids from 1 up, got {_show(value)}'
-        raise ValueError(message)
-    return value
-
-
-def _require_shares(name: str, value: object, *, minimum: int) -> int:
-    """Return `value` if it is a whole number from `minimum` up to the bound."""
-    # A bool is an int in Python, and IB reports share counts as floats.
-    if type(value) is not int:
-        message = f'{name} must be a whole number, got {_show(value)}'
-        raise TypeError(message)
-    if not minimum <= value <= MAX_SHARES:
-        message = (
-            f'{name} must be between {minimum} and {MAX_SHARES}, got {_show(value)}'
-        )
-        raise ValueError(message)
-    return value
-
-
-def _require_amount(
-    name: str,
-    value: object,
-    *,
-    above_zero: bool = False,
-    below: Decimal = MAX_AMOUNT,
-    negative: bool = False,
-) -> Decimal:
-    """Return `value` if it is a finite `Decimal` within the bounds.
-
-    Only operations that ignore the decimal context are used, so the caller's
-    precision and traps cannot change the answer.
-    """
-    # A float would make a comparison with a cap inexact, and NaN passes them all.
-    if type(value) is not Decimal:
-        message = f'{name} must be a Decimal, got {_show(value)}'
-        raise TypeError(message)
-    exponent = value.as_tuple().exponent
-    if not value.is_finite() or not isinstance(exponent, int):
-        message = f'{name} must be finite, got {_show(value)}'
-        raise ValueError(message)
-    if exponent < -MAX_DECIMAL_PLACES or value.adjusted() >= MAX_AMOUNT.adjusted():
-        message = (
-            f'{name} must be below {MAX_AMOUNT:f} with at most '
-            f'{MAX_DECIMAL_PLACES} decimal places, got {_show(value)}'
-        )
-        raise ValueError(message)
-    is_negative = value.is_signed() and not value.is_zero()
-    if (is_negative and not negative) or (above_zero and value.is_zero()):
-        bound = 'more than zero' if above_zero else 'zero or more'
-        message = f'{name} must be {bound}, got {value:f}'
-        raise ValueError(message)
-    if value.copy_abs() >= below:
-        message = f'{name} must be below {below:f}, got {value:f}'
-        raise ValueError(message)
-    return value
-
-
-def _require_flag(name: str, value: object) -> None:
-    """Reject a value that is not `True` or `False`, whatever its declared type."""
-    if type(value) is not bool:
-        message = f'{name} must be True or False, got {_show(value)}'
-        raise TypeError(message)
-
-
 def _check_limits(limits: Limits) -> None:
     """Refuse limits that are malformed or contradict each other.
 
@@ -223,19 +129,19 @@ def _check_limits(limits: Limits) -> None:
     restored from storage does not pass through its constructor.
     """
     if type(limits.instruments) is not frozenset:
-        message = f'instruments must be a frozenset, got {_show(limits.instruments)}'
+        message = f'instruments must be a frozenset, got {show(limits.instruments)}'
         raise TypeError(message)
     for contract_id in limits.instruments:
-        _require_contract_id('instruments', contract_id)
+        require_contract_id('instruments', contract_id)
     for name in (
         'per_order_cap',
         'precautionary_limit',
         'minimum_trade_value',
         'manual_buy_cap',
     ):
-        _require_amount(name, getattr(limits, name))
-    _require_amount('cash_buffer_rate', limits.cash_buffer_rate, below=Decimal(1))
-    _require_shares('max_orders', limits.max_orders, minimum=1)
+        require_amount(name, getattr(limits, name))
+    require_amount('cash_buffer_rate', limits.cash_buffer_rate, below=Decimal(1))
+    require_shares('max_orders', limits.max_orders, minimum=1)
     # The caps are strict, so a minimum equal to a cap would leave no order able to pass.
     if not (
         limits.minimum_trade_value
@@ -253,14 +159,12 @@ def _check_limits(limits: Limits) -> None:
 def _book(name: str, book: object, *, minimum: int) -> dict[int, int]:
     """Copy a mapping of contract id to shares, refusing anything malformed."""
     if not isinstance(book, Mapping):
-        message = (
-            f'{name} must be a mapping of contract id to shares, got {_show(book)}'
-        )
+        message = f'{name} must be a mapping of contract id to shares, got {show(book)}'
         raise TypeError(message)
     entries = cast('Mapping[object, object]', book)
     return {
-        _require_contract_id(name, contract_id): _require_shares(
-            f'{name} for {_show(contract_id)}', shares, minimum=minimum
+        require_contract_id(name, contract_id): require_shares(
+            f'{name} for {show(contract_id)}', shares, minimum=minimum
         )
         for contract_id, shares in list(entries.items())
     }
@@ -270,13 +174,13 @@ def _price_book(prices: object) -> dict[int, Decimal]:
     """Copy the prices, refusing any that is not a usable price."""
     if not isinstance(prices, Mapping):
         message = (
-            f'prices must be a mapping of contract id to price, got {_show(prices)}'
+            f'prices must be a mapping of contract id to price, got {show(prices)}'
         )
         raise TypeError(message)
     entries = cast('Mapping[object, object]', prices)
     return {
-        _require_contract_id('prices', contract_id): _require_amount(
-            f'price for {_show(contract_id)}', price, above_zero=True
+        require_contract_id('prices', contract_id): require_amount(
+            f'price for {show(contract_id)}', price, above_zero=True
         )
         for contract_id, price in list(entries.items())
     }
@@ -540,9 +444,9 @@ def plan_orders(
     caller's decimal context. A mapping that fails while it is read raises
     its own error.
     """
-    _require_flag('manual', manual)
+    require_flag('manual', manual)
     if type(limits) is not Limits:
-        message = f'limits must be a Limits, got {_show(limits)}'
+        message = f'limits must be a Limits, got {show(limits)}'
         raise TypeError(message)
     _check_limits(limits)
     account = _Account(
@@ -551,11 +455,11 @@ def plan_orders(
         working_buys=_book('working_buys', working_buys, minimum=0),
         working_sells=_book('working_sells', working_sells, minimum=0),
         prices=_price_book(prices),
-        cash=_require_amount('cash', cash, negative=True),
+        cash=require_amount('cash', cash, negative=True),
     )
     rate = limits.cash_buffer_rate
 
-    with decimal.localcontext(_EXACT):
+    with decimal.localcontext(EXACT):
         _check_account(account)
         working = account.working_buy_value()
         candidates = _candidates(account, limits, manual=manual)
