@@ -53,9 +53,9 @@ def moving_average_signal(
         message = f'a {window}-day average needs {window} closes, got {len(closes)}'
         raise ValueError(message)
     recent = closes[-window:]
-    for day, _ in recent:
+    for day in (evaluation_day, *(day for day, _ in recent)):
         if type(day) is not date:
-            message = f'a close needs a date for its day, got {day!r}'
+            message = f'a day must be a date, got {day!r}'
             raise TypeError(message)
     for (earlier, _), (later, _) in itertools.pairwise(recent):
         if not earlier < later:

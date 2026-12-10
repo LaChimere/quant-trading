@@ -76,7 +76,7 @@ def _in_utc(sessions: Sequence[Session]) -> list[Session]:
     """
     result: list[Session] = []
     for session in sessions:
-        if session.opens.tzinfo is None or session.closes.tzinfo is None:
+        if session.opens.utcoffset() is None or session.closes.utcoffset() is None:
             message = f'session {session.day} has a time without a time zone'
             raise ValueError(message)
         opens, closes = session.opens.astimezone(UTC), session.closes.astimezone(UTC)
@@ -129,7 +129,7 @@ def rebalance_window(
     The times returned are in UTC. A lead so long that the cutoff is not
     after the evaluation day's close is refused: no run could ever start.
     """
-    if now.tzinfo is None:
+    if now.utcoffset() is None:
         message = 'now must have a time zone'
         raise ValueError(message)
     frequency = _require_frequency(frequency)
@@ -201,7 +201,7 @@ def current_rebalance(
     now: datetime, *, frequency: Frequency, cutoff_lead: timedelta
 ) -> RebalanceWindow:
     """Return the rebalance that `now` belongs to, on the exchange's calendar."""
-    if now.tzinfo is None:
+    if now.utcoffset() is None:
         message = 'now must have a time zone'
         raise ValueError(message)
     today = now.astimezone(UTC).date()

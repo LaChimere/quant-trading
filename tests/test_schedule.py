@@ -1,11 +1,14 @@
 """The evaluation day, the fill session and the cutoff of design sections 4, 4.3 and 4.6."""
 
-from datetime import UTC, date, datetime, time, timedelta
-from typing import Any
+import subprocess
+import sys
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from typing import Any, override
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from quant_trading import schedule
 from quant_trading.schedule import (
     CalendarRangeError,
     Frequency,
@@ -558,20 +561,79 @@ def test_the_current_rebalance_reaches_far_enough_around_every_session():
             assert window.evaluation.closes < window.cutoff < window.fill.opens
 
 
-def test_the_current_rebalance_reads_the_date_in_utc():
-    """The same moment gives the same answer in zones a day apart."""
-    moment = at(date(2026, 7, 2), '21:30')
+def test_the_current_rebalance_reads_the_date_in_utc(monkeypatch: pytest.MonkeyPatch):
+    """Friday 23:00 UTC is already Saturday in Kiritimati; the search is centred on Friday."""
+    asked: list[tuple[date, date]] = []
 
-    answers = {
+    def record(start: date, end: date) -> list[Session]:
+        asked.append((start, end))
+        return exchange_sessions(start, end)
+
+    monkeypatch.setattr(schedule, 'exchange_sessions', record)
+    moment = datetime(2026, 6, 12, 23, 0, tzinfo=UTC)
+
+    for zone in ('Pacific/Kiritimati', 'Pacific/Pago_Pago', 'UTC'):
         current_rebalance(
             moment.astimezone(ZoneInfo(zone)),
             frequency=Frequency.WEEKLY,
             cutoff_lead=TWO_MINUTES,
         )
-        for zone in ('Pacific/Kiritimati', 'Pacific/Pago_Pago', 'UTC')
-    }
 
-    assert len(answers) == 1
+    assert asked == [(date(2026, 5, 22), date(2026, 6, 26))] * 3
+
+
+class _NoOffset(tzinfo):
+    """A time zone object that gives no offset, so its times are not moments."""
+
+    @override
+    def utcoffset(self, dt: datetime | None, /) -> timedelta | None:
+        """Give no offset."""
+        return None
+
+    @override
+    def dst(self, dt: datetime | None, /) -> timedelta | None:
+        """Give no daylight-saving shift."""
+        return None
+
+    @override
+    def tzname(self, dt: datetime | None, /) -> str | None:
+        """Give no name."""
+        return None
+
+
+def test_a_time_zone_without_an_offset_is_refused():
+    """Such a time would be read as the machine's local time."""
+    vague = _NoOffset()
+    session = Session(
+        FRIDAY,
+        at(FRIDAY, '09:30').replace(tzinfo=vague),
+        at(FRIDAY, '16:00').replace(tzinfo=vague),
+    )
+
+    with pytest.raises(ValueError, match='without a time zone'):
+        weekly(at(FRIDAY, '18:00'), [session, JUNE[5]])
+    with pytest.raises(ValueError, match='now must have a time zone'):
+        weekly(at(FRIDAY, '18:00').replace(tzinfo=vague))
+    with pytest.raises(ValueError, match='now must have a time zone'):
+        current_rebalance(
+            at(FRIDAY, '18:00').replace(tzinfo=vague),
+            frequency=Frequency.WEEKLY,
+            cutoff_lead=TWO_MINUTES,
+        )
+
+
+def test_importing_the_schedule_does_not_load_the_calendar_library():
+    """Pandas takes seconds to import; only a calendar lookup should pay for it."""
+    code = (
+        'import sys, quant_trading.schedule; '
+        "print(sorted({'pandas', 'exchange_calendars'} & set(sys.modules)))"
+    )
+
+    done = subprocess.run(  # noqa: S603 - a fixed command, this interpreter
+        [sys.executable, '-c', code], capture_output=True, text=True, check=True
+    )
+
+    assert done.stdout.strip() == '[]'
 
 
 def test_the_current_rebalance_needs_a_time_zone():

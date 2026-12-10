@@ -168,8 +168,12 @@ def test_a_day_must_be_a_date(bad: Any):
         (date(2026, 1, 7), Decimal(12)),
     ]
 
-    with pytest.raises(TypeError, match='needs a date for its day'):
+    with pytest.raises(TypeError, match='a day must be a date'):
         moving_average_signal(data, evaluation_day=date(2026, 1, 7), window=3)
+    with pytest.raises(TypeError, match='a day must be a date'):
+        moving_average_signal(
+            series(Decimal(10), Decimal(11)), evaluation_day=bad, window=2
+        )
 
 
 def test_a_bad_close_outside_the_window_is_not_read():
