@@ -22,7 +22,7 @@
     <text x="380" y="304">positions and open orders read from IB; share counts from the TRADES close</text>
     <rect x="40" y="340" width="680" height="58" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="380" y="364" font-weight="600">e. Owner approves on the command line</text>
-    <text x="380" y="384">Markdown report written</text>
+    <text x="380" y="384">Markdown report written; with no order to send the batch ends here, unprompted</text>
     <rect x="40" y="456" width="680" height="58" rx="6" fill="#f3eefb" stroke="#444"/>
     <text x="380" y="480" font-weight="600">f. Re-read the account through ib_async and recompute</text>
     <text x="380" y="500">stop if the orders differ from the approved ones</text>

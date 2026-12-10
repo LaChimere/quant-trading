@@ -630,8 +630,9 @@ class Ledger:
         owner approves; they never change afterwards. Refused while the
         account is blocked: one unfinished batch per account.
 
-        A batch without an order ends at once as `no_orders`: there is
-        nothing to approve, and the evaluation stays on record.
+        A batch without an order ends at once as `no_orders`, and the
+        evaluation stays on record. Blocked orders are not stored, so this
+        includes a batch whose orders were all blocked.
         """
         moment = _moment('at', at)
         batch_row = (
@@ -769,13 +770,18 @@ class Ledger:
 
         Both happen together or not at all. Refused at or after the batch's
         cutoff, while the account's kill switch is set, and while another
-        order on the account is unfinished. An approved batch always has an
-        order: one without ends as `no_orders` when it is prepared.
+        order on the account is unfinished. A batch without an order ends as
+        `no_orders` when it is prepared; should one be approved all the same,
+        it is refused here.
         """
         moment = _moment('at', at)
         with self._transaction():
             batch = self.batch(batch_id)
+            check_batch_transition(batch.state, BatchState.SENT)
             orders = self.orders(batch_id)
+            if not orders:
+                message = f'batch {batch_id} has no order to send'
+                raise LedgerError(message)
             if at >= batch.cutoff:
                 message = (
                     f'batch {batch_id} is past its cutoff of {batch.cutoff.isoformat()}'

@@ -188,6 +188,22 @@ def test_a_batch_with_no_order_is_final(ledger: Ledger, state: BatchState):
     assert ledger.batch('b1').state is BatchState.NO_ORDERS
 
 
+def test_an_approved_batch_that_lost_its_orders_is_not_sent(tmp_path: Path):
+    """No method leads here; a sent batch without orders could never close."""
+    path = tmp_path / 'ledger.sqlite'
+    ledger = Ledger.create(path)
+    approved_batch(ledger)
+    raw = sqlite3.connect(path)
+    raw.execute('DELETE FROM "order"')
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(LedgerError, match='has no order to send'):
+        ledger.plan_orders('b1', at=NOW)
+    assert ledger.batch('b1').state is BatchState.APPROVED
+    ledger.close()
+
+
 def test_a_batch_with_an_order_is_prepared_and_waits_for_approval(ledger: Ledger):
     """Only an order-less batch ends by itself, and no call can end one that has orders so."""
     ledger.create_batch(new_batch(), at=NOW)

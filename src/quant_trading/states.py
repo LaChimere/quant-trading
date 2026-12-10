@@ -28,7 +28,7 @@ class BatchState(StrEnum):
     SKIPPED = 'skipped'
     STOPPED = 'stopped'
     NO_ORDERS = 'no_orders'
-    """The evaluation needed no order: the batch ended when it was prepared."""
+    """The batch had no order to send and ended when it was prepared."""
 
 
 class Source(StrEnum):
