@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2, and the ledger file of section 4.1; nothing connects to IB yet. Sections 4.1 and 4.2 list readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table and the ledger file of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -55,6 +55,12 @@
 - **Timing (O1).** Steps a to g are one run, started any time between the evaluation day's close and the fill session's submit cutoff. Step h is any later run. The run does not stay connected until the fill. As the timeline shows, the wait would cross IB Gateway's daily restart and, over a weekend, the Sunday token expiry that needs a manual login (research note 18).
 - **Condition and fallback (D5).** Paper tests must show that orders survive the disconnect, the daily restart and a Gateway logout, and that a later run can read their fills (section 9). If not, the run sends a plain day order during the regular session and stays connected until it is final. This fallback needs the owner at the computer between 09:30 and 16:00 ET, which relaxes the rule in section 1. Its fill price then differs from the auction price the backtests assume, by an amount not yet measured.
 - **One run per account at a time.** A run holds the account's run lock, an operating-system file lock, from start to exit, and writes its process id into the lock file. The operating system releases the lock when the process ends, even after a crash. Without it, two runs started minutes apart can both send the same order (a, state model, 2026-12-08).
+
+  Where the text above is silent, the code does the following. The owner has not confirmed these readings:
+  1. **Lock file.** One file per account, `<account>.lock`, in a folder given by configuration; the account id must be letters and digits. The file is created when missing and never deleted, so a stale process id may remain in an unheld file.
+  2. **Kind of lock.** A POSIX `flock`, which works on macOS and Linux and not on Windows. It belongs to the open file: a child process made by forking keeps it held after the run ends, so a run must not leave forked children behind.
+  3. **Waiting.** A run that finds the lock held stops at once and names the holder's process id. The kill-switch tool and the clearing command wait for a time they choose.
+  4. **Asking who holds it.** The question only probes the file. A run that starts in the instant of a probe finds the lock held and stops.
 
 ### 4.1 Order states and recovery
 
