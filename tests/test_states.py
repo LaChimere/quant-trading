@@ -1,5 +1,7 @@
 """Order and batch transitions, checked against design section 4.1."""
 
+from typing import Any
+
 import pytest
 
 from quant_trading.states import (
@@ -122,13 +124,39 @@ def test_every_unfinished_order_can_be_settled(start: OrderState, source: Source
     assert reachable(start, source) >= SETTLED_BY_IB
 
 
-@pytest.mark.parametrize('state', list(OrderState))
+@pytest.mark.parametrize('state', sorted(UNFINISHED_ORDER_STATES))
 @pytest.mark.parametrize('source', list(Source))
-def test_recording_the_same_state_is_not_a_transition(
+def test_recording_an_unfinished_order_in_its_own_state_is_not_a_transition(
     state: OrderState, source: Source
 ):
     """Recovery finds most orders unchanged; that must not stop the run."""
     check_order_transition(state, state, source)
+
+
+@pytest.mark.parametrize('state', sorted(FINAL_ORDER_STATES))
+@pytest.mark.parametrize('source', list(Source))
+def test_a_final_order_is_never_recorded_again(state: OrderState, source: Source):
+    """Not even in the same state: its quantity could differ unseen."""
+    with pytest.raises(InvalidTransitionError):
+        check_order_transition(state, state, source)
+
+
+@pytest.mark.parametrize(
+    ('current', 'new', 'source'),
+    [
+        ('garbage', 'filled', 'owner'),
+        ('garbage', 'garbage', 'owner'),
+        ('sent', 'filled', 'owner'),
+        ('planned', 'FILLED', 'ib_record'),
+        ('planned', 'submitted', 'nobody'),
+        ('planned', 'planned', 'nobody'),
+        (None, None, None),
+    ],
+)
+def test_an_unknown_state_or_source_is_refused(current: Any, new: Any, source: Any):
+    """A value that is not a state must not pass as one, on any path."""
+    with pytest.raises(ValueError, match='is not a valid'):
+        check_order_transition(current, new, source)
 
 
 @pytest.mark.parametrize(
@@ -193,6 +221,8 @@ def test_a_finished_batch_never_changes(state: BatchState):
         (BatchState.SENT, BatchState.SKIPPED),
         (BatchState.APPROVED, BatchState.REJECTED),
         (BatchState.CLOSED, BatchState.SENT),
+        (BatchState.SENT, BatchState.SENT),
+        (BatchState.PREPARED, BatchState.PREPARED),
     ],
 )
 def test_batch_changes_the_design_rules_out(current: BatchState, new: BatchState):
@@ -215,7 +245,18 @@ def test_one_unfinished_order_keeps_the_batch_open(unfinished: OrderState):
     assert not batch_can_close([FILLED, unfinished], open_difference=False)
 
 
-def test_a_batch_without_orders_is_an_error_not_a_finished_batch():
-    """A sent batch always has orders; an empty list must not close it."""
+@pytest.mark.parametrize(
+    'no_orders',
+    [[], (), iter([]), (state for state in ()), map(OrderState, [])],
+    ids=['list', 'tuple', 'iterator', 'generator', 'map'],
+)
+def test_a_batch_without_orders_is_an_error_not_a_finished_batch(no_orders: Any):
+    """A sent batch always has orders; nothing at all must not close it."""
     with pytest.raises(ValueError, match='at least one order'):
-        batch_can_close([], open_difference=False)
+        batch_can_close(no_orders, open_difference=False)
+
+
+def test_a_batch_is_judged_from_a_one_shot_iterator():
+    """Order states may arrive as a generator over ledger rows."""
+    assert batch_can_close(iter([FILLED, DENIED]), open_difference=False)
+    assert not batch_can_close(iter([FILLED, PLANNED]), open_difference=False)

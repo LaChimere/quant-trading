@@ -152,14 +152,22 @@ def test_a_cancel_before_the_fill_session_settles_without_coverage():
 
 
 @pytest.mark.parametrize('filled', [1, 40, QUANTITY])
-def test_a_cancel_before_the_fill_session_with_fills_goes_to_the_owner(filled: int):
-    """An order cancelled before its session cannot have filled."""
+@pytest.mark.parametrize('cancel_recorded', [True, False])
+@pytest.mark.parametrize('listed_open', [True, False])
+def test_a_cancel_before_the_fill_session_with_fills_goes_to_the_owner(
+    filled: int, *, cancel_recorded: bool, listed_open: bool
+):
+    """An order cancelled before its session cannot have filled, however it was cancelled."""
     result = recover_order(
-        order(cancel_recorded=True),
-        evidence(cancelled_before_fill_session=True, filled=filled),
+        order(cancel_recorded=cancel_recorded),
+        evidence(
+            listed_open=listed_open, cancelled_before_fill_session=True, filled=filled
+        ),
     )
 
     assert isinstance(result, OwnerResolutionNeeded)
+    assert 'cancelled before its fill session' in result.reason
+    assert str(filled) in result.reason
 
 
 @pytest.mark.parametrize('listed_open', [True, False])
@@ -174,14 +182,27 @@ def test_fills_above_the_quantity_go_to_the_owner(*, listed_open: bool):
 
 
 @pytest.mark.parametrize('listed_open', [True, False])
-def test_fewer_fills_than_the_ledger_holds_go_to_the_owner(*, listed_open: bool):
-    """Yesterday's fills left the API and Flex is not out yet: 40 shares must not vanish."""
+@pytest.mark.parametrize('merged', [0, 30])
+def test_fewer_fills_than_the_ledger_holds_go_to_the_owner(
+    merged: int, *, listed_open: bool
+):
+    """IB took a fill back, or the ledger was left out of the merge: 40 shares must not vanish."""
     result = recover_order(
-        order(recorded=40), evidence(listed_open=listed_open, filled=0, **COMPLETE)
+        order(recorded=40),
+        evidence(listed_open=listed_open, filled=merged, **COMPLETE),
     )
 
     assert isinstance(result, OwnerResolutionNeeded)
     assert '40' in result.reason
+
+
+def test_a_recorded_fill_still_counts_when_no_ib_source_shows_it_today():
+    """The day after a partial fill: the API has moved on and Flex is not out yet."""
+    result = recover_order(
+        order(recorded=40), evidence(time_in_force_ended=True, filled=40)
+    )
+
+    assert result == Recovered(OrderState.SUBMIT_UNKNOWN, 40)
 
 
 def test_recorded_fills_confirmed_by_ib_settle_normally():
@@ -218,13 +239,57 @@ def test_an_order_quantity_that_is_not_a_whole_number_is_rejected(bad: Any):
         recover_order(order(bad), evidence())
 
 
+@pytest.mark.parametrize('bad', [-1, 40.0, True])
+def test_a_recorded_fill_quantity_must_be_a_count_of_shares(bad: Any):
+    """The ledger's own figure is checked like IB's."""
+    with pytest.raises((TypeError, ValueError), match='recorded fill quantity'):
+        recover_order(order(recorded=bad), evidence())
+
+
+@pytest.mark.parametrize(
+    'flag',
+    [
+        'listed_open',
+        'cancelled_before_fill_session',
+        'time_in_force_ended',
+        'fill_session_covered',
+    ],
+)
+@pytest.mark.parametrize('bad', [None, 0, 'False', []])
+def test_an_evidence_flag_must_be_true_or_false(flag: str, bad: Any):
+    """A failed read of IB's open orders must not pass as "not listed"."""
+    flags: dict[str, Any] = {
+        'listed_open': False,
+        'cancelled_before_fill_session': False,
+        'time_in_force_ended': True,
+        'fill_session_covered': True,
+        flag: bad,
+    }
+
+    with pytest.raises(TypeError, match=flag):
+        recover_order(order(), IbEvidence(merged_fill_quantity=0, **flags))
+
+
+@pytest.mark.parametrize('bad', [None, 'no', 1])
+def test_the_cancel_record_must_be_true_or_false(bad: Any):
+    """A truthy string must not turn an expired order into a cancelled one."""
+    facts = OrderFacts(quantity=QUANTITY, recorded_fill_quantity=0, cancel_recorded=bad)
+
+    with pytest.raises(TypeError, match='cancel_recorded'):
+        recover_order(facts, evidence(**COMPLETE))
+
+
 def recorded_quantities(current: OrderState) -> list[int]:
     """Return fill quantities the ledger can hold for an order in `current`.
 
-    A partially filled order has some fills recorded, and fewer than it asked for.
+    A planned or submitted order has none. A partially filled order has some,
+    up to its full quantity while IB still lists it. A `submit_unknown` order
+    keeps whatever was seen before its record became incomplete.
     """
     if current == OrderState.PARTIALLY_FILLED:
-        return [1, QUANTITY - 1]
+        return [1, QUANTITY - 1, QUANTITY]
+    if current == OrderState.SUBMIT_UNKNOWN:
+        return [0, 1, QUANTITY - 1, QUANTITY]
     return [0]
 
 
@@ -248,6 +313,10 @@ def test_every_recovery_result_can_be_recorded(current: OrderState):
                 filled=filled,
             ),
         )
+        contradictory = (
+            filled > QUANTITY or filled < recorded or (cancelled_early and filled > 0)
+        )
+        assert isinstance(result, OwnerResolutionNeeded) == contradictory
         if isinstance(result, OwnerResolutionNeeded):
             continue
 

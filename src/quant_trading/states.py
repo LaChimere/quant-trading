@@ -1,7 +1,7 @@
 """Order and batch states and the transitions the design allows (section 4.1)."""
 
 from enum import StrEnum
-lazy from collections.abc import Collection
+lazy from collections.abc import Iterable
 
 
 class OrderState(StrEnum):
@@ -94,6 +94,9 @@ _BATCH_TRANSITIONS: dict[BatchState, frozenset[BatchState]] = {
 def allowed_order_states(current: OrderState, source: Source) -> frozenset[OrderState]:
     """Return the other states an order may move to from `current`.
 
+    A value that is not a state or a source raises `ValueError`; it never
+    passes as one.
+
     Only IB's order record makes a state final. The exception is `denied`,
     which the submitting run sets before the order leaves the process. A final
     state never changes.
@@ -103,9 +106,10 @@ def allowed_order_states(current: OrderState, source: Source) -> frozenset[Order
     command that records the resolution checks this, because it needs IB's
     current evidence.
     """
+    current = OrderState(current)
     if current in FINAL_ORDER_STATES:
         return frozenset()
-    match source:
+    match Source(source):
         case Source.SUBMITTING_RUN:
             return _RUN_TRANSITIONS.get(current, frozenset())
         case Source.IB_RECORD:
@@ -119,11 +123,13 @@ def check_order_transition(
 ) -> None:
     """Raise `InvalidTransitionError` unless the order may be recorded as `new`.
 
-    Recording the state an order already has is not a transition and is always
-    accepted. Recovery finds most orders unchanged: still resting at IB before
-    the fill session, or still `submit_unknown` until a source covers it.
+    Recording the state an unfinished order already has is not a transition
+    and is accepted. Recovery finds most orders unchanged: still resting at IB
+    before the fill session, or still `submit_unknown` until a source covers
+    it. A final order is never recorded again, not even in the same state.
     """
-    if new == current:
+    current, new, source = OrderState(current), OrderState(new), Source(source)
+    if new == current and current not in FINAL_ORDER_STATES:
         return
     if new not in allowed_order_states(current, source):
         message = f'order may not go from {current} to {new} on {source}'
@@ -132,26 +138,31 @@ def check_order_transition(
 
 def allowed_batch_states(current: BatchState) -> frozenset[BatchState]:
     """Return the states a batch may move to from `current`."""
-    return _BATCH_TRANSITIONS.get(current, frozenset())
+    return _BATCH_TRANSITIONS.get(BatchState(current), frozenset())
 
 
 def check_batch_transition(current: BatchState, new: BatchState) -> None:
-    """Raise `InvalidTransitionError` unless the batch may move to `new`."""
+    """Raise `InvalidTransitionError` unless the batch may move to `new`.
+
+    Unlike an order, a batch is never recorded again in the state it has.
+    """
+    current, new = BatchState(current), BatchState(new)
     if new not in allowed_batch_states(current):
         message = f'batch may not go from {current} to {new}'
         raise InvalidTransitionError(message)
 
 
 def batch_can_close(
-    order_states: Collection[OrderState], *, open_difference: bool
+    order_states: Iterable[OrderState], *, open_difference: bool
 ) -> bool:
     """Tell whether a sent batch is finished.
 
     A batch closes when every order is final and no reconciliation difference
-    is open on its account. A sent batch always has orders, so an empty
-    collection is an error and not a finished batch.
+    is open on its account. A sent batch always has orders, so no orders at
+    all is an error and not a finished batch.
     """
-    if not order_states:
+    states = tuple(order_states)
+    if not states:
         message = 'a sent batch has at least one order'
         raise ValueError(message)
-    return not open_difference and FINAL_ORDER_STATES.issuperset(order_states)
+    return not open_difference and FINAL_ORDER_STATES.issuperset(states)

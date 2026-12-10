@@ -12,7 +12,12 @@ class OrderFacts:
     quantity: int
     """Shares ordered; more than zero."""
     recorded_fill_quantity: int
-    """Shares the ledger already holds as filled for this order; zero if none."""
+    """Shares the ledger already holds as filled for this order; zero if none.
+
+    These fills are part of `IbEvidence.merged_fill_quantity`. A merged
+    quantity below this one means IB took a fill back, or the caller left the
+    ledger out of the merge; either way the owner decides.
+    """
     cancel_recorded: bool
     """The ledger holds a cancel request for this order."""
 
@@ -44,7 +49,11 @@ class IbEvidence:
     as Flex trades without an Order Reference, are not coverage.
     """
     merged_fill_quantity: int
-    """Shares filled, merged by execution id across the ledger and all sources."""
+    """Shares filled, merged by execution id across the ledger and IB's sources.
+
+    The API shows executions for the current day only, so a fill the ledger
+    recorded earlier may be in no IB source today. It still counts.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +82,17 @@ def _require_share_count(name: str, value: int, *, minimum: int) -> None:
         raise ValueError(message)
 
 
+def _require_flags(**flags: bool) -> None:
+    """Reject a flag that is not `True` or `False`.
+
+    A failed read must not pass as "not listed": `None` is not `False`.
+    """
+    for name, value in flags.items():
+        if type(value) is not bool:
+            message = f'{name} must be True or False, got {value!r}'
+            raise TypeError(message)
+
+
 def recover_order(
     order: OrderFacts, evidence: IbEvidence
 ) -> Recovered | OwnerResolutionNeeded:
@@ -80,8 +100,10 @@ def recover_order(
 
     Evidence that contradicts itself or the ledger goes to the owner. After
     that the first matching row decides. An order still listed at IB is
-    working. An order that is not listed is settled only once IB's record is
-    complete for it; until then it is `submit_unknown`.
+    working, and is `partially_filled` even when its fills equal its quantity;
+    a later run settles it once IB no longer lists it. An order that is not
+    listed is settled only once IB's record is complete for it; until then it
+    is `submit_unknown`.
 
     The caller sends three more cases to the owner before calling, because
     they show in how the evidence is gathered and not in the evidence: an
@@ -94,6 +116,13 @@ def recover_order(
     )
     filled = evidence.merged_fill_quantity
     _require_share_count('merged fill quantity', filled, minimum=0)
+    _require_flags(
+        cancel_recorded=order.cancel_recorded,
+        listed_open=evidence.listed_open,
+        cancelled_before_fill_session=evidence.cancelled_before_fill_session,
+        time_in_force_ended=evidence.time_in_force_ended,
+        fill_session_covered=evidence.fill_session_covered,
+    )
 
     if filled > order.quantity:
         return OwnerResolutionNeeded(
@@ -102,7 +131,7 @@ def recover_order(
     if filled < order.recorded_fill_quantity:
         return OwnerResolutionNeeded(
             f'merged fills of {filled} are fewer than the '
-            f'{order.recorded_fill_quantity} already recorded'
+            f'{order.recorded_fill_quantity} the ledger already holds'
         )
     if evidence.cancelled_before_fill_session and filled:
         return OwnerResolutionNeeded(
