@@ -5,6 +5,7 @@ and working orders. An order that fails a check is left out and listed as
 blocked. An account or inputs the program should not plan on stop the run.
 """
 
+import dataclasses
 import decimal
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,6 +15,8 @@ lazy from collections.abc import Mapping
 
 MAX_SHARES = 10**12
 """Largest share count accepted; anything beyond it is an error upstream."""
+MAX_CONTRACT_ID = 10**12
+"""IB contract ids are far below this."""
 MAX_AMOUNT = Decimal(10) ** 18
 """Amounts and prices must be below this."""
 MAX_DECIMAL_PLACES = 12
@@ -59,31 +62,7 @@ class Limits:
 
     def __post_init__(self) -> None:
         """Refuse limits that are malformed or contradict each other."""
-        if type(self.instruments) is not frozenset:
-            message = f'instruments must be a frozenset, got {self.instruments!r}'
-            raise TypeError(message)
-        for contract_id in self.instruments:
-            _require_contract_id('instruments', contract_id)
-        for name in (
-            'per_order_cap',
-            'precautionary_limit',
-            'minimum_trade_value',
-            'manual_buy_cap',
-        ):
-            _require_amount(name, getattr(self, name))
-        _require_amount('cash_buffer_rate', self.cash_buffer_rate, below=Decimal(1))
-        _require_shares('max_orders', self.max_orders, minimum=1)
-        if not (
-            self.minimum_trade_value
-            <= self.manual_buy_cap
-            <= self.per_order_cap
-            <= self.precautionary_limit
-        ):
-            message = (
-                'limits must satisfy minimum_trade_value <= manual_buy_cap '
-                '<= per_order_cap <= precautionary_limit'
-            )
-            raise ValueError(message)
+        _check_limits(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +78,7 @@ class Order:
         """Refuse an order that is not one."""
         _require_contract_id('contract_id', self.contract_id)
         if type(self.side) is not Side:
-            message = f'side must be a Side, got {self.side!r}'
+            message = f'side must be a Side, got {_show(self.side)}'
             raise TypeError(message)
         _require_shares('quantity', self.quantity, minimum=1)
 
@@ -132,17 +111,44 @@ class OrderPlan:
     blocked: tuple[PlannedOrder, ...]
     """Orders left out, by contract id, with their reasons."""
     projected_cash: Decimal
-    """Cash once the orders to send and the buys already working have filled, at `prices`."""
+    """Cash once the orders to send and the buys already working have filled.
+
+    At `prices`, without the buffer. Negative when the buys already working
+    cost more than the cash and the sells to send bring in.
+    """
+    cash_shortfall: Decimal
+    """How far cash falls short of the buys already working, with the buffer.
+
+    Zero when they are covered. A buy to send is never part of a shortfall,
+    because it is blocked instead. The program cannot block an order that is
+    already working, so it reports the gap for the owner to see.
+    """
+
+
+_PRINTABLE_BITS = 128
+_PRINTABLE_LENGTH = 80
+
+
+def _show(value: object) -> str:
+    """Describe a refused value without printing an enormous one."""
+    if type(value) is int and value.bit_length() > _PRINTABLE_BITS:
+        return f'a whole number of {value.bit_length()} bits'
+    text = repr(value)
+    if len(text) <= _PRINTABLE_LENGTH:
+        return text
+    return f'{text[: _PRINTABLE_LENGTH - 3]}...'
 
 
 def _require_contract_id(name: str, value: object) -> int:
-    """Return `value` if it is a positive whole number, and refuse anything else."""
+    """Return `value` if it is an IB contract id, and refuse anything else."""
     # A bool is an int in Python, and True would pass as contract id 1.
     if type(value) is not int:
-        message = f'{name} must hold IB contract ids as whole numbers, got {value!r}'
+        message = (
+            f'{name} must hold IB contract ids as whole numbers, got {_show(value)}'
+        )
         raise TypeError(message)
-    if value < 1:
-        message = f'{name} must hold positive IB contract ids, got {value}'
+    if not 1 <= value < MAX_CONTRACT_ID:
+        message = f'{name} must hold IB contract ids from 1 up, got {_show(value)}'
         raise ValueError(message)
     return value
 
@@ -151,10 +157,12 @@ def _require_shares(name: str, value: object, *, minimum: int) -> int:
     """Return `value` if it is a whole number from `minimum` up to the bound."""
     # A bool is an int in Python, and IB reports share counts as floats.
     if type(value) is not int:
-        message = f'{name} must be a whole number, got {value!r}'
+        message = f'{name} must be a whole number, got {_show(value)}'
         raise TypeError(message)
     if not minimum <= value <= MAX_SHARES:
-        message = f'{name} must be between {minimum} and {MAX_SHARES}, got {value}'
+        message = (
+            f'{name} must be between {minimum} and {MAX_SHARES}, got {_show(value)}'
+        )
         raise ValueError(message)
     return value
 
@@ -167,22 +175,32 @@ def _require_amount(
     below: Decimal = MAX_AMOUNT,
     negative: bool = False,
 ) -> Decimal:
-    """Return `value` if it is a finite `Decimal` within the bounds."""
+    """Return `value` if it is a finite `Decimal` within the bounds.
+
+    Only operations that ignore the decimal context are used, so the caller's
+    precision and traps cannot change the answer.
+    """
     # A float would make a comparison with a cap inexact, and NaN passes them all.
     if type(value) is not Decimal:
-        message = f'{name} must be a Decimal, got {value!r}'
+        message = f'{name} must be a Decimal, got {_show(value)}'
         raise TypeError(message)
     exponent = value.as_tuple().exponent
     if not value.is_finite() or not isinstance(exponent, int):
-        message = f'{name} must be finite, got {value}'
+        message = f'{name} must be finite, got {_show(value)}'
         raise ValueError(message)
-    too_low = value <= 0 if above_zero else value < 0
-    if (too_low and not negative) or abs(value) >= below:
+    if exponent < -MAX_DECIMAL_PLACES or value.adjusted() >= MAX_AMOUNT.adjusted():
+        message = (
+            f'{name} must be below {MAX_AMOUNT:f} with at most '
+            f'{MAX_DECIMAL_PLACES} decimal places, got {_show(value)}'
+        )
+        raise ValueError(message)
+    is_negative = value.is_signed() and not value.is_zero()
+    if (is_negative and not negative) or (above_zero and value.is_zero()):
         bound = 'more than zero' if above_zero else 'zero or more'
-        message = f'{name} must be {bound} and below {below:f}, got {value:f}'
+        message = f'{name} must be {bound}, got {value:f}'
         raise ValueError(message)
-    if exponent < -MAX_DECIMAL_PLACES:
-        message = f'{name} may have at most {MAX_DECIMAL_PLACES} decimal places, got {value:f}'
+    if value.copy_abs() >= below:
+        message = f'{name} must be below {below:f}, got {value:f}'
         raise ValueError(message)
     return value
 
@@ -190,19 +208,55 @@ def _require_amount(
 def _require_flag(name: str, value: object) -> None:
     """Reject a value that is not `True` or `False`, whatever its declared type."""
     if type(value) is not bool:
-        message = f'{name} must be True or False, got {value!r}'
+        message = f'{name} must be True or False, got {_show(value)}'
         raise TypeError(message)
+
+
+def _check_limits(limits: Limits) -> None:
+    """Refuse limits that are malformed or contradict each other.
+
+    Run when limits are built and again before each plan, because an object
+    restored from storage does not pass through its constructor.
+    """
+    if type(limits.instruments) is not frozenset:
+        message = f'instruments must be a frozenset, got {_show(limits.instruments)}'
+        raise TypeError(message)
+    for contract_id in limits.instruments:
+        _require_contract_id('instruments', contract_id)
+    for name in (
+        'per_order_cap',
+        'precautionary_limit',
+        'minimum_trade_value',
+        'manual_buy_cap',
+    ):
+        _require_amount(name, getattr(limits, name))
+    _require_amount('cash_buffer_rate', limits.cash_buffer_rate, below=Decimal(1))
+    _require_shares('max_orders', limits.max_orders, minimum=1)
+    # The caps are strict, so a minimum equal to a cap would leave no order able to pass.
+    if not (
+        limits.minimum_trade_value
+        < limits.manual_buy_cap
+        <= limits.per_order_cap
+        <= limits.precautionary_limit
+    ):
+        message = (
+            'limits must satisfy minimum_trade_value < manual_buy_cap '
+            '<= per_order_cap <= precautionary_limit'
+        )
+        raise ValueError(message)
 
 
 def _book(name: str, book: object, *, minimum: int) -> dict[int, int]:
     """Copy a mapping of contract id to shares, refusing anything malformed."""
     if not isinstance(book, Mapping):
-        message = f'{name} must be a mapping of contract id to shares, got {book!r}'
+        message = (
+            f'{name} must be a mapping of contract id to shares, got {_show(book)}'
+        )
         raise TypeError(message)
     entries = cast('Mapping[object, object]', book)
     return {
         _require_contract_id(name, contract_id): _require_shares(
-            f'{name} for {contract_id}', shares, minimum=minimum
+            f'{name} for {_show(contract_id)}', shares, minimum=minimum
         )
         for contract_id, shares in list(entries.items())
     }
@@ -211,12 +265,14 @@ def _book(name: str, book: object, *, minimum: int) -> dict[int, int]:
 def _price_book(prices: object) -> dict[int, Decimal]:
     """Copy the prices, refusing any that is not a usable price."""
     if not isinstance(prices, Mapping):
-        message = f'prices must be a mapping of contract id to price, got {prices!r}'
+        message = (
+            f'prices must be a mapping of contract id to price, got {_show(prices)}'
+        )
         raise TypeError(message)
     entries = cast('Mapping[object, object]', prices)
     return {
         _require_contract_id('prices', contract_id): _require_amount(
-            f'price for {contract_id}', price, above_zero=True
+            f'price for {_show(contract_id)}', price, above_zero=True
         )
         for contract_id, price in list(entries.items())
     }
@@ -242,6 +298,17 @@ class _Account:
             )
             raise PlanningStopError(message)
         return self.prices[contract_id]
+
+    def working_buy_value(self) -> Decimal:
+        """Return what the buys already working cost at the prices given."""
+        return sum(
+            (
+                shares * self.price(contract_id)
+                for contract_id, shares in self.working_buys.items()
+                if shares
+            ),
+            Decimal(0),
+        )
 
 
 def _check_account(account: _Account) -> None:
@@ -270,7 +337,8 @@ def _check_account(account: _Account) -> None:
                 f'exceed the position of {position}'
             )
             raise PlanningStopError(message)
-        if contract_id not in account.targets and (position or buys or sells):
+        # Working sells need a position, so a position or a working buy covers every case.
+        if contract_id not in account.targets and (position or buys):
             message = (
                 f'no target for instrument {contract_id}, which is held or on order; '
                 'give it a target, zero to exit it'
@@ -278,34 +346,33 @@ def _check_account(account: _Account) -> None:
             raise PlanningStopError(message)
 
 
-def _reasons(
-    order: Order,
-    *,
-    value: Decimal,
-    full_exit: bool,
-    target: int,
-    position: int,
-    working_sells: int,
-    limits: Limits,
-    manual: bool,
-) -> list[str]:
+def _reasons(planned: PlannedOrder, limits: Limits, *, manual: bool) -> list[str]:
     """Return the per-order checks one order fails."""
+    order, value = planned.order, planned.value
     reasons: list[str] = []
     if order.contract_id not in limits.instruments:
         reasons.append("instrument is not on the program's list")
-    if target < 0:
-        reasons.append(f'target of {target} is negative')
-    if order.side == Side.SELL and order.quantity + working_sells > position:
+    if planned.target < 0:
+        reasons.append(f'target of {planned.target} is negative')
+    if (
+        order.side == Side.SELL
+        and order.quantity + planned.working_sells > planned.position
+    ):
+        on_order = (
+            f'; {planned.working_buys} on order to buy are not held yet'
+            if planned.working_buys
+            else ''
+        )
         reasons.append(
-            f'sell of {order.quantity} plus working sells of {working_sells} '
-            f'is more than the position of {position}'
+            f'sell of {order.quantity} plus working sells of {planned.working_sells} '
+            f'is more than the position of {planned.position}{on_order}'
         )
     if value > limits.precautionary_limit:
         reasons.append(
             f"value {value:f} is more than IBKR's precautionary limit "
             f'of {limits.precautionary_limit:f}'
         )
-    if full_exit:
+    if planned.full_exit:
         return reasons
 
     cap, cap_name = limits.per_order_cap, 'per-order cap'
@@ -323,35 +390,18 @@ def _reasons(
 
 @dataclass(slots=True)
 class _Candidate:
-    """An order the formula produced, with its figures and the checks it fails."""
+    """An order the formula produced and the checks it fails so far."""
 
-    order: Order
-    price: Decimal
-    value: Decimal
-    full_exit: bool
-    target: int
-    position: int
-    working_buys: int
-    working_sells: int
+    planned: PlannedOrder
     reasons: list[str]
 
-    def planned(self) -> PlannedOrder:
-        """Freeze the candidate for the plan."""
-        return PlannedOrder(
-            self.order,
-            self.price,
-            self.value,
-            self.full_exit,
-            self.target,
-            self.position,
-            self.working_buys,
-            self.working_sells,
-            tuple(self.reasons),
-        )
+    def final(self) -> PlannedOrder:
+        """Return the order with its reasons."""
+        return dataclasses.replace(self.planned, reasons=tuple(self.reasons))
 
 
 def _candidates(account: _Account, limits: Limits, *, manual: bool) -> list[_Candidate]:
-    """Apply the order formula and the per-order checks, instrument by instrument."""
+    """Apply the order formula and the per-order checks, in contract id order."""
     candidates: list[_Candidate] = []
     for contract_id in sorted(account.targets):
         target = account.targets[contract_id]
@@ -361,6 +411,12 @@ def _candidates(account: _Account, limits: Limits, *, manual: bool) -> list[_Can
         difference = target - (position + buys - sells)
         if difference == 0:
             continue
+        if abs(difference) > MAX_SHARES:
+            message = (
+                f'the order for instrument {contract_id} would be for '
+                f'{abs(difference)} shares, more than {MAX_SHARES}'
+            )
+            raise ValueError(message)
         if contract_id not in account.prices and contract_id not in limits.instruments:
             message = (
                 f"instrument {contract_id} is not on the program's list and has no "
@@ -370,87 +426,76 @@ def _candidates(account: _Account, limits: Limits, *, manual: bool) -> list[_Can
         price = account.price(contract_id)
         side = Side.BUY if difference > 0 else Side.SELL
         order = Order(contract_id, side, abs(difference))
-        value = order.quantity * price
-        full_exit = side == Side.SELL and target == 0
-        reasons = _reasons(
-            order,
-            value=value,
-            full_exit=full_exit,
+        planned = PlannedOrder(
+            order=order,
+            price=price,
+            value=order.quantity * price,
+            full_exit=side == Side.SELL and target == 0,
             target=target,
             position=position,
+            working_buys=buys,
             working_sells=sells,
-            limits=limits,
-            manual=manual,
+            reasons=(),
         )
-        candidates.append(
-            _Candidate(
-                order, price, value, full_exit, target, position, buys, sells, reasons
-            )
-        )
+        candidates.append(_Candidate(planned, _reasons(planned, limits, manual=manual)))
     return candidates
 
 
-def _apply_cash_check(
-    candidates: list[_Candidate], account: _Account, limits: Limits
-) -> Decimal:
-    """Block every buy when cash would not cover them, and return the projected cash.
+def _passing(
+    candidates: list[_Candidate], side: Side | None = None
+) -> list[_Candidate]:
+    """Return the candidates no check has blocked, of one side or of both."""
+    return [
+        candidate
+        for candidate in candidates
+        if not candidate.reasons and side in (None, candidate.planned.order.side)
+    ]
 
-    Cash must cover the buys, new and already working, when buys fill dearer
-    and sells fill cheaper by the buffer rate. Proceeds of sells already
-    working are not counted. Without a new buy there is nothing to block.
+
+def _value(candidates: list[_Candidate]) -> Decimal:
+    """Return the total value of some candidates."""
+    return sum((candidate.planned.value for candidate in candidates), Decimal(0))
+
+
+def _spare(
+    cash: Decimal, sells: Decimal, buys: Decimal, working: Decimal, rate: Decimal
+) -> Decimal:
+    """Return the cash left when buys fill dearer and sells cheaper by the buffer rate."""
+    return cash + sells * (1 - rate) - (buys + working) * (1 + rate)
+
+
+def _apply_cash_check(
+    candidates: list[_Candidate], cash: Decimal, working: Decimal, rate: Decimal
+) -> None:
+    """Block every buy when cash would not cover them.
+
+    Cash must cover the buys, new and already working, with the buffer on
+    both legs. Proceeds of sells already working are not counted. Without a
+    new buy there is nothing to block.
     """
-    passing = [candidate for candidate in candidates if not candidate.reasons]
-    buys = [candidate for candidate in passing if candidate.order.side == Side.BUY]
-    sell_value = sum(
-        (c.value for c in passing if c.order.side == Side.SELL), Decimal(0)
-    )
-    buy_value = sum((c.value for c in buys), Decimal(0))
-    working_value = sum(
-        (
-            shares * account.price(contract_id)
-            for contract_id, shares in account.working_buys.items()
-        ),
-        Decimal(0),
-    )
-    rate = limits.cash_buffer_rate
-    after_sells = account.cash + sell_value - working_value
-    spare = (
-        account.cash
-        + sell_value * (1 - rate)
-        - (buy_value + working_value) * (1 + rate)
-    )
+    buys = _passing(candidates, Side.BUY)
+    sells = _value(_passing(candidates, Side.SELL))
+    spare = _spare(cash, sells, _value(buys), working, rate)
     if spare >= 0:
-        return after_sells - buy_value
+        return
     reason = (
         f'cash would be short by {-spare:f} with a buffer of {rate:f} '
         'on the sells that fund the buys and on the buys'
     )
     for candidate in buys:
         candidate.reasons.append(reason)
-    return after_sells
 
 
-def _apply_order_count_cap(
-    candidates: list[_Candidate], account: _Account, limits: Limits, projected: Decimal
-) -> Decimal:
+def _apply_order_count_cap(candidates: list[_Candidate], max_orders: int) -> None:
     """Block every order when the batch would send more than the cap allows."""
-    passing = [candidate for candidate in candidates if not candidate.reasons]
-    if len(passing) <= limits.max_orders:
-        return projected
+    passing = _passing(candidates)
+    if len(passing) <= max_orders:
+        return
     reason = (
-        f'the batch would send {len(passing)} orders, '
-        f'more than the cap of {limits.max_orders}'
+        f'the batch would send {len(passing)} orders, more than the cap of {max_orders}'
     )
     for candidate in passing:
         candidate.reasons.append(reason)
-    working_value = sum(
-        (
-            shares * account.price(contract_id)
-            for contract_id, shares in account.working_buys.items()
-        ),
-        Decimal(0),
-    )
-    return account.cash - working_value
 
 
 def plan_orders(
@@ -483,15 +528,19 @@ def plan_orders(
     held; a held or on-order instrument without a target, since a missing
     target must not sell a position by accident; an order or a working buy
     without a price.
-    Malformed inputs raise `TypeError` or `ValueError`.
 
-    The arithmetic is exact and does not depend on the caller's decimal
-    context. Inputs are bounded so that it stays exact.
+    Malformed inputs raise `TypeError` or `ValueError`. Share counts may be
+    up to 10^12. Amounts and prices must be `Decimal`, below 10^18, with at
+    most 12 decimal places, so a price made from a float is rounded first.
+    Within those bounds the arithmetic is exact and does not depend on the
+    caller's decimal context. A mapping that fails while it is read raises
+    its own error.
     """
     _require_flag('manual', manual)
     if type(limits) is not Limits:
-        message = f'limits must be a Limits, got {limits!r}'
+        message = f'limits must be a Limits, got {_show(limits)}'
         raise TypeError(message)
+    _check_limits(limits)
     account = _Account(
         targets=_book('targets', targets, minimum=-MAX_SHARES),
         positions=_book('positions', positions, minimum=-MAX_SHARES),
@@ -500,22 +549,24 @@ def plan_orders(
         prices=_price_book(prices),
         cash=_require_amount('cash', cash, negative=True),
     )
-    _check_account(account)
+    rate = limits.cash_buffer_rate
 
-    try:
-        with decimal.localcontext(_EXACT):
-            candidates = _candidates(account, limits, manual=manual)
-            projected = _apply_cash_check(candidates, account, limits)
-            projected = _apply_order_count_cap(candidates, account, limits, projected)
-    except decimal.DecimalException as error:
-        message = 'the amounts are too large or too precise to compute exactly'
-        raise ValueError(message) from error
+    with decimal.localcontext(_EXACT):
+        _check_account(account)
+        working = account.working_buy_value()
+        candidates = _candidates(account, limits, manual=manual)
+        _apply_cash_check(candidates, account.cash, working, rate)
+        _apply_order_count_cap(candidates, limits.max_orders)
 
-    sent = [candidate.planned() for candidate in candidates if not candidate.reasons]
-    sent.sort(
-        key=lambda planned: (planned.order.side != Side.SELL, planned.order.contract_id)
+        sells = _value(_passing(candidates, Side.SELL))
+        buys = _value(_passing(candidates, Side.BUY))
+        projected = account.cash + sells - buys - working
+        shortfall = max(Decimal(0), -_spare(account.cash, sells, buys, working, rate))
+
+    # Candidates are in contract id order, and the sort is stable.
+    sent = sorted(
+        (candidate.final() for candidate in _passing(candidates)),
+        key=lambda planned: planned.order.side != Side.SELL,
     )
-    blocked = tuple(
-        candidate.planned() for candidate in candidates if candidate.reasons
-    )
-    return OrderPlan(tuple(sent), blocked, projected)
+    blocked = tuple(candidate.final() for candidate in candidates if candidate.reasons)
+    return OrderPlan(tuple(sent), blocked, projected, shortfall)

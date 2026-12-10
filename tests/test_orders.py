@@ -104,7 +104,7 @@ def test_a_position_at_its_target_needs_no_order():
     """Most evaluations change nothing."""
     result = plan({AAA: 100, BBB: 0}, {AAA: 100})
 
-    assert result == OrderPlan((), (), Decimal(100_000))
+    assert result == OrderPlan((), (), Decimal(100_000), Decimal(0))
 
 
 def test_a_working_buy_counts_towards_the_target():
@@ -215,7 +215,10 @@ def test_a_sell_larger_than_the_position_is_blocked():
 
     assert sent(result) == []
     assert reasons(result, AAA) == (
-        'sell of 150 plus working sells of 0 is more than the position of 100',
+        (
+            'sell of 150 plus working sells of 0 is more than the position of 100'
+            '; 50 on order to buy are not held yet'
+        ),
     )
 
 
@@ -225,7 +228,10 @@ def test_a_sell_that_with_working_sells_exceeds_the_position_is_blocked():
 
     assert sent(result) == []
     assert reasons(result, AAA) == (
-        'sell of 90 plus working sells of 30 is more than the position of 100',
+        (
+            'sell of 90 plus working sells of 30 is more than the position of 100'
+            '; 20 on order to buy are not held yet'
+        ),
     )
 
 
@@ -339,6 +345,28 @@ def test_cash_must_cover_a_buy_with_the_buffer():
     assert short.projected_cash == Decimal('1004.99')
 
 
+def test_a_buy_sized_from_all_the_cash_is_blocked_when_too_little_is_left_over():
+    """222 shares at 450.37 leave 17.86 of 100,000; the buffer needs 499.91."""
+    price = {AAA: Decimal('450.37')}
+    roomy = limits(per_order_cap=Decimal(200_000), precautionary_limit=Decimal(200_000))
+
+    from_all_cash = plan({AAA: 222}, prices=price, cash=Decimal(100_000), using=roomy)
+    assert sent(from_all_cash) == []
+    assert reasons(from_all_cash, AAA) == (
+        f'cash would be short by 482.05070 {ON_BOTH_LEGS}',
+    )
+
+    # Sized as cash / (price x 1.005), rounded down, the buy passes.
+    leaving_the_buffer = plan(
+        {AAA: 220}, prices=price, cash=Decimal(100_000), using=roomy
+    )
+    assert sent(leaving_the_buffer) == [Order(AAA, Side.BUY, 220)]
+
+    # With 5,000 the 11 whole shares leave 45.93, more than their buffer of 24.77.
+    small = plan({AAA: 11}, prices=price, cash=Decimal(5_000), using=roomy)
+    assert sent(small) == [Order(AAA, Side.BUY, 11)]
+
+
 def test_projected_cash_adds_sells_and_subtracts_buys():
     """Cash after the batch, at the prices used for share counts."""
     result = plan({AAA: 10, BBB: 0}, {BBB: 50}, cash=Decimal(1_000))
@@ -386,7 +414,52 @@ def test_projected_cash_counts_a_working_buy_when_nothing_new_is_ordered():
     """The 60 on order still have to be paid."""
     result = plan({AAA: 60}, working_buys={AAA: 60}, cash=Decimal(4_000))
 
-    assert result == OrderPlan((), (), Decimal(1_000))
+    assert result == OrderPlan((), (), Decimal(1_000), Decimal(0))
+
+
+def test_a_working_buy_that_cash_does_not_cover_is_reported_as_a_shortfall():
+    """The program cannot block an order already working; it shows the gap."""
+    books: dict[str, Any] = {'targets': {AAA: 10}, 'working_buys': {AAA: 10}}
+
+    short = plan(cash=Decimal(100), **books)
+    assert short == OrderPlan((), (), Decimal(-400), Decimal('402.500'))
+
+    # 500 pays for the buy at the price given, but leaves nothing for the buffer.
+    inside_the_buffer = plan(cash=Decimal(500), **books)
+    assert inside_the_buffer == OrderPlan((), (), Decimal(0), Decimal('2.500'))
+
+    covered = plan(cash=Decimal('502.50'), **books)
+    assert covered.cash_shortfall == 0
+
+
+def test_a_shortfall_counts_the_sells_the_batch_sends():
+    """An exit worth 1,000 against a working buy worth 1,000: short by both buffers."""
+    result = plan(
+        {AAA: 0, BBB: 50},
+        {AAA: 20},
+        working_buys={BBB: 50},
+        cash=Decimal(0),
+    )
+
+    assert sent(result) == [Order(AAA, Side.SELL, 20)]
+    assert result.projected_cash == Decimal(0)
+    assert result.cash_shortfall == Decimal('10.000')
+
+
+def test_a_blocked_new_buy_is_not_a_shortfall():
+    """Its shortfall is in its reason; nothing already working is uncovered."""
+    result = plan({AAA: 20}, cash=Decimal(1_000))
+
+    assert sent(result) == []
+    assert result.cash_shortfall == 0
+
+
+def test_a_batch_that_sends_buys_has_no_shortfall():
+    """A buy is sent only when cash covers every buy with the buffer."""
+    result = plan({AAA: 100}, working_buys={AAA: 60}, cash=Decimal(5_025))
+
+    assert sent(result) == [Order(AAA, Side.BUY, 40)]
+    assert result.cash_shortfall == 0
 
 
 def test_the_proceeds_of_a_blocked_sell_do_not_fund_a_buy():
@@ -542,6 +615,19 @@ def test_a_working_buy_without_a_price_stops_the_run():
     """It has to be paid for, so it has to be valued."""
     with pytest.raises(PlanningStopError, match=f'no price for instrument {BBB}'):
         plan({AAA: 10, BBB: 5}, working_buys={BBB: 5}, prices={AAA: Decimal(50)})
+
+
+def test_an_empty_working_buy_needs_no_price():
+    """IB may list an instrument with nothing on order."""
+    result = plan({AAA: 10}, working_buys={BBB: 0}, prices={AAA: Decimal(50)})
+
+    assert sent(result) == [Order(AAA, Side.BUY, 10)]
+
+
+def test_an_order_for_more_shares_than_the_bound_is_refused_by_name():
+    """Each book is within the bound, but the difference is not."""
+    with pytest.raises(ValueError, match=f'order for instrument {AAA} would be for'):
+        plan({AAA: 0}, {AAA: MAX_SHARES}, working_buys={AAA: 1})
 
 
 def test_an_instrument_off_the_list_without_a_price_stops_the_run_and_says_both():
@@ -750,6 +836,90 @@ def test_long_figures_are_not_rounded():
     ) ** 17 - shares * Fraction(price)
 
 
+@pytest.mark.parametrize(
+    'context',
+    [
+        decimal.Context(prec=6, traps=[decimal.Inexact]),
+        decimal.Context(prec=3, traps=[decimal.Rounded]),
+        decimal.Context(prec=28, Emax=2),
+        decimal.Context(prec=1, rounding=decimal.ROUND_UP, traps=[]),
+        decimal.Context(prec=28, Emin=-5, traps=[decimal.Subnormal]),
+    ],
+    ids=[
+        'inexact trapped',
+        'rounded trapped',
+        'small Emax',
+        'one digit',
+        'subnormal trapped',
+    ],
+)
+def test_checking_the_inputs_does_not_depend_on_the_callers_decimal_context(
+    context: decimal.Context,
+):
+    """Neither the answer nor an error may come from someone else's settings."""
+    inputs: dict[str, Any] = {
+        'targets': {AAA: 10},
+        'prices': {AAA: Decimal('100.123456789012')},
+        'cash': Decimal('950000000000000000.000000000001'),
+        'using': limits(precautionary_limit=Decimal('999999999999999999.999999999999')),
+    }
+    normal = plan(**inputs)
+
+    with decimal.localcontext(context) as active:
+        active.clear_flags()
+        hostile = plan(**inputs)
+        flags_raised = [signal for signal, raised in active.flags.items() if raised]
+
+    assert sent(normal) == [Order(AAA, Side.BUY, 10)]
+    assert hostile == normal
+    assert flags_raised == []
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        Decimal('1E+2000000'),
+        Decimal('-1E+2000000'),
+        Decimal('1E-999999999999999999'),
+        Decimal('0E-1000'),
+        Decimal(10) ** 18,
+        Decimal('1' + '0' * 99),
+    ],
+)
+def test_an_amount_far_outside_the_bounds_is_refused_as_a_value_error(bad: Decimal):
+    """Refusing it must not overflow, run out of memory or take long."""
+    with pytest.raises(ValueError, match='cash'):
+        plan({AAA: 10}, cash=bad)
+    with pytest.raises(ValueError, match='price'):
+        plan({AAA: 10}, prices={AAA: bad})
+    with pytest.raises(ValueError, match='per_order_cap'):
+        limits(per_order_cap=bad)
+
+
+def test_an_amount_with_a_huge_exponent_is_refused_with_a_short_message():
+    """Written out in full, 1E+999999999 would need a gigabyte."""
+    with pytest.raises(ValueError, match='cash') as refused:
+        plan({AAA: 10}, cash=Decimal('1E+999999999'))
+
+    assert len(str(refused.value)) < 200
+
+
+def test_a_number_too_large_to_print_is_refused_without_printing_it():
+    """Turning 10**300000 into text would itself fail, and slowly."""
+    huge = 10**300_000
+
+    with pytest.raises(ValueError, match=r'targets for 101 .* a whole number of'):
+        plan({AAA: huge})
+    with pytest.raises(ValueError, match='targets must hold IB contract ids'):
+        plan({huge: 1})
+    with pytest.raises(ValueError, match='max_orders'):
+        limits(max_orders=huge)
+    with pytest.raises(ValueError, match='instruments'):
+        limits(instruments=frozenset({huge}))
+    with pytest.raises(ValueError, match='contract_id'):
+        Order(huge, Side.BUY, 1)
+
+
 # Limits and orders
 
 
@@ -763,18 +933,36 @@ def test_the_instrument_list_must_be_a_frozenset_of_contract_ids(bad: Any):
         limits(instruments=bad)
 
 
-def test_limits_may_be_equal_to_each_other():
-    """Equal limits do not contradict each other."""
+def test_caps_may_be_equal_to_each_other():
+    """A manual cap equal to the per-order cap, and that equal to IBKR's limit."""
     same = Decimal(1_000)
 
-    built = limits(
-        minimum_trade_value=same,
-        manual_buy_cap=same,
-        per_order_cap=same,
-        precautionary_limit=same,
-    )
+    built = limits(manual_buy_cap=same, per_order_cap=same, precautionary_limit=same)
 
-    assert built.per_order_cap == built.precautionary_limit
+    assert built.manual_buy_cap == built.per_order_cap == built.precautionary_limit
+
+
+def test_the_minimum_must_be_below_the_manual_cap():
+    """A buy must be worth at least the minimum and less than the cap."""
+    assert limits(minimum_trade_value=Decimal('499.99')).minimum_trade_value < 500
+    with pytest.raises(ValueError, match='limits must satisfy'):
+        limits(minimum_trade_value=Decimal(500))
+
+
+def test_limits_changed_after_they_were_built_are_checked_again():
+    """An object restored from storage does not pass through its constructor."""
+    for name, bad in (
+        ('per_order_cap', Decimal('Infinity')),
+        ('precautionary_limit', 1e9),
+        ('max_orders', 0),
+        ('cash_buffer_rate', Decimal(-5)),
+        ('instruments', [AAA]),
+    ):
+        changed = limits()
+        object.__setattr__(changed, name, bad)
+
+        with pytest.raises((TypeError, ValueError), match=name):
+            plan({AAA: 10}, using=changed)
 
 
 @pytest.mark.parametrize(
@@ -839,36 +1027,57 @@ def test_an_order_that_is_not_one_cannot_be_built(
         Order(contract_id, side, quantity)
 
 
-# Invariants over generated accounts
+# Generated accounts against an independent reference
+
+KINDS = {
+    "not on the program's list": 'list',
+    'is negative': 'negative',
+    'is more than the position': 'oversell',
+    'precautionary limit': 'precautionary',
+    'is not under the': 'cap',
+    'below the minimum trade value': 'minimum',
+    'cash would be short': 'cash',
+    'more than the cap of': 'count',
+}
+
+
+def kinds(planned: PlannedOrder) -> set[str]:
+    """Name the checks a planned order failed, from its reasons."""
+    found: set[str] = set()
+    for reason in planned.reasons:
+        (kind,) = [name for text, name in KINDS.items() if text in reason]
+        found.add(kind)
+    return found
 
 
 def random_account(rng: random.Random) -> dict[str, Any]:
     """Build one account and its limits from invented figures."""
     ids = rng.sample(range(1, 12), rng.randint(1, 6))
-    prices = {i: Decimal(rng.randint(1, 5_000_000)) / 10_000 for i in ids}
-    positions = {i: rng.choice([0, 0, rng.randint(1, 500)]) for i in ids}
+    prices = {i: Decimal(rng.randint(100, 2_000_000)) / 10_000 for i in ids}
+    positions = {i: rng.choice([0, 0, rng.randint(1, 300)]) for i in ids}
     working_sells = {
         i: rng.choice([0, 0, 0, rng.randint(0, positions[i])]) for i in ids
     }
-    working_buys = {i: rng.choice([0, 0, 0, rng.randint(1, 100)]) for i in ids}
+    working_buys = {i: rng.choice([0, 0, 0, 0, rng.randint(1, 40)]) for i in ids}
     targets = {
-        i: rng.choice([0, 0, positions[i], rng.randint(0, 600), -3]) for i in ids
+        i: rng.choice([0, positions[i], positions[i], rng.randint(0, 400), -3])
+        for i in ids
     }
-    cap = Decimal(rng.choice([0, 500, 5_000, 50_000, 500_000]))
-    manual_cap = min(cap, Decimal(rng.choice([0, 200, 2_000])))
+    cap = Decimal(rng.choice([2_000, 20_000, 200_000]))
+    manual_cap = min(cap, Decimal(rng.choice([500, 5_000])))
     return {
         'targets': targets,
         'positions': positions,
         'working_buys': working_buys,
         'working_sells': working_sells,
         'prices': prices,
-        'cash': Decimal(rng.choice([0, 100, 10_000, 1_000_000])),
+        'cash': Decimal(rng.choice([0, 500, 20_000, 500_000])),
         'limits': Limits(
-            instruments=frozenset(i for i in ids if rng.random() < 0.9),
+            instruments=frozenset(i for i in ids if rng.random() < 0.93),
             per_order_cap=cap,
             precautionary_limit=cap * rng.choice([1, 2, 10]),
-            max_orders=rng.randint(1, 7),
-            minimum_trade_value=min(manual_cap, Decimal(rng.choice([0, 50, 150]))),
+            max_orders=rng.randint(1, 6),
+            minimum_trade_value=Decimal(rng.choice([0, 50, 400])),
             cash_buffer_rate=Decimal(rng.choice(['0', '0.005', '0.1'])),
             manual_buy_cap=manual_cap,
         ),
@@ -876,81 +1085,122 @@ def random_account(rng: random.Random) -> dict[str, Any]:
     }
 
 
-def test_invariants_hold_for_generated_accounts():
-    """Never short, never over a limit, never without cash, and nothing forgotten."""
+def failed_checks(account: dict[str, Any], order: Order, value: Fraction) -> set[str]:
+    """Name the per-order checks of section 4.2 that one order fails."""
+    lim: Limits = account['limits']
+    i = order.contract_id
+    target, held = account['targets'][i], account['positions'][i]
+    selling = order.side == Side.SELL
+    failed: dict[str, bool] = {
+        'list': i not in lim.instruments,
+        'negative': target < 0,
+        'oversell': selling and order.quantity + account['working_sells'][i] > held,
+        'precautionary': value > Fraction(lim.precautionary_limit),
+    }
+    if not (selling and target == 0):
+        manual_buy = account['manual'] and not selling
+        cap = lim.manual_buy_cap if manual_buy else lim.per_order_cap
+        failed['cap'] = value >= Fraction(cap)
+        failed['minimum'] = value < Fraction(lim.minimum_trade_value)
+    return {name for name, fails in failed.items() if fails}
+
+
+def formula_orders(account: dict[str, Any]) -> list[tuple[Order, Fraction, set[str]]]:
+    """Apply the formula of section 3 and the per-order checks, by contract id."""
+    rows: list[tuple[Order, Fraction, set[str]]] = []
+    for i in sorted(account['targets']):
+        on_the_way = account['working_buys'][i] - account['working_sells'][i]
+        difference = account['targets'][i] - (account['positions'][i] + on_the_way)
+        if difference:
+            order = Order(i, Side.BUY if difference > 0 else Side.SELL, abs(difference))
+            value = order.quantity * Fraction(account['prices'][i])
+            rows.append((order, value, failed_checks(account, order, value)))
+    return rows
+
+
+def expected_plan(
+    account: dict[str, Any],
+) -> tuple[list[Order], dict[Order, set[str]], Fraction, Fraction]:
+    """Work out the plan from design sections 3 and 4.2, in exact fractions."""
+    lim: Limits = account['limits']
+    rate = Fraction(lim.cash_buffer_rate)
+    cash = Fraction(account['cash'])
+    rows = formula_orders(account)
+    working = sum(
+        (
+            shares * Fraction(account['prices'][i])
+            for i, shares in account['working_buys'].items()
+        ),
+        Fraction(0),
+    )
+
+    def total(side: Side) -> Fraction:
+        return sum((v for o, v, f in rows if not f and o.side == side), Fraction(0))
+
+    def spare() -> Fraction:
+        buys = total(Side.BUY) + working
+        return cash + total(Side.SELL) * (1 - rate) - buys * (1 + rate)
+
+    if spare() < 0:
+        for order, _value, failed in rows:
+            if not failed and order.side == Side.BUY:
+                failed.add('cash')
+    passing = [failed for _order, _value, failed in rows if not failed]
+    if len(passing) > lim.max_orders:
+        for failed in passing:
+            failed.add('count')
+
+    orders = [o for o, _v, f in rows if not f]
+    orders.sort(key=lambda order: order.side != Side.SELL)
+    projected = cash + total(Side.SELL) - total(Side.BUY) - working
+    return (
+        orders,
+        {o: f for o, _v, f in rows if f},
+        projected,
+        max(Fraction(0), -spare()),
+    )
+
+
+def test_generated_accounts_match_an_independent_reference():
+    """Each plan equals one worked out separately: what is sent, what is blocked and why."""
     rng = random.Random(20261211)  # noqa: S311 - a reproducible test, not cryptography
-    plans_with_orders = 0
+    seen: dict[str, int] = dict.fromkeys(
+        [
+            *KINDS.values(),
+            'sell',
+            'buy',
+            'both sides',
+            'sells go',
+            'two-sided',
+            'short',
+        ],
+        0,
+    )
 
-    for _ in range(3_000):
+    for _ in range(4_000):
         account = random_account(rng)
+        before = repr(account)
         result = plan_orders(**account)
-        lim: Limits = account['limits']
-        rate = Fraction(lim.cash_buffer_rate)
-        sides = [planned.order.side for planned in result.orders]
-        plans_with_orders += bool(result.orders)
+        orders, blocked, projected, shortfall = expected_plan(account)
 
-        # Every non-zero difference is sent or blocked, once, with the right quantity.
-        expected: dict[int, tuple[Side, int]] = {}
-        for i, target in account['targets'].items():
-            difference = target - (
-                account['positions'][i]
-                + account['working_buys'][i]
-                - account['working_sells'][i]
+        assert sent(result) == orders
+        assert {planned.order: kinds(planned) for planned in result.blocked} == blocked
+        assert left_out(result) == sorted(blocked, key=lambda order: order.contract_id)
+        assert Fraction(result.projected_cash) == projected
+        assert Fraction(result.cash_shortfall) == shortfall
+        assert repr(account) == before
+
+        for planned in (*result.orders, *result.blocked):
+            i = planned.order.contract_id
+            assert planned.price == account['prices'][i]
+            assert planned.value == planned.order.quantity * planned.price
+            assert planned.target == account['targets'][i]
+            assert planned.position == account['positions'][i]
+            assert planned.working_buys == account['working_buys'][i]
+            assert planned.working_sells == account['working_sells'][i]
+            assert planned.full_exit == (
+                planned.order.side == Side.SELL and planned.target == 0
             )
-            if difference:
-                expected[i] = (
-                    Side.BUY if difference > 0 else Side.SELL,
-                    abs(difference),
-                )
-        planned_all = [*result.orders, *result.blocked]
-        assert {
-            p.order.contract_id: (p.order.side, p.order.quantity) for p in planned_all
-        } == expected
-        assert len(planned_all) == len(expected)
-
-        # Sells first, each side by contract id, and within the order cap.
-        assert sides == sorted(sides, key=lambda side: side != Side.SELL)
-        assert len(result.orders) <= lim.max_orders
-        assert all(planned.reasons for planned in result.blocked)
-
-        buys = Fraction(0)
-        sells = Fraction(0)
-        for planned in result.orders:
-            order = planned.order
-            value = order.quantity * Fraction(account['prices'][order.contract_id])
-            assert planned.reasons == ()
-            assert Fraction(planned.value) == value
-            assert order.contract_id in lim.instruments
-            assert account['targets'][order.contract_id] >= 0
-            assert value <= Fraction(lim.precautionary_limit)
-            if order.side == Side.SELL:
-                held = account['positions'][order.contract_id]
-                assert (
-                    order.quantity + account['working_sells'][order.contract_id] <= held
-                )
-                sells += value
-            else:
-                buys += value
-            if not planned.full_exit:
-                cap = (
-                    lim.manual_buy_cap
-                    if account['manual'] and order.side == Side.BUY
-                    else lim.per_order_cap
-                )
-                assert Fraction(lim.minimum_trade_value) <= value < Fraction(cap)
-
-        # Cash: exact, and the buys are covered with the buffer on both legs.
-        working = sum(
-            (
-                shares * Fraction(account['prices'][i])
-                for i, shares in account['working_buys'].items()
-            ),
-            Fraction(0),
-        )
-        cash = Fraction(account['cash'])
-        assert Fraction(result.projected_cash) == cash + sells - buys - working
-        if buys:
-            assert cash + sells * (1 - rate) - (buys + working) * (1 + rate) >= 0
 
         # The same account in another order gives the same plan.
         shuffled: dict[str, Any] = dict(account)
@@ -958,4 +1208,22 @@ def test_invariants_hold_for_generated_accounts():
             shuffled[name] = dict(reversed(list(account[name].items())))
         assert plan_orders(**shuffled) == result
 
-    assert plans_with_orders > 500
+        sides = {order.side for order in orders}
+        for failed in blocked.values():
+            for kind in failed:
+                seen[kind] += 1
+        seen['sell'] += Side.SELL in sides
+        seen['buy'] += Side.BUY in sides
+        seen['both sides'] += len(sides) == 2
+        seen['sells go'] += Side.SELL in sides and any(
+            'cash' in f for f in blocked.values()
+        )
+        seen['short'] += shortfall > 0
+        seen['two-sided'] += any(
+            account['working_buys'][order.contract_id]
+            and account['working_sells'][order.contract_id]
+            for order in orders
+        )
+
+    # Every rule was reached often enough for the comparison to mean something.
+    assert all(count >= 25 for count in seen.values()), seen
