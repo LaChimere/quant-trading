@@ -1,0 +1,115 @@
+# ============================================================================
+# ty - Type Checker Configuration
+# ============================================================================
+# Documentation: https://docs.astral.sh/ty/reference/configuration/
+#
+# Division of responsibility:
+#   ty + pyright → Independent type correctness checks
+#   ruff → Code style, imports, naming, docstrings, formatting, complexity
+# ============================================================================
+
+# ============================================================================
+# Environment Settings
+# ============================================================================
+[environment]
+python-version = "3.15"  # Target Python version for type checking
+python = "./.venv"       # Virtual environment path (ty auto-detects, but explicit is clearer)
+# Use automatic discovery of both src and the project root.
+
+# ============================================================================
+# Source Configuration
+# ============================================================================
+[src]
+include = ["**/*.py", "**/*.pyi"]  # Include root scripts and type stubs
+
+# Shared exclusions; ty also respects .gitignore.
+exclude = [
+    "**/.git",
+    "**/.venv",
+    "**/venv",
+    "**/env",
+    "**/.env",
+    "**/__pycache__",
+    "**/node_modules",
+    "**/.pytest_cache",
+    "**/.ruff_cache",
+    "**/.ty_cache",
+    "**/build",
+    "**/dist",
+    "**/logs",
+    "**/*.ipynb",
+]
+
+[analysis]
+# Keep Pyright suppressions independent from ty diagnostics.
+respect-type-ignore-comments = false
+
+# ============================================================================
+# Type Checking Rules
+# ============================================================================
+[rules]
+
+# --- ERRORS: Type errors and explicitly enforced policies ---
+
+# Import resolution
+import-not-found = "error"            # Missing or uninstalled imports
+
+# Function calls
+not-callable = "error"                # Calling non-callable objects
+invalid-argument-type = "error"       # Wrong argument types
+missing-argument = "error"            # Missing required arguments
+invalid-parameter-default = "error"   # Invalid default parameter values
+unknown-argument = "error"            # Unknown keyword arguments
+
+# Return types
+invalid-explicit-return = "error"     # Return value doesn't match declared type
+
+# Assignments
+invalid-assignment = "error"          # Assigning incompatible types
+conflicting-declarations = "error"    # Multiple conflicting type declarations
+
+# Attribute & subscript access
+missing-attribute = "error"           # Accessing non-existent attributes
+not-subscriptable = "error"           # Subscripting non-subscriptable types
+
+# Iteration & context managers
+not-iterable = "error"                # Iterating over non-iterable objects
+invalid-context-manager = "error"     # Invalid context manager usage
+
+# Class & inheritance
+invalid-base = "error"                # Invalid base class
+# Override with incompatible signature
+incompatible-method-override = "error"
+invalid-explicit-override = "error"   # @override on non-overriding method
+
+# Exception handling & overloads
+invalid-raise = "error"               # Raising non-exception types
+single-overload = "error"             # Require multiple @overload signatures
+missing-overload-implementation = "error"  # Require an implementation outside stubs
+inconsistent-overload-implementation = "error"  # Implementation must match overloads
+inconsistent-overload-decorator = "error"  # Consistent staticmethod/classmethod decorators
+misplaced-overload-decorator = "error"  # Correct placement of @final and @override
+
+# Generics & type arguments
+invalid-type-arguments = "error"      # Wrong number/type of generic args
+
+# Deprecation
+deprecated = "error"                  # Using deprecated APIs
+
+# Numerical safety
+division-by-zero = "error"            # Literal division by zero
+
+# --- WARNINGS: Potential issues worth investigating ---
+redundant-cast = "warn"               # Unnecessary type casts
+blanket-ignore-comment = "warn"      # Require diagnostic codes in ty ignores
+unused-ignore-comment = "warn"        # Unused ty suppression comments
+possibly-unresolved-reference = "warn" # Potentially undefined references
+possibly-missing-attribute = "warn"   # Potentially missing attributes
+possibly-missing-import = "warn"      # Potentially missing imports
+unsupported-base = "warn"             # Base class not fully supported
+
+# ============================================================================
+# Terminal Output
+# ============================================================================
+[terminal]
+error-on-warning = true  # Warnings fail the shared quality gate

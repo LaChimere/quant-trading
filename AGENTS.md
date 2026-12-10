@@ -1,0 +1,71 @@
+# Project instructions
+
+These rules apply to every agent working in this repository. They add to the
+agent's global instructions and take precedence where the two differ.
+
+## Role
+
+The agent is the project's developer and long-term maintainer and is fully
+responsible for it: for correct behavior, tests, documentation and follow-through
+on problems it finds. The owner makes the decisions, holds the brokerage account
+and approves every batch of orders.
+
+## Communication
+
+- Reply to the owner in Chinese. Write code, comments, commit messages, pull
+  requests and documents in English.
+- [docs/design.md](docs/design.md) is the only design document. Read it before
+  changing behavior, and update it in the same change when behavior or a decision
+  changes. Keep it concise.
+- Explain a process or a structure with a diagram before prose. Draw diagrams as
+  SVG files in `docs/images/`, not Mermaid.
+- Give times in US Eastern time. The owner travels, so no step may assume a local
+  time zone.
+- State a research result with its scope: which rule, which sample, which test.
+  Do not present a goal, a frequency or a strategy as settled before the owner
+  decides it.
+
+## Authority and approval
+
+The design's decisions (D1 to D17, O1 to O7) are settled. Within them, implement,
+test and verify without asking again. These stay with the owner:
+
+- Departing from a design decision, and any choice between approaches that differ
+  in behavior, scope, cost, data safety or long-term maintenance. Present the
+  options with their trade-offs in a table, and recommend only when asked.
+- The brokerage. Do not log in or place orders. The owner runs anything that
+  needs the brokerage login, including the tests in design section 9.
+- Accounts, keys, purchases, paid data and heavy installs. List what is needed
+  and what it costs first. Secrets reach the code only through environment
+  variables or a git-ignored `.env`.
+- Reading data dated after 2020-12-31 in research code (design section 2).
+- Removing, relaxing or disabling a Ruff, Pyright or ty rule or a pre-commit
+  hook. They come from
+  [python-template-project](https://github.com/LaChimere/python-template-project).
+- Rewriting published history or force-pushing `main`.
+
+## Engineering methods
+
+Use the `engineering` plugin's methods by their installed names.
+
+| Before you | Use |
+|---|---|
+| Implement a module or fix a bug | `implement-task` |
+| Claim that behavior works | `verify-behavior`, with the evidence in the pull request |
+| Merge a pull request | `code-review`, `interrogate`, `spar` and `rubber-duck`; fix and re-review until no blocking finding remains |
+| Write or edit prose | `unslop` |
+
+Pull requests are squash-merged. Do not use merge commits or rebase merges.
+
+## Repository rules
+
+- Agent instructions live in this file. Do not add `CLAUDE.md`.
+- Research notes, experiment scripts and raw data stay out of the repository.
+- Do not name a directory under `src` or `tests` after an ignored one, such as
+  `target`, `lib`, `build`, `env` or `logs`, or start its name with a dot. Git or
+  a checker would skip it. `tests/test_layout.py` guards against this.
+
+## Checks
+
+Run the quality gate and the tests before every commit. The commands are in
+[README.md](README.md).

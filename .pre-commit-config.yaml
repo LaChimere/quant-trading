@@ -1,0 +1,29 @@
+# Always check the full project, including config-only and deletion-only commits.
+repos:
+  - repo: local
+    hooks:
+      # Use the project lockfile for every tool, including Ruff.
+      - id: ruff-check
+        name: Ruff lint
+        entry: uv run --locked ruff check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ruff-format
+        name: Ruff format check
+        entry: uv run --locked ruff format --check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: pyright
+        name: Pyright
+        entry: uv run --locked pyright --warnings
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ty
+        name: ty
+        entry: uv run --locked ty check --error-on-warning
+        language: system
+        pass_filenames: false
+        always_run: true
