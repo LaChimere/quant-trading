@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Section 4.2 lists ten readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2, and the ledger file of section 4.1; nothing connects to IB yet. Sections 4.1 and 4.2 list readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -91,6 +91,13 @@
   - more than one `permId` under one `orderRef`. The Nautilus adapter treats such IB orders as distinct (`execution/incarnations.rs`; b). The resolution names both IB orders, and an adjustment event explains any extra shares.
 - **Never resent.** An order whose run crashed before sending ends `expired` once its time in force ends. Its approval has expired too, so the rebalance waits for the next evaluation day. Shortfalls from unfilled or part-filled orders are not chased. The next run's order formula covers them.
 - **One unfinished batch per account.** No new batch starts on an account with an order in `planned`, `submitted`, `partially_filled` or `submit_unknown`, or with an open reconciliation difference. Paper and live do not block each other.
+- **Ledger file.** One SQLite file holds batches, orders, fills, reconciliation differences and kill-switch records, with a row per state change. Each change is one transaction that checks the state model first. Adjustment events, order-resolution records beyond a note, and positions derived from fills are not built yet. Where the text above is silent, the code does the following. The owner has not confirmed these readings:
+  1. **Sending.** A batch becomes `sent` in the same transaction that writes its orders as `planned`, and that transaction is refused while another order on the account is unfinished.
+  2. **Filled quantity.** It never goes down. An order is `filled` exactly when it equals the order quantity, and `partially_filled` only above zero.
+  3. **Fills.** A fill is stored once under its full execution id. The same id with another order, quantity, price or time is an error. Choosing between revisions of one execution belongs to the fill merge, not to the ledger.
+  4. **Cancel requests.** The first request's time is kept, and a final order takes none.
+  5. **Kill switch.** Setting and clearing are both records with a reason; the latest record for the account decides.
+  6. **Schema.** A file with another schema version, or one that is not a ledger, is refused and never changed in place.
 - **Reconciliation** runs per account when a run closes a batch, and compares:
   - positions derived from the ledger with IB's positions;
   - for a batch closed from API data, its fills with the Flex trades at the next run, in quantity and price.
