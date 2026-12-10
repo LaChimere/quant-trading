@@ -61,6 +61,9 @@ Pull requests are squash-merged. Do not use merge commits or rebase merges.
 
 - Agent instructions live in this file. Do not add `CLAUDE.md`.
 - Research notes, experiment scripts and raw data stay out of the repository.
+- The repository is public. Keep account ids, positions, cash amounts, keys, raw
+  broker records, vendor data and personal details out of commits, pull request
+  text and CI logs. Test fixtures use invented values.
 - Do not name a directory under `src` or `tests` after an ignored one, such as
   `target`, `lib`, `build`, `env` or `logs`, or start its name with a dot. Git or
   a checker would skip it. `tests/test_layout.py` guards against this.
