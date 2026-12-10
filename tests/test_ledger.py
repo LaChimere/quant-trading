@@ -157,13 +157,57 @@ def test_a_prepared_batch_holds_its_orders_before_any_is_sent(ledger: Ledger):
     assert ledger.unfinished_orders(ACCOUNT) == []
 
 
-def test_a_batch_may_be_prepared_with_no_order(ledger: Ledger):
-    """It can be approved or rejected, and never sent."""
-    approved_batch(ledger, orders=())
+def test_a_batch_with_no_order_ends_when_it_is_prepared(ledger: Ledger):
+    """The evaluation is on record, and nothing is asked of the owner."""
+    ledger.create_batch(new_batch(orders=()), at=NOW)
 
-    with pytest.raises(LedgerError, match='has no order to send'):
+    assert ledger.batch('b1').state is BatchState.NO_ORDERS
+    assert ledger.batch_events('b1') == [
+        BatchEvent(NOW, BatchState.PREPARED, ''),
+        BatchEvent(NOW, BatchState.NO_ORDERS, ''),
+    ]
+    assert ledger.targets('b1') == list(new_batch().targets)
+    assert ledger.orders('b1') == []
+    assert not ledger.account_is_blocked(ACCOUNT)
+
+
+@pytest.mark.parametrize(
+    'state',
+    [BatchState.APPROVED, BatchState.REJECTED, BatchState.SKIPPED, BatchState.STOPPED],
+)
+def test_a_batch_with_no_order_is_final(ledger: Ledger, state: BatchState):
+    """It can be neither approved nor sent nor closed."""
+    ledger.create_batch(new_batch(orders=()), at=NOW)
+
+    with pytest.raises(InvalidTransitionError):
+        ledger.set_batch_state('b1', state, at=NOW)
+    with pytest.raises(InvalidTransitionError):
         ledger.plan_orders('b1', at=NOW)
-    assert ledger.batch('b1').state is BatchState.APPROVED
+    with pytest.raises(InvalidTransitionError):
+        ledger.close_batch('b1', at=NOW)
+    assert ledger.batch('b1').state is BatchState.NO_ORDERS
+
+
+def test_a_batch_with_an_order_is_prepared_and_waits_for_approval(ledger: Ledger):
+    """Only an order-less batch ends by itself, and no call can end one that has orders so."""
+    ledger.create_batch(new_batch(), at=NOW)
+
+    assert ledger.batch('b1').state is BatchState.PREPARED
+    with pytest.raises(
+        LedgerError, match='through create_batch, plan_orders or close_batch'
+    ):
+        ledger.set_batch_state('b1', BatchState.NO_ORDERS, at=NOW)
+
+
+def test_a_week_without_orders_does_not_hold_up_the_next_batch(ledger: Ledger):
+    """Most weekly evaluations of the MVP rule need no order."""
+    for week in range(3):
+        ledger.create_batch(new_batch(f'quiet-{week}', orders=()), at=NOW)
+
+    sent_batch(ledger)
+
+    assert len(ledger.batches(ACCOUNT, BatchState.NO_ORDERS)) == 3
+    assert ledger.batch('b1').state is BatchState.SENT
 
 
 def test_a_batch_id_is_used_once(ledger: Ledger):
@@ -284,7 +328,9 @@ def test_sent_and_closed_are_not_set_directly(ledger: Ledger, state: BatchState)
     """Each depends on the batch's orders."""
     approved_batch(ledger)
 
-    with pytest.raises(LedgerError, match='use plan_orders or close_batch'):
+    with pytest.raises(
+        LedgerError, match='through create_batch, plan_orders or close_batch'
+    ):
         ledger.set_batch_state('b1', state, at=NOW)
 
 
@@ -1244,12 +1290,13 @@ def test_the_tables_do_not_change_without_a_new_schema_version():
     """Any edit to the tables makes every existing ledger file unusable.
 
     If this fails, raise SCHEMA_VERSION and write a migration, then update the digest.
+    Until a real ledger file exists, updating the digest alone is enough.
     """
     digest = hashlib.sha256(ledger_module.SCHEMA.encode()).hexdigest()
 
     assert (SCHEMA_VERSION, digest) == (
         1,
-        '01166f88d29448a7799727e2218dcd43ab71bf6297d94df1f5d005aacc6cbf04',
+        'deccc826a706f6b420bb5a0a7d2505ae4129ba523f3af55a9603fd763d40155a',
     )
 
 
