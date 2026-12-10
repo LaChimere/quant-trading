@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Nothing is implemented yet.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the order and batch state model and the recovery table of section 4.1; nothing connects to IB yet.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -84,7 +84,7 @@
   - The API, while IB still lists the completed order and its executions add up to the order's filled quantity. This usually holds on the session day.
   - The Flex query, when the session date lies inside the report's period (`fromDate` to `toDate`) and the report was generated on a later day (`whenGenerated`). This usually holds from the next day. These report attributes are inferred (c) and tested in section 9.
 
-  Merged fills above the order quantity go to owner resolution. A MOO order's time in force ends with its opening auction.
+  Evidence that contradicts itself or the ledger goes to owner resolution before any row applies: merged fills above the order quantity, merged fills below the quantity the ledger already holds for the order, and fills on an order that IB shows cancelled before its fill session. A MOO order's time in force ends with its opening auction.
 - **Owner resolution.** When IB evidence cannot settle an order, the owner records an order-resolution event with the state, quantity and evidence. Three cases need it:
   - an unresolved order older than the configured Flex period;
   - Flex data without Order Reference, which is possible on paper (section 9);
