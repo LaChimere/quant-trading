@@ -1,5 +1,6 @@
 """The SQLite ledger of design sections 4.1 and 4.4."""
 
+import hashlib
 import multiprocessing
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -1217,6 +1218,41 @@ def test_a_ledger_that_another_program_changed_is_refused(tmp_path: Path, change
         Ledger.open(path)
 
 
+@pytest.mark.parametrize(
+    'maintenance', ['ANALYZE', 'PRAGMA optimize', 'VACUUM', 'REINDEX']
+)
+def test_a_ledger_still_opens_after_ordinary_maintenance(
+    tmp_path: Path, maintenance: str
+):
+    """A false refusal would block every run and the kill switch."""
+    path = tmp_path / 'ledger.sqlite'
+    ledger = Ledger.create(path)
+    order_id = sent_batch(ledger)
+    ledger.close()
+    raw = sqlite3.connect(path)
+    raw.execute(maintenance)
+    raw.commit()
+    raw.close()
+
+    reopened = Ledger.open(path)
+
+    assert reopened.order(order_id).state is OrderState.PLANNED
+    reopened.close()
+
+
+def test_the_tables_do_not_change_without_a_new_schema_version():
+    """Any edit to the tables makes every existing ledger file unusable.
+
+    If this fails, raise SCHEMA_VERSION and write a migration, then update the digest.
+    """
+    digest = hashlib.sha256(ledger_module.SCHEMA.encode()).hexdigest()
+
+    assert (SCHEMA_VERSION, digest) == (
+        1,
+        '01166f88d29448a7799727e2218dcd43ab71bf6297d94df1f5d005aacc6cbf04',
+    )
+
+
 def test_a_ledger_that_cannot_be_written_is_refused_when_opened(tmp_path: Path):
     """Not at the first write, in the middle of a run."""
     path = tmp_path / 'ledger.sqlite'
@@ -1232,7 +1268,7 @@ def test_a_ledger_that_fails_to_be_created_leaves_no_file(
 ):
     """An empty file would be refused for ever by both create and open."""
     path = tmp_path / 'ledger.sqlite'
-    monkeypatch.setattr(ledger_module, '_TABLES', 'CREATE TABLE broken (')
+    monkeypatch.setattr(ledger_module, 'SCHEMA', 'CREATE TABLE broken (')
 
     with pytest.raises(sqlite3.OperationalError):
         Ledger.create(path)

@@ -69,7 +69,7 @@ def _one_of(values: type[StrEnum]) -> str:
     return ', '.join(f"'{value}'" for value in values)
 
 
-_TABLES = f"""
+SCHEMA = f"""
 CREATE TABLE batch (
     batch_id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
@@ -162,7 +162,7 @@ def _expected_schema() -> frozenset[tuple[str, str, str]]:
     """Return the type, name and SQL of every object a ledger file holds."""
     scratch = sqlite3.connect(':memory:')
     try:
-        for statement in _TABLES.split(';'):
+        for statement in SCHEMA.split(';'):
             if statement.strip():
                 scratch.execute(statement)
         return _schema_of(scratch)
@@ -171,9 +171,13 @@ def _expected_schema() -> frozenset[tuple[str, str, str]]:
 
 
 def _schema_of(connection: sqlite3.Connection) -> frozenset[tuple[str, str, str]]:
-    """Return the type, name and SQL of every object the file's author created."""
+    """Return the type, name and SQL of every object the file's author created.
+
+    SQLite's own tables, such as the statistics `ANALYZE` writes, are left out.
+    """
     rows = connection.execute(
-        'SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL'
+        'SELECT type, name, sql FROM sqlite_schema '
+        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
     ).fetchall()
     return frozenset((str(kind), str(name), str(sql)) for kind, name, sql in rows)
 
@@ -529,7 +533,7 @@ class Ledger:
             ledger = cls(cls._connect(path, 'rw'))
             try:
                 with ledger._transaction():
-                    for statement in _TABLES.split(';'):
+                    for statement in SCHEMA.split(';'):
                         if statement.strip():
                             ledger._db.execute(statement)
                     ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
