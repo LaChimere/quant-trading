@@ -6,13 +6,13 @@ come from an exchange calendar. All times are timezone-aware.
 """
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, timedelta
 from enum import StrEnum
 from functools import cache
 lazy from collections.abc import Sequence
 lazy from datetime import date, datetime
 
-import exchange_calendars
+lazy import exchange_calendars
 
 CALENDAR = 'XNYS'
 """The New York Stock Exchange calendar; US-listed ETFs trade on its sessions."""
@@ -52,8 +52,12 @@ class RebalanceWindow:
     """The next session; orders fill at its open."""
     cutoff: datetime
     """Orders must be sent before this moment."""
-    missed: bool
-    """The cutoff has passed: the rebalance is skipped and no batch is prepared."""
+    cutoff_passed: bool
+    """The cutoff has passed, so no batch may be prepared for this rebalance.
+
+    It stays true until the next evaluation day closes, whether or not a batch
+    was sent in time; the ledger knows which.
+    """
 
 
 def _week(day: date) -> tuple[int, int]:
@@ -62,22 +66,47 @@ def _week(day: date) -> tuple[int, int]:
     return year, week
 
 
-def _check_sessions(sessions: Sequence[Session]) -> None:
-    """Refuse sessions that are not aware, ordered and non-overlapping."""
-    previous: Session | None = None
+def _in_utc(sessions: Sequence[Session]) -> list[Session]:
+    """Return the sessions with their times in UTC, refusing a list that is not usable.
+
+    Sessions must have aware times, open before they close, fall on
+    increasing days and not overlap. Times are moved to UTC because Python
+    compares and shifts two times of one zone by their clock readings, which
+    is wrong across a daylight-saving change.
+    """
+    result: list[Session] = []
     for session in sessions:
         if session.opens.tzinfo is None or session.closes.tzinfo is None:
             message = f'session {session.day} has a time without a time zone'
             raise ValueError(message)
-        if not session.opens < session.closes:
+        opens, closes = session.opens.astimezone(UTC), session.closes.astimezone(UTC)
+        if not opens < closes:
             message = f'session {session.day} does not open before it closes'
             raise ValueError(message)
-        if previous is not None and not (
-            previous.day < session.day and previous.closes <= session.opens
-        ):
+        if result and not (result[-1].day < session.day and result[-1].closes <= opens):
             message = f'sessions are not in order at {session.day}'
             raise ValueError(message)
-        previous = session
+        result.append(Session(session.day, opens, closes))
+    return result
+
+
+def _require_frequency(frequency: object) -> Frequency:
+    """Refuse anything that is not a `Frequency`, such as a mistyped name."""
+    if not isinstance(frequency, Frequency):
+        message = f'frequency must be a Frequency, got {frequency!r}'
+        raise TypeError(message)
+    return frequency
+
+
+def _require_lead(cutoff_lead: object) -> timedelta:
+    """Refuse a lead that is not a non-negative length of time."""
+    if not isinstance(cutoff_lead, timedelta):
+        message = f'cutoff_lead must be a timedelta, got {cutoff_lead!r}'
+        raise TypeError(message)
+    if cutoff_lead < timedelta(0):
+        message = f'cutoff_lead must not be negative, got {cutoff_lead}'
+        raise ValueError(message)
+    return cutoff_lead
 
 
 def rebalance_window(
@@ -96,15 +125,16 @@ def rebalance_window(
 
     `sessions` must be in order and reach from the evaluation day to the
     session after the latest one that has closed. A moment equal to a close
-    counts as after it; a moment equal to the cutoff counts as missed.
+    counts as after it; at a moment equal to the cutoff, the cutoff has passed.
+    The times returned are in UTC. A lead so long that the cutoff is not
+    after the evaluation day's close is refused: no run could ever start.
     """
     if now.tzinfo is None:
         message = 'now must have a time zone'
         raise ValueError(message)
-    if cutoff_lead < timedelta(0):
-        message = f'cutoff_lead must not be negative, got {cutoff_lead}'
-        raise ValueError(message)
-    _check_sessions(sessions)
+    frequency = _require_frequency(frequency)
+    cutoff_lead = _require_lead(cutoff_lead)
+    sessions = _in_utc(sessions)
 
     closed = [index for index, session in enumerate(sessions) if session.closes <= now]
     if not closed:
@@ -120,9 +150,17 @@ def rebalance_window(
     for index in reversed(closed):
         evaluation, following = sessions[index], sessions[index + 1]
         ends_its_week = _week(following.day) != _week(evaluation.day)
-        if frequency == Frequency.DAILY or ends_its_week:
+        if frequency is Frequency.DAILY or ends_its_week:
             cutoff = following.opens - cutoff_lead
-            return RebalanceWindow(evaluation, following, cutoff, missed=now >= cutoff)
+            if cutoff <= evaluation.closes:
+                message = (
+                    f'a cutoff_lead of {cutoff_lead} puts the cutoff at or before '
+                    f'the close of {evaluation.day}'
+                )
+                raise ValueError(message)
+            return RebalanceWindow(
+                evaluation, following, cutoff, cutoff_passed=now >= cutoff
+            )
 
     message = f'the sessions given start at {sessions[0].day}, after the evaluation day'
     raise CalendarRangeError(message)
@@ -166,6 +204,6 @@ def current_rebalance(
     if now.tzinfo is None:
         message = 'now must have a time zone'
         raise ValueError(message)
-    today = now.date()
+    today = now.astimezone(UTC).date()
     sessions = exchange_sessions(today - _LOOK_BACK, today + _LOOK_AHEAD)
     return rebalance_window(now, sessions, frequency=frequency, cutoff_lead=cutoff_lead)

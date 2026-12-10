@@ -1,7 +1,7 @@
 """The moving-average signal of design D14."""
 
 import decimal
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -155,6 +155,21 @@ def test_a_close_must_be_a_usable_price(bad: Any):
     """IB reports prices as floats; they are converted before the signal sees them."""
     with pytest.raises((TypeError, ValueError), match='close for'):
         signal(Decimal(10), bad, Decimal(12), window=3)
+
+
+@pytest.mark.parametrize(
+    'bad', ['2026-01-06', 20260106, None, datetime(2026, 1, 6, 16, 0, tzinfo=UTC)]
+)
+def test_a_day_must_be_a_date(bad: Any):
+    """A datetime is refused too: two of them on one day would pass as two sessions."""
+    data: list[tuple[Any, Decimal]] = [
+        (START, Decimal(10)),
+        (bad, Decimal(11)),
+        (date(2026, 1, 7), Decimal(12)),
+    ]
+
+    with pytest.raises(TypeError, match='needs a date for its day'):
+        moving_average_signal(data, evaluation_day=date(2026, 1, 7), window=3)
 
 
 def test_a_bad_close_outside_the_window_is_not_read():

@@ -174,13 +174,15 @@ An approval is valid for one named session and only until its submit cutoff. The
 - **yfinance** runs with `auto_adjust=False` and `repair=False`. Its defaults return dividend-adjusted or repaired closes (research note 12). By default it does not retry or back off on HTTP 429, so failed requests are expected. The owner accepts that automated use conflicts with Yahoo's terms for this low-volume check (D8).
 - **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6).
 
-  The library is `exchange-calendars`, pinned to one release, with the `XNYS` calendar. It covers twenty years back and one year ahead of today; a closure announced after the release is missing until the pin is raised, and the tests name special closures to check then. Where the text above is silent, the code does the following. The owner has not confirmed these readings:
-  1. **Week.** A week runs Monday to Sunday, so its last trading day is the last session before the next Monday.
-  2. **Boundaries.** A run may start at the moment of the evaluation day's close. At the moment of the cutoff the rebalance is already missed.
-  3. **Cutoff.** The cutoff is the fill session's open less a configured lead; a lead of two minutes gives 09:28 ET for a 09:30 open. The lead's value is not chosen yet (section 9).
-  4. **After a miss.** From the cutoff until the next evaluation day's close, the program reports the missed rebalance and prepares nothing.
-  5. **Signal.** The average is over the last 210 sessions' closes, the evaluation day's included, as in research note 10. A close equal to the average means cash. With fewer than 210 closes, or a series whose last close is not the evaluation day's, the run stops.
-  6. **Monthly.** No monthly evaluation day is defined; the code has daily (every session, also used by a manual run) and weekly only.
+  Where the text above is silent, the code does the following. The owner has not confirmed these readings:
+  1. **Library.** `exchange-calendars`, pinned to one release, with its `XNYS` calendar, as research note 12 proposed. It brings pandas and numpy (about 70 MB installed) and has no type information, so the repository carries a stub for the calls used. Its calendar covers twenty years back and one year ahead of today.
+  2. **Late closures.** A closure announced after the pinned release is unknown to the program until the pin is raised; the tests name two past special closures but cannot detect a new one. Nothing yet compares the fill session with IB's trading hours.
+  3. **Week.** A week runs Monday to Sunday, so its last trading day is the last session before the next Monday.
+  4. **Boundaries.** The window opens at the moment of the evaluation day's close. At the moment of the cutoff, the cutoff has passed.
+  5. **Cutoff.** The cutoff is the fill session's open less a configured lead; a lead of two minutes gives 09:28 ET for a 09:30 open. The lead's value is not chosen yet (section 9). A lead that puts the cutoff at or before the evaluation day's close is an error.
+  6. **After the cutoff.** Until the next evaluation day's close, the schedule still names the same rebalance and marks its cutoff as passed, whether or not a batch was sent in time.
+  7. **Signal.** The average is over the last 210 closes given, the evaluation day's included, as in research note 10. A close equal to the average means cash. Fewer than 210 closes, or a series whose last close is not the evaluation day's, is an error. The signal does not check that no session is missing; that belongs to the data checks.
+  8. **Monthly.** No monthly evaluation day is defined; the code has daily (every session, also used by a manual run) and weekly only.
 - **Cash.** Buys are sized at the evaluation close and fill later, so a cash buffer is kept. A Nautilus prototype used 0.5% without measuring the need (a, `research/prototypes/04-backtest-engines/nautilus/toy_nautilus.py`).
 
 ## 5. Decisions

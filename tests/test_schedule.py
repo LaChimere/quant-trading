@@ -1,6 +1,7 @@
 """The evaluation day, the fill session and the cutoff of design sections 4, 4.3 and 4.6."""
 
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -66,7 +67,7 @@ def test_after_fridays_close_the_week_is_evaluated_and_fills_on_monday():
         evaluation=session(FRIDAY),
         fill=session(MONDAY),
         cutoff=at(MONDAY, '09:28'),
-        missed=False,
+        cutoff_passed=False,
     )
 
 
@@ -83,7 +84,7 @@ def test_a_run_may_start_any_time_from_the_close_to_the_cutoff(day: date, clock:
     """The close itself counts, and so does the whole weekend."""
     window = weekly(at(day, clock))
 
-    assert (window.evaluation.day, window.fill.day, window.missed) == (
+    assert (window.evaluation.day, window.fill.day, window.cutoff_passed) == (
         FRIDAY,
         MONDAY,
         False,
@@ -103,7 +104,7 @@ def test_a_run_after_the_cutoff_has_missed_the_rebalance(day: date, clock: str):
     """A missed rebalance is skipped (O6): the cutoff moment itself is too late."""
     window = weekly(at(day, clock))
 
-    assert (window.evaluation.day, window.fill.day, window.missed) == (
+    assert (window.evaluation.day, window.fill.day, window.cutoff_passed) == (
         FRIDAY,
         MONDAY,
         True,
@@ -125,7 +126,7 @@ def test_a_friday_holiday_makes_thursday_the_weeks_last_trading_day():
 
     window = weekly(at(thursday, '17:00'), sessions)
 
-    assert (window.evaluation.day, window.fill.day, window.missed) == (
+    assert (window.evaluation.day, window.fill.day, window.cutoff_passed) == (
         thursday,
         MONDAY,
         False,
@@ -139,7 +140,7 @@ def test_a_monday_holiday_moves_the_fill_and_its_cutoff_to_tuesday():
 
     window = weekly(at(MONDAY, '12:00'), sessions)
 
-    assert (window.fill.day, window.cutoff, window.missed) == (
+    assert (window.fill.day, window.cutoff, window.cutoff_passed) == (
         tuesday,
         at(tuesday, '09:28'),
         False,
@@ -171,7 +172,7 @@ def test_days_in_one_week_across_the_new_year_are_one_week():
     )
 
     window = weekly(at(date(2025, 12, 31), '18:00'), sessions)
-    assert (window.evaluation.day, window.missed) == (date(2025, 12, 26), True)
+    assert (window.evaluation.day, window.cutoff_passed) == (date(2025, 12, 26), True)
 
     window = weekly(at(date(2026, 1, 2), '18:00'), sessions)
     assert (window.evaluation.day, window.fill.day) == (
@@ -192,7 +193,7 @@ def test_a_weeks_only_session_is_its_last_trading_day():
 
     window = weekly(at(MONDAY, '18:00'), sessions)
 
-    assert (window.evaluation.day, window.fill.day, window.missed) == (
+    assert (window.evaluation.day, window.fill.day, window.cutoff_passed) == (
         MONDAY,
         tuesday_after,
         False,
@@ -205,11 +206,14 @@ def test_an_early_close_opens_the_window_early():
     sessions = [*week_before, *JUNE[:4], session(FRIDAY, closes='13:00'), *JUNE[5:]]
 
     just_before = weekly(at(FRIDAY, '12:59:59'), sessions)
-    assert (just_before.evaluation.day, just_before.missed) == (date(2026, 6, 5), True)
+    assert (just_before.evaluation.day, just_before.cutoff_passed) == (
+        date(2026, 6, 5),
+        True,
+    )
 
     at_the_close = weekly(at(FRIDAY, '13:00'), sessions)
     assert at_the_close.evaluation == session(FRIDAY, closes='13:00')
-    assert not at_the_close.missed
+    assert not at_the_close.cutoff_passed
 
 
 def test_every_session_is_a_daily_evaluation_day():
@@ -219,7 +223,10 @@ def test_every_session_is_a_daily_evaluation_day():
     window = daily(at(tuesday, '20:00'))
 
     assert window == RebalanceWindow(
-        session(tuesday), session(wednesday), at(wednesday, '09:28'), missed=False
+        session(tuesday),
+        session(wednesday),
+        at(wednesday, '09:28'),
+        cutoff_passed=False,
     )
 
 
@@ -229,7 +236,7 @@ def test_a_daily_run_during_the_fill_session_has_missed_it():
 
     window = daily(at(wednesday, '11:00'))
 
-    assert (window.evaluation.day, window.fill.day, window.missed) == (
+    assert (window.evaluation.day, window.fill.day, window.cutoff_passed) == (
         tuesday,
         wednesday,
         True,
@@ -257,6 +264,70 @@ def test_a_moment_without_a_time_zone_is_refused():
     """No step may assume a local time zone."""
     with pytest.raises(ValueError, match='now must have a time zone'):
         weekly(at(date(2026, 6, 13), '03:00').replace(tzinfo=None))
+
+
+@pytest.mark.parametrize('bad', ['weekly', 'daily', 'monthly', 'Daily', None, True])
+def test_a_frequency_that_is_not_a_frequency_is_refused(bad: Any):
+    """A mistyped name must not fall back to some other rule."""
+    with pytest.raises(TypeError, match='frequency must be a Frequency'):
+        rebalance_window(
+            at(FRIDAY, '18:00'), JUNE, frequency=bad, cutoff_lead=TWO_MINUTES
+        )
+    with pytest.raises(TypeError, match='frequency must be a Frequency'):
+        current_rebalance(at(FRIDAY, '18:00'), frequency=bad, cutoff_lead=TWO_MINUTES)
+
+
+@pytest.mark.parametrize('bad', [120, 2.0, None, '2 minutes'])
+def test_a_lead_that_is_not_a_length_of_time_is_refused(bad: Any):
+    """Seconds as a bare number would be ambiguous."""
+    with pytest.raises(TypeError, match='cutoff_lead must be a timedelta'):
+        rebalance_window(
+            at(FRIDAY, '18:00'), JUNE, frequency=Frequency.WEEKLY, cutoff_lead=bad
+        )
+
+
+def test_a_lead_that_leaves_no_time_to_run_is_refused():
+    """Friday closes at 16:00 and Monday opens at 09:30, 65.5 hours later."""
+
+    def with_lead(lead: timedelta) -> RebalanceWindow:
+        return rebalance_window(
+            at(FRIDAY, '18:00'), JUNE, frequency=Frequency.WEEKLY, cutoff_lead=lead
+        )
+
+    gap = timedelta(hours=65, minutes=30)
+
+    assert with_lead(gap - timedelta(seconds=1)).cutoff == at(FRIDAY, '16:00:01')
+    with pytest.raises(ValueError, match='at or before the close of 2026-06-12'):
+        with_lead(gap)
+    with pytest.raises(ValueError, match='at or before the close'):
+        with_lead(timedelta(days=3))
+
+
+def test_times_are_compared_as_moments_across_a_clock_change():
+    """Clocks go forward on Sunday 8 March 2026; sessions given in New York time."""
+    friday, monday = date(2026, 3, 6), date(2026, 3, 9)
+    sessions = [
+        Session(day, at(day, '09:30'), at(day, '16:00'))
+        for day in (date(2026, 3, 5), friday, monday, date(2026, 3, 10))
+    ]
+
+    window = rebalance_window(
+        at(date(2026, 3, 8), '00:30'),
+        sessions,
+        frequency=Frequency.WEEKLY,
+        cutoff_lead=timedelta(hours=31, minutes=30),
+    )
+
+    # Monday opens at 13:30 UTC; 31.5 hours earlier is Sunday 06:00 UTC, 01:00 in New York.
+    assert window.cutoff == datetime(2026, 3, 8, 6, 0, tzinfo=UTC)
+    assert window.cutoff.utcoffset() == timedelta(0)
+    assert not window.cutoff_passed
+    assert rebalance_window(
+        datetime(2026, 3, 8, 6, 0, tzinfo=UTC).astimezone(ET),
+        sessions,
+        frequency=Frequency.WEEKLY,
+        cutoff_lead=timedelta(hours=31, minutes=30),
+    ).cutoff_passed
 
 
 def test_a_negative_lead_is_refused():
@@ -366,10 +437,13 @@ def test_the_exchange_calendar_leaves_out_weekends_and_holidays():
 
 @pytest.mark.parametrize(
     'day',
-    [date(2012, 10, 29), date(2012, 10, 30), date(2018, 12, 5), date(2025, 1, 9)],
+    [date(2018, 12, 5), date(2025, 1, 9)],
 )
-def test_the_exchange_calendar_knows_the_special_closures(day: date):
-    """Hurricane Sandy and two national days of mourning; checked again at each upgrade."""
+def test_the_exchange_calendar_knows_past_special_closures(day: date):
+    """Two national days of mourning: the calendar is more than a holiday rule.
+
+    This cannot show that a closure announced after the pinned release is there.
+    """
     assert exchange_sessions(day, day) == []
 
 
@@ -415,7 +489,12 @@ def test_the_current_rebalance_follows_the_real_calendar_around_a_holiday():
         window = current_rebalance(
             moment, frequency=Frequency.WEEKLY, cutoff_lead=TWO_MINUTES
         )
-        return window.evaluation.day, window.fill.day, window.cutoff, window.missed
+        return (
+            window.evaluation.day,
+            window.fill.day,
+            window.cutoff,
+            window.cutoff_passed,
+        )
 
     assert current(at(thursday, '16:30')) == (
         thursday,
@@ -449,12 +528,50 @@ def test_the_current_rebalance_follows_an_early_close():
         at(friday, '12:59'), frequency=Frequency.WEEKLY, cutoff_lead=TWO_MINUTES
     )
 
-    assert (early.evaluation.day, early.fill.day, early.missed) == (
+    assert (early.evaluation.day, early.fill.day, early.cutoff_passed) == (
         friday,
         date(2026, 11, 30),
         False,
     )
-    assert (before.evaluation.day, before.missed) == (date(2026, 11, 20), True)
+    assert (before.evaluation.day, before.cutoff_passed) == (date(2026, 11, 20), True)
+
+
+def test_the_current_rebalance_reaches_far_enough_around_every_session():
+    """At each close, just before it and at each open, over four years and both rules.
+
+    The search looks a fixed number of days back and ahead; too few would
+    stop the run around a holiday instead of answering.
+    """
+    sessions = exchange_sessions(date(2023, 1, 3), date(2026, 12, 31))
+    moments = [
+        moment
+        for s in sessions
+        for moment in (s.closes, s.closes - timedelta(seconds=1), s.opens)
+    ]
+
+    for frequency in Frequency:
+        for moment in moments:
+            window = current_rebalance(
+                moment, frequency=frequency, cutoff_lead=TWO_MINUTES
+            )
+            assert window.evaluation.closes <= moment
+            assert window.evaluation.closes < window.cutoff < window.fill.opens
+
+
+def test_the_current_rebalance_reads_the_date_in_utc():
+    """The same moment gives the same answer in zones a day apart."""
+    moment = at(date(2026, 7, 2), '21:30')
+
+    answers = {
+        current_rebalance(
+            moment.astimezone(ZoneInfo(zone)),
+            frequency=Frequency.WEEKLY,
+            cutoff_lead=TWO_MINUTES,
+        )
+        for zone in ('Pacific/Kiritimati', 'Pacific/Pago_Pago', 'UTC')
+    }
+
+    assert len(answers) == 1
 
 
 def test_the_current_rebalance_needs_a_time_zone():

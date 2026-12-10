@@ -8,9 +8,9 @@ recommendation.
 import decimal
 import itertools
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 lazy from collections.abc import Sequence
-lazy from datetime import date
 
 from quant_trading._checks import EXACT, require_amount, require_shares
 
@@ -53,6 +53,10 @@ def moving_average_signal(
         message = f'a {window}-day average needs {window} closes, got {len(closes)}'
         raise ValueError(message)
     recent = closes[-window:]
+    for day, _ in recent:
+        if type(day) is not date:
+            message = f'a close needs a date for its day, got {day!r}'
+            raise TypeError(message)
     for (earlier, _), (later, _) in itertools.pairwise(recent):
         if not earlier < later:
             message = f'closes are not in order of day at {later}'
