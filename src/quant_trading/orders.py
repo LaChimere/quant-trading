@@ -17,7 +17,7 @@ MAX_SHARES = 10**12
 """Largest share count accepted; anything beyond it is an error upstream."""
 MAX_CONTRACT_ID = 10**12
 """IB contract ids are far below this."""
-MAX_AMOUNT = Decimal(10) ** 18
+MAX_AMOUNT = Decimal('1E+18')
 """Amounts and prices must be below this."""
 MAX_DECIMAL_PLACES = 12
 """Amounts, prices and rates may have at most this many decimal places."""
@@ -117,11 +117,11 @@ class OrderPlan:
     cost more than the cash and the sells to send bring in.
     """
     cash_shortfall: Decimal
-    """How far cash falls short of the buys already working, with the buffer.
+    """How far cash and the sells to send fall short of the buys already working.
 
-    Zero when they are covered. A buy to send is never part of a shortfall,
-    because it is blocked instead. The program cannot block an order that is
-    already working, so it reports the gap for the owner to see.
+    With the buffer; zero when they are covered. A buy to send is never part
+    of a shortfall, because it is blocked instead. The program cannot block an
+    order that is already working, so it reports the gap for the owner to see.
     """
 
 
@@ -131,9 +131,13 @@ _PRINTABLE_LENGTH = 80
 
 def _show(value: object) -> str:
     """Describe a refused value without printing an enormous one."""
-    if type(value) is int and value.bit_length() > _PRINTABLE_BITS:
+    if isinstance(value, int) and value.bit_length() > _PRINTABLE_BITS:
         return f'a whole number of {value.bit_length()} bits'
-    text = repr(value)
+    try:
+        text = repr(value)
+    except ValueError:
+        # Python refuses to write out a number of several thousand digits.
+        return f'a {type(value).__name__} too large to print'
     if len(text) <= _PRINTABLE_LENGTH:
         return text
     return f'{text[: _PRINTABLE_LENGTH - 3]}...'
@@ -520,8 +524,8 @@ def plan_orders(
 
     The order for an instrument is its target minus its position and its
     working buys, plus its working sells. A sell whose target is zero is a
-    full exit: the per-order cap and the minimum do not apply to it, so the
-    last shares can always be sold. IBKR's precautionary limit still does.
+    full exit: the per-order cap and the minimum do not apply to it, so they
+    never keep the last shares from being sold. The other checks still do.
 
     Raises `PlanningStopError` when the account is not one the program plans
     on: negative cash; a short position; working sells for more than is

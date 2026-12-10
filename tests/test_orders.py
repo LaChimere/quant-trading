@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 
 from quant_trading.orders import (
+    MAX_AMOUNT,
+    MAX_CONTRACT_ID,
     MAX_SHARES,
     Limits,
     Order,
@@ -367,6 +369,30 @@ def test_a_buy_sized_from_all_the_cash_is_blocked_when_too_little_is_left_over()
     assert sent(small) == [Order(AAA, Side.BUY, 11)]
 
 
+def blocked_when_sized_from(cash: Decimal, *, leave_the_buffer: bool) -> int:
+    """Count the prices from 50.00 to 700.00, in steps of 0.07, at which the buy is blocked."""
+    roomy = limits(
+        minimum_trade_value=Decimal(0),
+        per_order_cap=Decimal(1_000_000),
+        precautionary_limit=Decimal(1_000_000),
+    )
+    budget = cash / (1 + RATE) if leave_the_buffer else cash
+    blocked = 0
+    for step in range(9_286):
+        price = Decimal('50.00') + step * Decimal('0.07')
+        shares = int(budget // price)
+        result = plan({AAA: shares}, prices={AAA: price}, cash=cash, using=roomy)
+        blocked += bool(result.blocked)
+    return blocked
+
+
+def test_how_often_a_buy_sized_from_all_the_cash_is_blocked():
+    """The figures in design section 4.2: it depends on how much cash there is."""
+    assert blocked_when_sized_from(Decimal(5_000), leave_the_buffer=False) == 921
+    assert blocked_when_sized_from(Decimal(100_000), leave_the_buffer=False) == 8_821
+    assert blocked_when_sized_from(Decimal(100_000), leave_the_buffer=True) == 0
+
+
 def test_projected_cash_adds_sells_and_subtracts_buys():
     """Cash after the batch, at the prices used for share counts."""
     result = plan({AAA: 10, BBB: 0}, {BBB: 50}, cash=Decimal(1_000))
@@ -408,6 +434,22 @@ def test_a_buy_already_working_is_paid_for_before_a_new_one():
 
     assert sent(enough) == [Order(AAA, Side.BUY, 40)]
     assert enough.projected_cash == Decimal(25)
+
+
+def test_the_proceeds_of_a_sell_already_working_do_not_fund_a_buy():
+    """The whole position is on its way out, but that money is not here yet."""
+    books: dict[str, Any] = {
+        'targets': {AAA: 0, BBB: 40},
+        'positions': {AAA: 20},
+        'working_sells': {AAA: 20},
+    }
+
+    waiting = plan(cash=Decimal(0), **books)
+    assert sent(waiting) == []
+    assert left_out(waiting) == [Order(BBB, Side.BUY, 40)]
+
+    paid_from_cash = plan(cash=Decimal(804), **books)
+    assert sent(paid_from_cash) == [Order(BBB, Side.BUY, 40)]
 
 
 def test_projected_cash_counts_a_working_buy_when_nothing_new_is_ordered():
@@ -622,6 +664,20 @@ def test_an_empty_working_buy_needs_no_price():
     result = plan({AAA: 10}, working_buys={BBB: 0}, prices={AAA: Decimal(50)})
 
     assert sent(result) == [Order(AAA, Side.BUY, 10)]
+
+
+def test_an_order_for_exactly_the_bound_is_planned():
+    """The bound itself is allowed; one share more is not."""
+    result = plan(
+        {AAA: 0},
+        {AAA: MAX_SHARES},
+        prices={AAA: Decimal('0.000001')},
+        using=limits(
+            per_order_cap=Decimal(2_000_000), precautionary_limit=Decimal(2_000_000)
+        ),
+    )
+
+    assert sent(result) == [Order(AAA, Side.SELL, MAX_SHARES)]
 
 
 def test_an_order_for_more_shares_than_the_bound_is_refused_by_name():
@@ -902,6 +958,32 @@ def test_an_amount_with_a_huge_exponent_is_refused_with_a_short_message():
         plan({AAA: 10}, cash=Decimal('1E+999999999'))
 
     assert len(str(refused.value)) < 200
+
+
+def test_a_contract_id_must_be_below_the_bound():
+    """IB contract ids are far below it."""
+    assert Order(MAX_CONTRACT_ID - 1, Side.BUY, 1).contract_id == MAX_CONTRACT_ID - 1
+    with pytest.raises(ValueError, match='contract_id'):
+        Order(MAX_CONTRACT_ID, Side.BUY, 1)
+
+
+def test_the_amount_bound_does_not_depend_on_the_context_at_import():
+    """Written as a literal: `Decimal(10) ** 18` would be computed in whatever context is active."""
+    assert MAX_AMOUNT.as_tuple() == Decimal('1E+18').as_tuple()
+
+
+def test_a_value_python_cannot_print_is_still_refused_by_name():
+    """A subclass of int, or a fraction with thousands of digits, has no short text."""
+
+    class Shares(int):
+        pass
+
+    with pytest.raises(TypeError, match=r'targets for 101 .* a whole number of'):
+        plan({AAA: Shares(10**300_000)})
+    with pytest.raises(
+        TypeError, match='cash must be a Decimal, got a Fraction too large'
+    ):
+        plan({AAA: 10}, cash=Fraction(10**5_000, 3))
 
 
 def test_a_number_too_large_to_print_is_refused_without_printing_it():
