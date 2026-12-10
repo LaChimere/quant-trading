@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from quant_trading.runlock import (
     RunLock,
     RunLockHeldError,
+    RunLockLostError,
     RunLockReopenedError,
     holder,
     lock_path,
@@ -20,7 +22,6 @@ from quant_trading.runlock import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 ASK = (
     'import sys; from pathlib import Path; '
@@ -336,6 +337,162 @@ def test_a_lock_file_replaced_while_it_is_being_locked_is_refused(
 
     monkeypatch.undo()
     RunLock.acquire(path).release()
+
+
+def _open_files() -> int:
+    """Count this process's open descriptors."""
+    return len(list(Path('/dev/fd').iterdir()))
+
+
+FLOCK = (
+    'import fcntl, os, sys, time; '
+    'fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); '
+    "print('held', flush=True); time.sleep(120)"
+)
+
+
+@pytest.mark.skipif(
+    sys.platform != 'darwin', reason='only macOS reports a flock to F_GETLK'
+)
+def test_a_holder_the_kernel_does_not_name_is_never_given_a_process_id(path: Path):
+    """An older version of this program held a flock; the kernel reports -1 for it."""
+    old = subprocess.Popen(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, '-c', FLOCK, str(path)], stdout=subprocess.PIPE, text=True
+    )
+    assert old.stdout is not None
+    assert old.stdout.readline().strip() == 'held'
+    try:
+        with pytest.raises(
+            RunLockHeldError, match='a holder the kernel does not name'
+        ) as asked:
+            holder(path)
+        with pytest.raises(RunLockHeldError) as refused:
+            RunLock.acquire(path)
+    finally:
+        old.kill()
+        old.wait()
+
+    assert asked.value.pid is None
+    assert refused.value.pid is None
+
+
+def test_confirming_asks_the_kernel_that_the_lock_is_still_held(path: Path):
+    """A run does this before it sends orders."""
+    with RunLock.acquire(path) as lock:
+        lock.confirm()
+        lock.confirm()
+
+    with pytest.raises(RunLockLostError, match='was released'):
+        lock.confirm()
+
+
+def test_a_lock_lost_behind_pythons_back_is_found_by_confirming(path: Path):
+    """Opening the file relative to its folder gets past the guard and drops the lock."""
+    lock = RunLock.acquire(path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.close(os.open(path.name, os.O_RDONLY, dir_fd=folder))
+    finally:
+        os.close(folder)
+
+    with pytest.raises(RunLockLostError, match='no longer holds the run lock'):
+        lock.confirm()
+
+    assert holder(path) is None
+    lock.release()
+    RunLock.acquire(path).release()
+
+
+def test_a_released_lock_is_free_for_another_process(path: Path):
+    """Releasing closes the file; forgetting it would keep others out until exit."""
+    RunLock.acquire(path).release()
+
+    other = subprocess.Popen(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, '-c', HOLD, str(path)], stdout=subprocess.PIPE, text=True
+    )
+    assert other.stdout is not None
+    try:
+        assert other.stdout.readline().strip() == 'held'
+        assert holder(path) == other.pid
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_the_holder_cannot_open_its_lock_file_through_a_link_either(
+    path: Path, tmp_path: Path
+):
+    """Another name for the same file is the same file."""
+    link = tmp_path / 'link-to-lock'
+    with RunLock.acquire(path):
+        link.symlink_to(path)
+
+        with pytest.raises(RunLockReopenedError):
+            link.read_text()
+        with pytest.raises(RunLockReopenedError):
+            os.open(os.fsencode(path), os.O_RDONLY)
+
+
+def test_refused_attempts_leave_no_open_files(
+    path: Path, other_process: subprocess.Popen[str]
+):
+    """A tool that asks and waits many times must not run out of descriptors."""
+    assert other_process.pid
+    before = _open_files()
+
+    for _ in range(50):
+        with pytest.raises(RunLockHeldError):
+            RunLock.acquire(path)
+        holder(path)
+
+    assert _open_files() == before
+
+
+def test_waiting_sleeps_between_attempts(
+    path: Path, other_process: subprocess.Popen[str], monkeypatch: pytest.MonkeyPatch
+):
+    """It must not spin at full speed for ten minutes."""
+    assert other_process.pid
+    naps: list[float] = []
+    real_sleep = time.sleep
+
+    def nap(seconds: float) -> None:
+        naps.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, 'sleep', nap)
+
+    with pytest.raises(RunLockHeldError):
+        RunLock.acquire(path, wait_seconds=0.3)
+
+    assert 3 <= len(naps) <= 8
+    assert set(naps) == {0.05}
+
+
+CHILD_ASKS = (
+    'import os, sys; from pathlib import Path; '
+    'from quant_trading.runlock import RunLock, holder; '
+    'path = Path(sys.argv[1]); lock = RunLock.acquire(path); '
+    'child = os.fork()\n'
+    'if child == 0:\n'
+    '    print(holder(path), flush=True); os._exit(0)\n'
+    'os.waitpid(child, 0); print(os.getpid(), holder(path), flush=True)'
+)
+
+
+def test_a_forked_child_does_not_think_it_holds_the_lock(path: Path):
+    """The child names its parent as the holder, and the parent keeps the lock."""
+    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, '-c', CHILD_ASKS, str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    from_child, from_parent = done.stdout.splitlines()
+    parent, still_held_by = from_parent.split()
+    assert from_child == parent
+    assert still_held_by == parent
 
 
 def test_a_lock_in_a_missing_folder_is_an_error(tmp_path: Path):
