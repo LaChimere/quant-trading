@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
     "exchange-calendars==4.13.4",
+    "polars==2.2.0",
+    "pyarrow==26.0.1",
 ]
 
 [project.optional-dependencies]
