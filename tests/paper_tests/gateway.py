@@ -3,7 +3,7 @@
 import os
 import sys
 from contextlib import contextmanager
-lazy from collections.abc import Generator
+lazy from collections.abc import Callable, Generator
 
 lazy from ib_async import IB, StartupFetchNONE
 
@@ -28,16 +28,57 @@ def load_settings() -> Settings:
     return settings_from({**read_dotenv(ROOT / '.env'), **os.environ})
 
 
+def confirm(
+    settings: Settings, action: str, *, ask: Callable[[str], str] | None = None
+) -> None:
+    """Ask the owner before a stage that places or cancels an order; anything but yes stops.
+
+    The question shows that the account is the paper one and the last four
+    characters of its id, and nothing more of it.
+    """
+    question = f'Paper account ending in {settings.account[-4:]}. {action} [y/N] '
+    try:
+        answer = ask_at_terminal(question) if ask is None else ask(question)
+    except EOFError:
+        answer = ''
+    if answer.strip().lower() not in {'y', 'yes'}:
+        message = 'not confirmed; nothing was sent'
+        raise PaperOnlyError(message)
+
+
+def attended() -> bool:
+    """Return whether a person is at the keyboard and sees the question."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def ask_at_terminal(question: str) -> str:
+    """Put a question on the screen and read the answer; refuse without a terminal.
+
+    The question goes to the error stream, so redirecting a command's output
+    to a file does not write the question there.
+    """
+    if not attended():
+        message = 'an order stage needs a person at a terminal'
+        raise PaperOnlyError(message)
+    print(question, end='', file=sys.stderr, flush=True)
+    return input('')
+
+
 @contextmanager
-def paper_gateway(settings: Settings) -> Generator[tuple[IB, str | None]]:
+def paper_gateway(
+    settings: Settings, *, orders: bool = False
+) -> Generator[tuple[IB, str | None]]:
     """Connect, make sure the account is the paper one, and disconnect at the end.
+
+    `orders` is for a stage that places or cancels an order; such a stage
+    also calls `confirm` before it sends anything.
 
     The connection asks for nothing at startup. The list of managed accounts
     comes with the handshake and is checked before any request is made; the
     account type is the first request. Yields the connection and that type.
 
     ib_async's `readonly` flag only leaves out its own order requests at
-    startup; it does not stop an order. These commands place none, and the
+    startup; it does not stop an order. For a stage that places none, the
     Gateway's own Read-Only API setting is what refuses one.
     """
     quiet_ib_logging()
@@ -49,7 +90,7 @@ def paper_gateway(settings: Settings) -> Generator[tuple[IB, str | None]]:
             settings.port,
             clientId=settings.client_id,
             timeout=_CONNECT_SECONDS,
-            readonly=True,
+            readonly=not orders,
             account=settings.account,
             fetchFields=StartupFetchNONE,
         )

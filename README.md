@@ -84,3 +84,61 @@ line starting with `stopped:` and nothing else. Tell the agent what was printed 
 words, including a `stopped:` line; do not share the files, tracebacks or screenshots.
 Run `history daily` again on a later day and once more after SPY's next ex-dividend
 date: how the answers change is what matters most.
+
+### The first order test
+
+`moo` sends **one share of SPY** to the paper account as a market-on-open order and
+checks whether it survives a disconnect. Turn the Gateway's Read-Only API setting
+**off** for `place`, `cancel` and `sell`. Each asks for a yes before anything is sent,
+showing the last four characters of the account id, and only at a terminal.
+
+1. After the close, or on a weekend:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo place
+```
+
+   The order was accepted if `listed_open_after_sending` is true, whatever `status`
+   says. Note `status` and `error_code` too.
+
+2. Then, one at a time: disconnect and reconnect; restart the Gateway; log out and in
+   again. After each:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo check
+```
+
+   If `check` stops because the Gateway did not answer, turn Read-Only API off and
+   run it again; tell me that this happened.
+
+3. Either take the order back before the open:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo cancel
+```
+
+   or let it fill. Then run `check` after the open, on the same day: it records the
+   bought share. During trading hours sell it, and run `check` once more:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo sell
+```
+
+`place` sends nothing while an order of these commands is open or an earlier one is
+on record. `sell` only ever sells the one recorded share, once, and only
+while the account holds SPY.
+
+Do not trade SPY by hand in the paper account between `place` and the end of the
+round trip: the commands cannot tell your shares from theirs.
+
+If something goes wrong:
+
+- A stage crashed or was interrupted: run `check`. It shows what was sent.
+- `cancel` reports `still_open_after_cancel` above zero: cancel the order in TWS or
+  the Client Portal of the paper account.
+- `sell` refuses although the share is there, or `cancel` reports `stage_kept` true
+  and `share_recorded` false with nothing open: the commands cannot tell whether
+  their share is still in the account, for example because IB no longer lists an
+  order while the account holds SPY. Look at the paper account, close the share by
+  hand if it is there, then delete `paper_results/moo-stage.json`.
+- A stage says the stage file cannot be read: the same, look and then delete it.
