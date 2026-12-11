@@ -193,6 +193,44 @@ def test_every_disagreement_is_listed_by_contract_id():
     ]
 
 
+@pytest.mark.parametrize(
+    'state',
+    [
+        OrderState.PLANNED,
+        OrderState.SUBMITTED,
+        OrderState.PARTIALLY_FILLED,
+        OrderState.SUBMIT_UNKNOWN,
+    ],
+)
+def test_positions_are_not_derived_while_an_order_is_unfinished(state: OrderState):
+    """Its row may lag IB, and a difference explained now would be wrong later."""
+    working = OrderRecord(
+        'o', 'b', Order(SPY, Side.BUY, 10), MARKET_ON_OPEN, state, 0, None, None, None
+    )
+
+    with pytest.raises(ValueError, match=f'order o is {state}'):
+        ledger_positions([order(SPY, Side.BUY, 3, 3), working], [])
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        {SPY: 10.0},
+        {SPY: True},
+        {SPY: Decimal(10)},
+        {SPY: None},
+        {'756733': 10},
+        {756733.0: 10},
+    ],
+)
+def test_positions_must_be_whole_shares_by_whole_contract_id(bad: Any):
+    """IB reports floats; 10.0 must not pass as 10 unnoticed, and 10.5 must not pass at all."""
+    with pytest.raises(TypeError, match='IB positions must map'):
+        position_differences({SPY: 10}, bad)
+    with pytest.raises(TypeError, match='ledger positions must map'):
+        position_differences(bad, {SPY: 10})
+
+
 # Cash.
 
 
@@ -236,39 +274,54 @@ def test_fills_that_flex_confirms_show_no_difference():
 
 def test_a_fill_that_only_one_side_shows_is_a_difference():
     """Missing in Flex, and unknown to the ledger."""
-    differences = fill_differences(
-        [fill('a.01'), fill('b.01')], [fill('b.01'), fill('c.01', quantity=9)]
-    )
+    ours, theirs = fill('a.01'), fill('c.01', quantity=9)
 
-    assert differences == [
-        FillDifference('a', (4, Decimal('512.34')), None),
-        FillDifference('c', None, (9, Decimal('512.34'))),
+    assert fill_differences([ours, fill('b.01')], [fill('b.01'), theirs]) == [
+        FillDifference('a', ours, None),
+        FillDifference('c', None, theirs),
     ]
 
 
-@pytest.mark.parametrize('changes', [{'quantity': 5}, {'price': Decimal('512.35')}])
-def test_a_fill_that_differs_in_quantity_or_price_is_a_difference(
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'quantity': 5},
+        {'price': Decimal('512.35')},
+        {'price': Decimal('512.3401')},
+        {'contract_id': QQQ},
+        {'client_order_id': 'b1-2'},
+    ],
+)
+def test_a_fill_that_differs_in_order_contract_shares_or_price_is_a_difference(
     changes: dict[str, Any],
 ):
-    """Time is not compared."""
-    theirs = fill('a.01', **changes)
+    """Prices are compared exactly, also below a cent. Time and source are not compared."""
+    ours, theirs = fill('a.01'), fill('a.01', **changes)
 
-    assert fill_differences([fill('a.01')], [theirs]) == [
-        FillDifference('a', (4, Decimal('512.34')), (theirs.quantity, theirs.price))
-    ]
+    assert fill_differences([ours], [theirs]) == [FillDifference('a', ours, theirs)]
     assert (
-        fill_differences([fill('a.01')], [fill('a.01', at=NOW.replace(hour=23))]) == []
+        fill_differences([ours], [fill('a.01', at=NOW.replace(hour=23), origin='flex')])
+        == []
     )
 
 
 def test_a_correction_that_only_flex_shows_is_compared_with_what_it_corrects():
     """The ledger closed the batch on the first revision; Flex later shows a corrected price."""
-    corrected = fill('a.02', price=Decimal('512.30'))
+    ours, corrected = fill('a.01'), fill('a.02', price=Decimal('512.30'))
 
-    assert fill_differences([fill('a.01')], [fill('a.01'), corrected]) == [
-        FillDifference('a', (4, Decimal('512.34')), (4, Decimal('512.30')))
+    assert fill_differences([ours], [fill('a.01'), corrected]) == [
+        FillDifference('a', ours, corrected)
     ]
-    assert fill_differences([fill('a.01'), corrected], [corrected]) == []
+
+
+def test_passing_fills_that_came_from_flex_hides_the_difference():
+    """Why the caller must pass only what came from the API."""
+    ours, corrected = fill('a.01'), fill('a.02', price=Decimal('512.30'), origin='flex')
+
+    assert fill_differences([ours, corrected], [corrected]) == []
+    assert fill_differences([ours], [corrected]) == [
+        FillDifference('a', ours, corrected)
+    ]
 
 
 def test_contradictory_fills_stop_the_comparison():
