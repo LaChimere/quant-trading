@@ -69,13 +69,15 @@ local worktree.
 - Research notes, experiment scripts and raw data stay out of the repository.
   Tests that need the owner's paper login are not experiments: they are kept and
   rerun, and live in `tests/paper_tests/`. They are skipped unless asked for,
-  never run in CI, read account ids and keys only from environment variables or
-  local configuration, and write their output to a git-ignored directory.
+  never run in CI, carry no account information, read account ids and keys only
+  from environment variables or git-ignored local configuration, and write their
+  output to a git-ignored directory.
 - Source code is grouped into packages under `src/quant_trading/` by what it is
   about. Tests are grouped by kind under `tests/`: `unit_tests/` for one module,
   mirroring the packages; `integration_tests/` for several modules together;
   `e2e_tests/` for a whole rebalance against a simulated broker; `paper_tests/`;
-  and `repo_tests/` for checks of the repository itself.
+  and `repo_tests/` for checks of the repository itself. Every test
+  directory has an `__init__.py`, so two test files may share a name.
 - The repository is public. Keep account ids, positions, cash amounts, keys, raw
   broker records, vendor data and personal details out of commits, pull request
   text and CI logs. Test fixtures use invented values.

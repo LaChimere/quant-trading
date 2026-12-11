@@ -1,6 +1,7 @@
 """The run lock of design sections 4 and 4.4."""
 
 import fcntl
+import gc
 import os
 import signal
 import subprocess
@@ -438,15 +439,17 @@ def test_refused_attempts_leave_no_open_files(
 ):
     """A tool that asks and waits many times must not run out of descriptors."""
     assert other_process.pid
+    # Earlier tests may have left descriptors for the collector to close.
+    gc.collect()
+    before = _open_files()
 
-    def attempts() -> int:
-        for _ in range(50):
-            with pytest.raises(RunLockHeldError):
-                RunLock.acquire(path)
-            holder(path)
-        return _open_files()
+    for _ in range(50):
+        with pytest.raises(RunLockHeldError):
+            RunLock.acquire(path)
+        holder(path)
 
-    assert attempts() >= attempts()
+    gc.collect()
+    assert _open_files() <= before
 
 
 def test_waiting_sleeps_between_attempts(
