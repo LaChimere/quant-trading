@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from quant_trading.ledger.store import Target
+from quant_trading.common.records import Target
 from quant_trading.strategy.targets import (
     Weight,
     net_targets,

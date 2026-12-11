@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from quant_trading.common.records import Fill, Target
 from quant_trading.ledger import store as ledger_module
 from quant_trading.ledger.store import (
     MARKET_ON_OPEN,
@@ -17,7 +18,6 @@ from quant_trading.ledger.store import (
     Adjustment,
     AdjustmentSource,
     BatchEvent,
-    Fill,
     IbIds,
     Ledger,
     LedgerError,
@@ -27,7 +27,6 @@ from quant_trading.ledger.store import (
     OrderTerms,
     OrderType,
     OrderUpdate,
-    Target,
     TimeInForce,
 )
 from quant_trading.orders.planning import Order, Side

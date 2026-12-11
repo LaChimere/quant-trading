@@ -4,6 +4,7 @@ The ignore rules name many directories, such as `target`, `lib` and `logs`. A
 package with one of those names would never be committed or checked.
 """
 
+import ast
 import shutil
 import subprocess
 import sys
@@ -64,3 +65,49 @@ def test_no_source_file_is_hidden():
     ]
 
     assert hidden == []
+
+
+def _imports(path: Path) -> set[str]:
+    """Return every module a file imports, with the names taken from a package."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+            found.update(f'{node.module}.{alias.name}' for alias in node.names)
+    return found
+
+
+def test_only_the_ledger_package_knows_the_ledger_and_sqlite():
+    """Signals, targets, orders and data stay usable without the ledger, as in a backtest."""
+    package = ROOT / 'src' / 'quant_trading'
+    offenders = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in package.rglob('*.py')
+        if 'ledger' not in path.relative_to(package).parts
+        and any(
+            name == 'sqlite3' or name.startswith('quant_trading.ledger')
+            for name in _imports(path)
+        )
+    )
+
+    assert offenders == []
+
+
+def test_the_import_reader_sees_every_way_of_importing():
+    """So that the test above cannot be passed by spelling an import differently."""
+    code = (
+        'import sqlite3\nimport quant_trading.ledger.store as s\n'
+        'from quant_trading import ledger\nfrom quant_trading.ledger.store import Fill\n'
+        '# quant_trading.ledger in a comment is not an import\n'
+    )
+    probe = ROOT / 'tests' / 'repo_tests' / '_probe_imports.txt'
+    probe.write_text(code, encoding='utf-8')
+    try:
+        found = _imports(probe)
+    finally:
+        probe.unlink()
+
+    assert {'sqlite3', 'quant_trading.ledger.store', 'quant_trading.ledger'} <= found
+    assert 'quant_trading.ledger.store.Fill' in found

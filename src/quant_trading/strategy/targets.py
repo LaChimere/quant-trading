@@ -20,7 +20,7 @@ from quant_trading.common.checks import (
     require_amount,
     require_contract_id,
 )
-from quant_trading.ledger.store import Target
+from quant_trading.common.records import Target
 
 _ONE = Decimal(1)
 

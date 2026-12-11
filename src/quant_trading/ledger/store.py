@@ -17,6 +17,7 @@ from typing import Any, Self
 lazy from collections.abc import Generator
 lazy from pathlib import Path
 
+from quant_trading.common.records import Fill, Target
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import (
     UNFINISHED_ORDER_STATES,
@@ -201,17 +202,6 @@ MARKET_ON_OPEN = OrderTerms(OrderType.MARKET, TimeInForce.OPENING_AUCTION)
 
 
 @dataclass(frozen=True, slots=True)
-class Target:
-    """One strategy's target position in one instrument, fixed at approval."""
-
-    strategy_id: str
-    contract_id: int
-    quantity: int
-    price: Decimal
-    """The price used for the share count."""
-
-
-@dataclass(frozen=True, slots=True)
 class NewOrder:
     """An order as the approval report shows it."""
 
@@ -310,21 +300,6 @@ class OrderEvent:
     state: OrderState
     filled_quantity: int
     note: str
-
-
-@dataclass(frozen=True, slots=True)
-class Fill:
-    """One execution, stored under IB's execution id."""
-
-    execution_id: str
-    client_order_id: str
-    contract_id: int
-    """The fill's own instrument; a combo order fills per leg."""
-    quantity: int
-    price: Decimal
-    at: datetime
-    origin: str
-    """Where the fill was read from, such as the API or the Flex query."""
 
 
 @dataclass(frozen=True, slots=True)

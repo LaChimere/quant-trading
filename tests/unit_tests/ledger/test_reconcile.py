@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from quant_trading.common.records import Fill
 from quant_trading.ledger.reconcile import (
     FillDifference,
     PositionDifference,
@@ -18,7 +19,6 @@ from quant_trading.ledger.store import (
     MARKET_ON_OPEN,
     Adjustment,
     AdjustmentSource,
-    Fill,
     OrderRecord,
 )
 from quant_trading.orders.fills import FillConflictError
