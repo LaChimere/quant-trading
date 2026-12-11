@@ -47,8 +47,8 @@ def confirm(
 
 
 def attended() -> bool:
-    """Return whether a person is at the keyboard."""
-    return sys.stdin.isatty()
+    """Return whether a person is at the keyboard and sees the question."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
 
 
 def ask_at_terminal(question: str) -> str:
