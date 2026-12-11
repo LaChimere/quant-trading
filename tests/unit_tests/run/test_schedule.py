@@ -440,14 +440,39 @@ def test_the_exchange_calendar_leaves_out_weekends_and_holidays():
 
 @pytest.mark.parametrize(
     'day',
-    [date(2018, 12, 5), date(2025, 1, 9)],
+    [
+        date(1994, 4, 27),
+        date(2001, 9, 11),
+        date(2001, 9, 14),
+        date(2004, 6, 11),
+        date(2007, 1, 2),
+        date(2012, 10, 29),
+        date(2012, 10, 30),
+        date(2018, 12, 5),
+        date(2025, 1, 9),
+    ],
 )
 def test_the_exchange_calendar_knows_past_special_closures(day: date):
-    """Two national days of mourning: the calendar is more than a holiday rule.
+    """Days of mourning, the week of 11 September 2001 and Hurricane Sandy.
 
-    This cannot show that a closure announced after the pinned release is there.
+    The calendar is more than a holiday rule. This cannot show that a closure
+    announced after the pinned release is there.
     """
     assert exchange_sessions(day, day) == []
+
+
+def test_the_exchange_calendar_reaches_back_to_the_first_bar_of_spy():
+    """The data checks ask for every session since an instrument's first bar."""
+    sessions = exchange_sessions(date(1993, 1, 29), date(1993, 12, 31))
+
+    assert sessions[0].day == date(1993, 1, 29)
+    assert len(sessions) == 234
+    assert exchange_sessions(date(2001, 9, 10), date(2001, 9, 17)) == [
+        *exchange_sessions(date(2001, 9, 10), date(2001, 9, 10)),
+        *exchange_sessions(date(2001, 9, 17), date(2001, 9, 17)),
+    ]
+    early_close = exchange_sessions(date(1993, 11, 26), date(1993, 11, 26))[0]
+    assert early_close.closes == at(date(1993, 11, 26), '13:00')
 
 
 @pytest.mark.parametrize(
@@ -473,7 +498,7 @@ def test_the_exchange_calendar_gives_new_york_hours_and_early_closes(
 @pytest.mark.parametrize(
     ('start', 'end'),
     [
-        (date(1990, 1, 2), date(1990, 1, 5)),
+        (date(1989, 12, 26), date(1989, 12, 29)),
         (date(2060, 1, 2), date(2060, 1, 5)),
         (date(2026, 7, 7), date(2026, 7, 1)),
     ],
