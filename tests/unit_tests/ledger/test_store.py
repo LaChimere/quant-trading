@@ -5,6 +5,7 @@ import multiprocessing
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,7 @@ from quant_trading.ledger.store import (
     Adjustment,
     AdjustmentSource,
     BatchEvent,
+    Confirmation,
     IbIds,
     Ledger,
     LedgerError,
@@ -27,7 +29,10 @@ from quant_trading.ledger.store import (
     OrderTerms,
     OrderType,
     OrderUpdate,
+    SnapshotUse,
     TimeInForce,
+    batch_id,
+    check_label,
 )
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import (
@@ -46,6 +51,12 @@ OTHER_ACCOUNT = 'DU0000002'
 SPY = 756733
 NOW = datetime(2026, 6, 12, 22, 0, tzinfo=UTC)
 BUY = Order(SPY, Side.BUY, 10)
+SNAPSHOTS = (
+    SnapshotUse(SPY, 'trades', '756733-trades-20260612T213005000000Z-aa.parquet'),
+    SnapshotUse(
+        SPY, 'adjusted_last', '756733-adjusted_last-20260612T213006000000Z-bb.parquet'
+    ),
+)
 NOT_TERMS: Any = ('market', 'day', None)
 CUTOFF = datetime(2026, 6, 15, 13, 28, tzinfo=UTC)
 
@@ -68,7 +79,9 @@ def new_batch(batch_id: str = 'b1', account: str = ACCOUNT, **changes: Any) -> N
         'fill_session': date(2026, 6, 15),
         'cutoff': CUTOFF,
         'capital': Decimal(5000),
-        'snapshot': 'snapshot-2026-06-12T2130Z-0a1b2c',
+        'config_version': 3,
+        'config_hash': 'c0ffee',
+        'snapshots': SNAPSHOTS,
         'targets': (Target('sma210', SPY, 10, Decimal('498.10')),),
         'orders': (NewOrder(f'{batch_id}-1', BUY, MARKET_ON_OPEN),),
     }
@@ -133,10 +146,13 @@ def test_a_new_batch_is_prepared_and_reads_back_as_written(ledger: Ledger):
     )
     assert batch.cutoff == cutoff
     assert batch.cutoff.utcoffset() == timedelta(0)
-    assert (str(batch.capital), batch.snapshot) == (
+    assert (str(batch.capital), batch.config_version, batch.config_hash) == (
         '5000.50',
-        'snapshot-2026-06-12T2130Z-0a1b2c',
+        3,
+        'c0ffee',
     )
+    assert batch.flex_compared_at is None
+    assert ledger.snapshots('b1') == list(SNAPSHOTS)
     assert ledger.targets('b1') == list(targets)
     assert str(ledger.targets('b1')[1].price) == '498.1000'
 
@@ -284,7 +300,13 @@ def test_the_fill_session_is_after_the_evaluation_day(ledger: Ledger):
         {'capital': Decimal(0)},
         {'capital': Decimal('NaN')},
         {'capital': Decimal('1E+18')},
-        {'snapshot': ' '},
+        {'config_version': 0},
+        {'config_version': '3'},
+        {'config_hash': ' '},
+        {'snapshots': (SnapshotUse(SPY, '', 'name'),)},
+        {'snapshots': (SnapshotUse(0, 'trades', 'name'),)},
+        {'snapshots': (SnapshotUse(SPY, 'trades', ''),)},
+        {'note': None},
         {'targets': (Target('', SPY, 1, Decimal(1)),)},
         {'targets': (Target('s', SPY, -1, Decimal(1)),)},
         {'targets': (Target('s', SPY, 1, Decimal(0)),)},
@@ -470,6 +492,237 @@ def test_an_order_for_the_close_is_a_day_order(ledger: Ledger, order_type: Order
     day = OrderTerms(order_type, TimeInForce.DAY, limit)
     ledger.create_batch(new_batch(orders=(NewOrder('b1-1', BUY, day),)), at=NOW)
     assert ledger.orders('b1')[0].terms == day
+
+
+def test_a_batch_names_one_snapshot_per_instrument_and_series_once(ledger: Ledger):
+    """The same series twice would leave it unclear what the batch was computed from."""
+    twice = (*SNAPSHOTS, SnapshotUse(SPY, 'trades', 'another.parquet'))
+
+    with pytest.raises(LedgerError, match='cannot be stored'):
+        ledger.create_batch(new_batch(snapshots=twice), at=NOW)
+    ledger.create_batch(new_batch(snapshots=()), at=NOW)
+    assert ledger.snapshots('b1') == []
+
+
+def test_a_batchs_first_event_may_carry_a_note(ledger: Ledger):
+    """Such as why a manual target was set."""
+    ledger.create_batch(
+        new_batch(note='manual target for the first live order'), at=NOW
+    )
+
+    assert ledger.batch_events('b1') == [
+        BatchEvent(NOW, BatchState.PREPARED, 'manual target for the first live order')
+    ]
+
+
+def test_batch_ids_carry_a_label_the_evaluation_day_and_a_number():
+    """Never the account id: the id travels in order references and file names."""
+    assert batch_id('paper', date(2026, 6, 12), 1) == 'qt-paper-20260612-1'
+    assert batch_id('live2', date(2026, 12, 31), 12) == 'qt-live2-20261231-12'
+
+
+@pytest.mark.parametrize(
+    'label', ['', 'Paper', 'DU0000001', 'pa per', 'p-1', 'x' * 13, None]
+)
+def test_a_label_that_is_not_short_lowercase_letters_and_digits_is_refused(label: Any):
+    """An account id as IB writes it, in capitals, does not fit the form."""
+    with pytest.raises(ValueError, match='label must be'):
+        batch_id(label, date(2026, 6, 12), 1)
+
+
+@pytest.mark.parametrize('number', [0, -1, 1.0, True])
+def test_a_batch_number_starts_at_one(number: Any):
+    """And is a whole number."""
+    with pytest.raises((TypeError, ValueError)):
+        batch_id('paper', date(2026, 6, 12), number)
+
+
+def test_the_ledger_gives_out_the_next_batch_number_for_an_account_and_day(
+    ledger: Ledger,
+):
+    """A rerun before the cutoff prepares a new batch for the same evaluation day."""
+    friday, next_friday = date(2026, 6, 12), date(2026, 6, 19)
+
+    assert ledger.next_batch_number(ACCOUNT, friday) == 1
+    ledger.create_batch(new_batch('b1'), at=NOW)
+    ledger.create_batch(new_batch('b2'), at=NOW)
+    ledger.create_batch(new_batch('b3', OTHER_ACCOUNT), at=NOW)
+
+    assert ledger.next_batch_number(ACCOUNT, friday) == 3
+    assert ledger.next_batch_number(OTHER_ACCOUNT, friday) == 2
+    assert ledger.next_batch_number(ACCOUNT, next_friday) == 1
+    assert [b.batch_id for b in ledger.batches_on(ACCOUNT, friday)] == ['b1', 'b2']
+    assert ledger.batches_on(ACCOUNT, next_friday) == []
+
+
+def test_a_closed_batch_owes_its_flex_comparison_until_it_is_recorded(ledger: Ledger):
+    """A batch closed from API data is compared with the Flex trades at a later run."""
+    order_id = sent_batch(ledger)
+    later = NOW + timedelta(days=3)
+
+    assert ledger.batches_owing_flex(ACCOUNT) == []
+    with pytest.raises(LedgerError, match='is sent or was already compared'):
+        ledger.mark_flex_compared('b1', 'compared', at=later)
+
+    ledger.set_order_state(order_id, update(OrderState.FILLED, 10), at=NOW)
+    ledger.close_batch('b1', at=NOW)
+    assert [b.batch_id for b in ledger.batches_owing_flex(ACCOUNT)] == ['b1']
+    assert ledger.batches_owing_flex(OTHER_ACCOUNT) == []
+
+    ledger.mark_flex_compared('b1', 'compared: 1 fill, no difference', at=later)
+
+    assert ledger.batches_owing_flex(ACCOUNT) == []
+    assert ledger.batch('b1').flex_compared_at == later
+    assert ledger.batch_events('b1')[-1] == BatchEvent(
+        later, BatchState.CLOSED, 'flex: compared: 1 fill, no difference'
+    )
+    with pytest.raises(LedgerError, match='was already compared'):
+        ledger.mark_flex_compared('b1', 'again', at=later)
+
+
+def test_marking_one_batch_leaves_the_others_owing(ledger: Ledger):
+    """Two closed batches; one has nothing to compare, and the reason is recorded."""
+    for name, state, filled in (
+        ('b1', OrderState.FILLED, 10),
+        ('b2', OrderState.EXPIRED, 0),
+    ):
+        order_id = sent_batch(ledger, name)
+        ledger.set_order_state(order_id, update(state, filled), at=NOW)
+        ledger.close_batch(name, at=NOW)
+
+    ledger.mark_flex_compared('b2', 'nothing to compare: no fill', at=NOW)
+
+    assert [b.batch_id for b in ledger.batches_owing_flex(ACCOUNT)] == ['b1']
+    assert ledger.batch('b1').flex_compared_at is None
+
+
+def test_a_comparison_cannot_be_dated_before_the_batch_closed_or_lack_an_outcome(
+    ledger: Ledger,
+):
+    """The outcome says whether fills were compared, absent or waived."""
+    order_id = sent_batch(ledger)
+    ledger.set_order_state(order_id, update(OrderState.FILLED, 10), at=NOW)
+    ledger.close_batch('b1', at=NOW)
+
+    with pytest.raises(LedgerError, match='before it closed'):
+        ledger.mark_flex_compared('b1', 'compared', at=NOW - timedelta(seconds=1))
+    with pytest.raises(TypeError, match='outcome'):
+        ledger.mark_flex_compared('b1', ' ', at=NOW)
+    assert ledger.batches_owing_flex(ACCOUNT)
+
+
+class Kind(StrEnum):
+    """A text enumeration, as the data package uses for series and rules."""
+
+    TRADES = 'trades'
+    LAST_SNAPSHOT = 'last_snapshot'
+
+
+def test_series_and_rules_may_be_given_as_text_enumerations(ledger: Ledger):
+    """The snapshot store and the data checks hand them over that way; plain text is stored."""
+    ledger.create_batch(
+        new_batch(snapshots=(SnapshotUse(SPY, Kind.TRADES, 'a.parquet'),)), at=NOW
+    )
+    ledger.record_confirmation(
+        Confirmation(
+            ACCOUNT,
+            NOW,
+            Kind.LAST_SNAPSHOT,
+            Kind.TRADES,
+            None,
+            'a split',
+            confirmed=True,
+        )
+    )
+
+    (used,) = ledger.snapshots('b1')
+    (answer,) = ledger.confirmations(ACCOUNT)
+    assert (type(used.series), used.series) == (str, 'trades')
+    assert (type(answer.rule), answer.rule, answer.series) == (
+        str,
+        'last_snapshot',
+        'trades',
+    )
+
+
+def test_a_label_must_not_be_the_account_id_in_lower_case():
+    """Its form alone would let `du0000001` through."""
+    check_label('paper', ACCOUNT)
+
+    with pytest.raises(ValueError, match='must not be the account id'):
+        check_label(ACCOUNT.lower(), ACCOUNT)
+    with pytest.raises(ValueError, match='label must be'):
+        check_label(ACCOUNT, ACCOUNT)
+
+
+def test_a_batch_id_that_exists_points_at_a_shared_label(ledger: Ledger):
+    """Two accounts with one label get the same id on the same day."""
+    shared = batch_id('paper', date(2026, 6, 12), 1)
+    ledger.create_batch(new_batch(shared), at=NOW)
+
+    with pytest.raises(
+        LedgerError, match='another account may be using the same label'
+    ):
+        ledger.create_batch(new_batch(shared, OTHER_ACCOUNT, orders=()), at=NOW)
+
+
+def test_the_owners_answers_to_data_check_questions_are_stored(ledger: Ledger):
+    """A yes to a split, a no to a dividend step, each with its time."""
+    split = Confirmation(
+        ACCOUNT,
+        NOW,
+        'last_snapshot',
+        'trades',
+        None,
+        'TRADES was rescaled by 0.5',
+        confirmed=True,
+    )
+    step = Confirmation(
+        ACCOUNT,
+        NOW + timedelta(minutes=1),
+        'dividend_step',
+        None,
+        date(2026, 6, 12),
+        'a new step of 0.40%',
+        confirmed=False,
+    )
+
+    ledger.record_confirmation(split)
+    ledger.record_confirmation(step)
+
+    assert ledger.confirmations(ACCOUNT) == [split, step]
+    assert ledger.confirmations(OTHER_ACCOUNT) == []
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'rule': ''},
+        {'question': ' '},
+        {'confirmed': 1},
+        {'day': '2026-06-12'},
+        {'series': ''},
+        {'at': None},
+    ],
+)
+def test_a_confirmation_with_a_wrong_kind_of_value_is_refused(
+    ledger: Ledger, changes: dict[str, Any]
+):
+    """An answer is a yes or a no, to a question that was asked."""
+    facts: dict[str, Any] = {
+        'account': ACCOUNT,
+        'at': NOW,
+        'rule': 'last_snapshot',
+        'series': 'trades',
+        'day': None,
+        'question': 'TRADES was rescaled by 0.5',
+        'confirmed': True,
+    }
+    facts.update(changes)
+
+    with pytest.raises(TypeError):
+        ledger.record_confirmation(Confirmation(**facts))
+    assert ledger.confirmations(ACCOUNT) == []
 
 
 # One unfinished batch per account.
@@ -1263,7 +1516,7 @@ def test_the_database_itself_refuses_what_the_code_should_never_write(tmp_path: 
     'change',
     [
         'ALTER TABLE fill ADD COLUMN extra TEXT',
-        'ALTER TABLE batch DROP COLUMN snapshot',
+        'ALTER TABLE batch DROP COLUMN config_hash',
         'CREATE TABLE extra (x)',
         'DROP TABLE kill_switch_event',
         'CREATE UNIQUE INDEX one_venue_id ON "order" (venue_order_id)',
@@ -1316,7 +1569,7 @@ def test_the_tables_do_not_change_without_a_new_schema_version():
 
     assert (SCHEMA_VERSION, digest) == (
         1,
-        'deccc826a706f6b420bb5a0a7d2505ae4129ba523f3af55a9603fd763d40155a',
+        '30ff18a2c6675a10be3d9aede438b79941dce23caf09374c9ed23520771f4572',
     )
 
 
@@ -1429,13 +1682,13 @@ def test_two_processes_cannot_both_send_a_batch_on_one_account(tmp_path: Path):
     """Without this, two runs started together could both send the same order."""
     path = tmp_path / 'ledger.sqlite'
     ledger = Ledger.create(path)
-    batch_ids = [f'b{n}' for n in range(4)]
-    for batch_id in batch_ids:
-        approved_batch(ledger, batch_id)
+    ids = [f'b{n}' for n in range(4)]
+    for one_id in ids:
+        approved_batch(ledger, one_id)
     context = multiprocessing.get_context('spawn')
     start, results = context.Event(), context.Queue()
     workers = [
-        context.Process(target=_send, args=(path, b, start, results)) for b in batch_ids
+        context.Process(target=_send, args=(path, b, start, results)) for b in ids
     ]
     for worker in workers:
         worker.start()

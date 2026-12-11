@@ -48,7 +48,9 @@ def test_positions_agree_with_a_real_ledger(tmp_path: Path):
             fill_session=date(2026, 6, 15),
             cutoff=datetime(2026, 6, 15, 13, 28, tzinfo=UTC),
             capital=Decimal(5000),
-            snapshot='snapshot-1',
+            config_version=1,
+            config_hash='c0ffee',
+            snapshots=(),
             targets=(),
             orders=(
                 NewOrder('b1-1', Order(SPY, Side.BUY, 10), MARKET_ON_OPEN),
