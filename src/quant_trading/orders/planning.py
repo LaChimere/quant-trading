@@ -13,7 +13,7 @@ from enum import StrEnum
 from typing import cast
 lazy from collections.abc import Mapping
 
-from quant_trading._checks import (
+from quant_trading.common.checks import (
     EXACT,
     MAX_SHARES,
     require_amount,

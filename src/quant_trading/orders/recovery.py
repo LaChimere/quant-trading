@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from quant_trading.states import OrderState
+from quant_trading.orders.states import OrderState
 
 
 @dataclass(frozen=True, slots=True)

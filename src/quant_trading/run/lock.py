@@ -44,7 +44,7 @@ _held: dict[tuple[int, int], int] = {}
 _pending: set[str] = set()
 _guard = threading.RLock()
 _ASK = (
-    'import sys; from pathlib import Path; from quant_trading.runlock import holder; '
+    'import sys; from pathlib import Path; from quant_trading.run.lock import holder; '
     'print(holder(Path(sys.argv[1])))'
 )
 _CONFIRM_SECONDS = 30

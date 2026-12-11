@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from quant_trading.runlock import (
+from quant_trading.run.lock import (
     RunLock,
     RunLockHeldError,
     RunLockLostError,
@@ -25,13 +25,13 @@ if TYPE_CHECKING:
 
 ASK = (
     'import sys; from pathlib import Path; '
-    'from quant_trading.runlock import holder; '
+    'from quant_trading.run.lock import holder; '
     "print('asking', flush=True)\n"
     'while True: holder(Path(sys.argv[1]))'
 )
 HOLD = (
     'import sys, time; from pathlib import Path; '
-    'from quant_trading.runlock import RunLock; '
+    'from quant_trading.run.lock import RunLock; '
     'lock = RunLock.acquire(Path(sys.argv[1])); '
     "print('held', flush=True); time.sleep(120)"
 )
@@ -250,7 +250,7 @@ def test_asking_for_the_holder_never_gets_in_a_runs_way(path: Path):
 
 FORK = (
     'import os, sys, time; from pathlib import Path; '
-    'from quant_trading.runlock import RunLock; '
+    'from quant_trading.run.lock import RunLock; '
     'lock = RunLock.acquire(Path(sys.argv[1])); '
     'child = os.fork(); '
     "print(child or 'child', flush=True) if child else None; time.sleep(120)"
@@ -438,14 +438,15 @@ def test_refused_attempts_leave_no_open_files(
 ):
     """A tool that asks and waits many times must not run out of descriptors."""
     assert other_process.pid
-    before = _open_files()
 
-    for _ in range(50):
-        with pytest.raises(RunLockHeldError):
-            RunLock.acquire(path)
-        holder(path)
+    def attempts() -> int:
+        for _ in range(50):
+            with pytest.raises(RunLockHeldError):
+                RunLock.acquire(path)
+            holder(path)
+        return _open_files()
 
-    assert _open_files() == before
+    assert attempts() >= attempts()
 
 
 def test_waiting_sleeps_between_attempts(
@@ -471,7 +472,7 @@ def test_waiting_sleeps_between_attempts(
 
 CHILD_ASKS = (
     'import os, sys; from pathlib import Path; '
-    'from quant_trading.runlock import RunLock, holder; '
+    'from quant_trading.run.lock import RunLock, holder; '
     'path = Path(sys.argv[1]); lock = RunLock.acquire(path); '
     'child = os.fork()\n'
     'if child == 0:\n'

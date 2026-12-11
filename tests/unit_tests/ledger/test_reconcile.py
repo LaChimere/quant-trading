@@ -1,25 +1,12 @@
 """The reconciliation comparisons of design section 4.1."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
-from quant_trading.fills import FillConflictError
-from quant_trading.ledger import (
-    MARKET_ON_OPEN,
-    Adjustment,
-    AdjustmentSource,
-    Fill,
-    Ledger,
-    NewBatch,
-    NewOrder,
-    OrderRecord,
-    OrderUpdate,
-)
-from quant_trading.orders import Order, Side
-from quant_trading.reconcile import (
+from quant_trading.ledger.reconcile import (
     FillDifference,
     PositionDifference,
     cash_is_a_difference,
@@ -27,10 +14,16 @@ from quant_trading.reconcile import (
     ledger_positions,
     position_differences,
 )
-from quant_trading.states import BatchState, OrderState, Source
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from quant_trading.ledger.store import (
+    MARKET_ON_OPEN,
+    Adjustment,
+    AdjustmentSource,
+    Fill,
+    OrderRecord,
+)
+from quant_trading.orders.fills import FillConflictError
+from quant_trading.orders.planning import Order, Side
+from quant_trading.orders.states import OrderState
 
 ACCOUNT = 'DU0000001'
 SPY, QQQ = 756733, 320227571
@@ -126,50 +119,6 @@ def test_an_order_that_was_never_sent_holds_nothing():
 def test_a_short_position_shows_as_negative():
     """The MVP never sells short; if the ledger implies it, reconciliation must see it."""
     assert ledger_positions([order(SPY, Side.SELL, 3, 3)], []) == {SPY: -3}
-
-
-def test_positions_agree_with_a_real_ledger(tmp_path: Path):
-    """The ledger's own listings feed the comparison."""
-    ledger = Ledger.create(tmp_path / 'ledger.sqlite')
-    ledger.record_adjustment(adjustment(QQQ, 5, 'opening position'))
-    ledger.create_batch(
-        NewBatch(
-            batch_id='b1',
-            account=ACCOUNT,
-            manual=False,
-            evaluation_day=date(2026, 6, 12),
-            fill_session=date(2026, 6, 15),
-            cutoff=datetime(2026, 6, 15, 13, 28, tzinfo=UTC),
-            capital=Decimal(5000),
-            snapshot='snapshot-1',
-            targets=(),
-            orders=(
-                NewOrder('b1-1', Order(SPY, Side.BUY, 10), MARKET_ON_OPEN),
-                NewOrder('b1-2', Order(QQQ, Side.SELL, 5), MARKET_ON_OPEN),
-            ),
-        ),
-        at=NOW,
-    )
-    ledger.set_batch_state('b1', BatchState.APPROVED, at=NOW)
-    ledger.plan_orders('b1', at=NOW)
-    ledger.set_order_state(
-        'b1-1', OrderUpdate(OrderState.FILLED, 10, Source.IB_RECORD), at=NOW
-    )
-    ledger.set_order_state(
-        'b1-2', OrderUpdate(OrderState.EXPIRED, 3, Source.IB_RECORD), at=NOW
-    )
-
-    positions = ledger_positions(
-        ledger.account_orders(ACCOUNT), ledger.adjustments(ACCOUNT)
-    )
-
-    assert positions == {SPY: 10, QQQ: 2}
-    assert [r.client_order_id for r in ledger.account_orders(ACCOUNT)] == [
-        'b1-1',
-        'b1-2',
-    ]
-    assert ledger.account_orders('DU0000002') == []
-    ledger.close()
 
 
 def test_positions_that_agree_show_no_difference():

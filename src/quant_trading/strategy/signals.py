@@ -12,7 +12,7 @@ from datetime import date
 from decimal import Decimal
 lazy from collections.abc import Sequence
 
-from quant_trading._checks import EXACT, require_amount, require_shares
+from quant_trading.common.checks import EXACT, require_amount, require_shares
 
 _REPORT = decimal.Context(prec=28)
 
