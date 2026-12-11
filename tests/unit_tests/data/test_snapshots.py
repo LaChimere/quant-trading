@@ -1,5 +1,6 @@
 """The snapshot store of design section 4.6."""
 
+import decimal
 import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta
@@ -8,8 +9,11 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from quant_trading.data import snapshots as snapshots_module
 from quant_trading.data.snapshots import (
     Bar,
     Series,
@@ -101,17 +105,105 @@ def test_the_file_is_named_by_instrument_series_download_time_and_hash(tmp_path:
 
 def test_the_hash_covers_the_instrument_the_series_and_every_price(tmp_path: Path):
     """The same bars under another instrument or series are other content."""
+    variants: list[dict[str, Any]] = [
+        {},
+        {'contract_id': SPY + 1},
+        {'series': Series.ADJUSTED_LAST},
+        {'bars': [*WEEK[:4], bar(4, '513.000002')]},
+        {'bars': [*WEEK[:4], bar(4, '513.000001', low=Decimal(1))]},
+        {'bars': WEEK[:4]},
+        {'bars': [*WEEK[:4], bar(5, '513.000001')]},
+    ]
+
     digests = {
-        write(tmp_path).digest,
-        write(tmp_path, contract_id=SPY + 1).digest,
-        write(tmp_path, series=Series.ADJUSTED_LAST).digest,
-        write(tmp_path, bars=[*WEEK[:4], bar(4, '513.000002')]).digest,
-        write(tmp_path, bars=[*WEEK[:4], bar(4, '513.000001', low=Decimal(1))]).digest,
-        write(tmp_path, bars=WEEK[:4]).digest,
-        write(tmp_path, bars=[*WEEK[:4], bar(5, '513.000001')]).digest,
+        write(tmp_path, downloaded_at=NOW + timedelta(seconds=n), **changes).digest
+        for n, changes in enumerate(variants)
     }
 
-    assert len(digests) == 7
+    assert len(digests) == len(variants)
+
+
+def test_the_hash_recipe_does_not_change_unnoticed(tmp_path: Path):
+    """Every stored file's name depends on it; changing it needs a new format version."""
+    reference = write(tmp_path, bars=[bar(0, '510')])
+
+    assert (
+        reference.digest
+        == '43c3f38c49dd101af47ac1f55cb30a5b1aef8bfdac9d7ea13a324660f6a88801'
+    )
+
+
+def test_a_download_that_is_not_later_than_the_newest_one_is_refused(tmp_path: Path):
+    """It would be stored and yet not be the current series."""
+    newest = write(tmp_path)
+
+    for when in (NOW, NOW - timedelta(hours=1)):
+        with pytest.raises(
+            SnapshotError, match='would therefore not become the current series'
+        ):
+            write(tmp_path, bars=WEEK[:4], downloaded_at=when)
+    assert snapshots(tmp_path, SPY, Series.TRADES) == [newest]
+    write(tmp_path, series=Series.ADJUSTED_LAST, downloaded_at=NOW - timedelta(hours=1))
+
+
+def test_an_existing_file_that_is_broken_is_not_reported_as_written(tmp_path: Path):
+    """The same download cannot repair it, so the store must say so."""
+    reference = write(tmp_path)
+    reference.path.write_bytes(b'')
+
+    with pytest.raises(SnapshotError, match='cannot be read as a snapshot'):
+        write(tmp_path)
+
+
+def test_bars_may_come_from_a_generator_and_none_at_all_is_refused(tmp_path: Path):
+    """An empty history is not a snapshot."""
+    reference = write(tmp_path, bars=(b for b in WEEK))
+
+    assert read_snapshot(reference.path).height == len(WEEK)
+    with pytest.raises(SnapshotError, match='at least one bar'):
+        write(tmp_path, bars=iter([]), downloaded_at=NOW + timedelta(seconds=1))
+
+
+def test_a_file_with_a_matching_hash_but_impossible_bars_is_refused(tmp_path: Path):
+    """Someone could write such a file by hand; the bars are checked again on reading."""
+    reference = write(tmp_path, bars=[bar(0, '510'), bar(1, '511')])
+    crafted = [
+        (FIRST + timedelta(days=1), Decimal('511.000000')),
+        (FIRST, Decimal('510.000000')),
+    ]
+    rows = [(day, p, p + 1, p - 1, p) for day, p in crafted]
+    digest = snapshots_module._digest(SPY, Series.TRADES, rows)
+    forged = tmp_path / reference.name.replace(reference.digest, digest)
+    columns = {
+        name: [row[n] for row in rows]
+        for n, name in enumerate(snapshots_module._COLUMNS)
+    }
+    pq.write_table(
+        pa.Table.from_pydict(columns, schema=snapshots_module._schema()), forged
+    )
+
+    with pytest.raises(SnapshotError, match='not in order of day'):
+        read_snapshot(forged)
+
+
+def test_listing_passes_over_folders_and_links_with_a_snapshots_name(tmp_path: Path):
+    """Only real files can be the current series."""
+    reference = write(tmp_path)
+    later = reference.name.replace('20260612T2130', '20260612T2230')
+    (tmp_path / later).mkdir()
+    (tmp_path / later.replace('T2230', 'T2330')).symlink_to(tmp_path / 'nowhere')
+
+    assert snapshots(tmp_path, SPY, Series.TRADES) == [reference]
+
+
+def test_the_stored_price_does_not_depend_on_the_callers_decimal_context(
+    tmp_path: Path,
+):
+    """Six digits of precision would refuse to write 513.000001."""
+    with decimal.localcontext(decimal.Context(prec=6)):
+        reference = write(tmp_path)
+
+    assert read_snapshot(reference.path).rows()[-1][-1] == Decimal('513.000001')
 
 
 def test_the_hash_does_not_depend_on_when_or_how_the_prices_were_written(
@@ -124,6 +216,7 @@ def test_the_hash_does_not_depend_on_when_or_how_the_prices_were_written(
 
     first = write(tmp_path)
     later = write(tmp_path, bars=padded, downloaded_at=NOW + timedelta(days=7))
+    assert later.path.exists()
 
     assert first.digest == later.digest
     assert first.name != later.name
@@ -204,6 +297,9 @@ def test_a_file_that_is_cut_short_or_not_parquet_is_refused(tmp_path: Path):
         read_snapshot(reference.path)
     with pytest.raises(SnapshotError, match='cannot be read as a snapshot'):
         read_snapshot(tmp_path / reference.name.replace('756733-', '999-'))
+    reference.path.write_text('these are notes, not a table ' * 40)
+    with pytest.raises(SnapshotError, match='cannot be read as a snapshot'):
+        read_snapshot(reference.path)
 
 
 def test_a_parquet_file_with_another_schema_is_refused(tmp_path: Path):

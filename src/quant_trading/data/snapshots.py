@@ -7,6 +7,7 @@ is the current series, and the older ones stay. pyarrow reads and writes the
 files against one fixed schema; polars is what the checks compute with.
 """
 
+import decimal
 import hashlib
 import os
 import re
@@ -16,6 +17,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from typing import cast
 lazy from collections.abc import Sequence
 
 lazy import polars as pl
@@ -30,6 +32,7 @@ PRICE_PLACES = 6
 _PRICE_DIGITS = 18
 _MAX_PRICE = Decimal(10) ** (_PRICE_DIGITS - PRICE_PLACES)
 _COLUMNS = ('day', 'open', 'high', 'low', 'close')
+_WIDE = decimal.Context(prec=40)
 _STAMP = '%Y%m%dT%H%M%S%fZ'
 _NAME = re.compile(
     r'(?P<contract_id>[1-9][0-9]*)-(?P<series>[a-z_]+)-(?P<stamp>[0-9]{8}T[0-9]{12}Z)-'
@@ -103,7 +106,7 @@ def _price(name: str, day: date, value: object) -> Decimal:
             f'at most {PRICE_PLACES} decimal places, got {value}'
         )
         raise SnapshotError(message)
-    return value.quantize(Decimal(1).scaleb(-PRICE_PLACES))
+    return value.quantize(Decimal(1).scaleb(-PRICE_PLACES), context=_WIDE)
 
 
 def _rows(bars: Sequence[Bar]) -> list[tuple[date, Decimal, Decimal, Decimal, Decimal]]:
@@ -186,19 +189,29 @@ def write_snapshot(
     """Write a full-history download as a new snapshot file and return its reference.
 
     The file is written under a temporary name and renamed, so another run
-    never sees half a file. An existing file of the same name is left
-    alone: it holds the same content, since the name carries the hash.
+    never sees half a file. An existing file of the same name is read back
+    and left alone: it holds the same content, since the name carries the
+    hash. A download that is not later than the newest stored one is
+    refused, because it would not become the current series.
     """
     require_contract_id('contract_id', contract_id)
     series = Series(series)
-    rows = _rows(bars)
+    rows = _rows(list(bars))
     digest = _digest(contract_id, series, rows)
     path = (
         directory / f'{contract_id}-{series}-{_stamp(downloaded_at)}-{digest}.parquet'
     )
     reference = parse_name(path)
     if path.exists():
+        read_snapshot(path)
         return reference
+    earlier = snapshots(directory, contract_id, series)
+    if earlier and earlier[-1].downloaded_at >= reference.downloaded_at:
+        message = (
+            f'{earlier[-1].name} was downloaded at or after this one, '
+            'which would therefore not become the current series'
+        )
+        raise SnapshotError(message)
     columns = {
         name: [row[index] for row in rows] for index, name in enumerate(_COLUMNS)
     }
@@ -221,24 +234,34 @@ def write_snapshot(
 def read_snapshot(path: Path) -> pl.DataFrame:
     """Read a snapshot file and return its bars, oldest first.
 
-    The file must have exactly the snapshot schema, and its content must
-    hash to the digest in its name. A file that was changed, cut short or
-    renamed is refused.
+    The file must have exactly the snapshot schema, its content must hash
+    to the digest in its name, and its bars must pass the checks they passed
+    when written. A file that was changed, cut short or renamed is refused.
     """
     reference = parse_name(path)
     try:
         table = pq.read_table(path)
-    except (OSError, ValueError) as error:
+        matches = table.schema.equals(_schema())
+        columns = table.to_pydict() if matches else {}
+    except (OSError, ValueError, OverflowError) as error:
         message = f'{path.name} cannot be read as a snapshot: {error}'
         raise SnapshotError(message) from error
-    if not table.schema.equals(_schema()):
+    if not matches:
         message = f'{path.name} does not have the snapshot schema'
         raise SnapshotError(message)
-    columns = table.to_pydict()
     rows = list(zip(*(columns[name] for name in _COLUMNS), strict=True))
     if _digest(reference.contract_id, reference.series, rows) != reference.digest:
         message = f'the content of {path.name} does not match the hash in its name'
         raise SnapshotError(message)
+    try:
+        _rows(
+            [
+                Bar(*cast('tuple[date, Decimal, Decimal, Decimal, Decimal]', row))
+                for row in rows
+            ]
+        )
+    except TypeError as error:
+        raise SnapshotError(str(error)) from error
     price = pl.Decimal(_PRICE_DIGITS, PRICE_PLACES)
     return pl.DataFrame(
         columns, schema={'day': pl.Date, **dict.fromkeys(_COLUMNS[1:], price)}
@@ -258,6 +281,8 @@ def snapshots(directory: Path, contract_id: int, series: Series) -> list[Snapsho
         try:
             reference = parse_name(path)
         except SnapshotError:
+            continue
+        if path.is_symlink() or not path.is_file():
             continue
         if (reference.contract_id, reference.series) == (contract_id, series):
             found.append(reference)
