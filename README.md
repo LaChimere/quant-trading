@@ -27,6 +27,7 @@ Layout:
 ```text
 src/quant_trading/
 ├── common/      # checks and bounds shared by the other packages
+├── data/        # snapshots of the price series
 ├── strategy/    # signals and target positions
 ├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
 ├── ledger/      # the SQLite ledger and its comparison with IB's records

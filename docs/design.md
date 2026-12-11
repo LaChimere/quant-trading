@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, the target function of section 4.2, and the rebalance schedule and the moving-average signal (section 4.6, D14); nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, the target function of section 4.2, and the snapshot store, the rebalance schedule and the moving-average signal (section 4.6, D14); nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -205,6 +205,12 @@ An approval is valid for one named session and only until its submit cutoff. The
 
 - **Series.** IB's daily `TRADES` bars are adjusted for splits but not for dividends, and IB has no fully unadjusted type ([R2]; research note 01). `ADJUSTED_LAST` is adjusted for both and anchored to the download date ([R2]). Signals and backtests use `ADJUSTED_LAST`. Share counts use the latest `TRADES` close.
 - **Snapshots.** IB rewrites both series after a split and `ADJUSTED_LAST` after every dividend. Each download is therefore a full-history snapshot, named by download time and content hash. It becomes the current series, and the previous snapshot is kept. Appending to an older series would add a false jump at each ex-dividend date. Snapshots are written to a temporary file and renamed, because paper and live runs may download at the same time. Each batch and backtest records its snapshot.
+  The files are Parquet (D13), read and written with pyarrow against one fixed schema; the checks compute with polars; price data does not pass through pandas (owner, 2026-12-11). Where the text is silent, the store does the following. The owner has not confirmed these readings:
+  1. **Content.** One file per instrument and series holds the day and the open, high, low and close of every bar, oldest first; volume is not stored. Prices are decimals with six places, and a price that six places would change is refused, so the reader of IB's floats decides the rounding.
+  2. **Name.** `<contract id>-<series>-<download time in UTC>-<SHA-256 of the content>.parquet`. The hash covers the instrument, the series and every stored value, not the download time. A batch records the name.
+  3. **Current.** The current series is the file with the latest download time in its name; there is no separate pointer. Writing the same download again leaves the file alone.
+  4. **Reading.** A file is refused when its name is not of that shape, its schema is not exactly the store's, or its content does not hash to the name.
+  5. **Bars.** Days must increase, and each bar's open and close must lie within its low and high. Whether a session is missing is for the checks, which know the calendar.
 - **Checks** run in step b as the diagram shows, and a failure stops the run. Two cases go to the approval report instead:
   - yfinance cannot be reached. The report carries a warning (O4).
   - `TRADES` was rescaled and yfinance could not confirm a split. The owner must confirm the split before approving.
