@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Personal quant signal system for US ETFs at Interactive Brokers"
 readme = "README.md"
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "exchange-calendars==4.13.4",
+]
 
 [project.optional-dependencies]
 dev = [

@@ -8,10 +8,8 @@ from typing import Any
 
 import pytest
 
+from quant_trading._checks import MAX_AMOUNT, MAX_CONTRACT_ID, MAX_SHARES
 from quant_trading.orders import (
-    MAX_AMOUNT,
-    MAX_CONTRACT_ID,
-    MAX_SHARES,
     Limits,
     Order,
     OrderPlan,

@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, and the rebalance schedule and the moving-average signal (section 4.6, D14); nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -204,7 +204,17 @@ An approval is valid for one named session and only until its submit cutoff. The
 
   A rescale of `ADJUSTED_LAST` must be explained by that split or by a new dividend step. The snapshot comparison skips bars that may not have been final when the previous snapshot was taken.
 - **yfinance** runs with `auto_adjust=False` and `repair=False`. Its defaults return dividend-adjusted or repaired closes (research note 12). By default it does not retry or back off on HTTP 429, so failed requests are expected. The owner accepts that automated use conflicts with Yahoo's terms for this low-volume check (D8).
-- **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6).
+- **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6). The library is `exchange-calendars`, used for scheduling, backtests and tests. Before orders are written, the run also checks the fill session against the trading hours IB reports; if the two disagree, no order is sent and the owner looks (owner, 2026-12-11). A static calendar cannot know a closure announced after its release, and IB's hours alone cannot serve a backtest.
+
+  Where the text above is silent, the code does the following. The owner has not confirmed these readings:
+  1. **Calendar details.** The library is pinned to one release and its `XNYS` calendar is used. It brings pandas and numpy (about 70 MB installed) and has no type information, so the repository carries a stub for the calls used. Its calendar covers twenty years back and one year ahead of today. The tests name two past special closures; they cannot detect a new one.
+  2. **The check against IB.** It is not built yet. What is compared (the session's date, its open, an early close) and where IB's hours are read from are decided when the IB reads are built and tested (section 9).
+  3. **Week.** A week runs Monday to Sunday, so its last trading day is the last session before the next Monday.
+  4. **Boundaries.** The window opens at the moment of the evaluation day's close. At the moment of the cutoff, the cutoff has passed.
+  5. **Cutoff.** The cutoff is the fill session's open less a configured lead; a lead of two minutes gives 09:28 ET for a 09:30 open. The lead's value is not chosen yet (section 9). A lead that puts the cutoff at or before the evaluation day's close is an error.
+  6. **After the cutoff.** Until the next evaluation day's close, the schedule still names the same rebalance and marks its cutoff as passed, whether or not a batch was sent in time.
+  7. **Signal.** The signal function compares the evaluation day's close with the mean of the last N closes given, that close included, as research note 10 did with N = 210; nothing passes it 210 yet. A close equal to the mean is not above it. Fewer than N closes, or a series whose last close is not the evaluation day's, is an error. The function does not check that no session is missing; that belongs to the data checks.
+  8. **Monthly.** No monthly evaluation day is defined; the code has daily (every session, also used by a manual run) and weekly only.
 - **Cash.** Buys are sized at the evaluation close and fill later, so a cash buffer is kept. A Nautilus prototype used 0.5% without measuring the need (a, `research/prototypes/04-backtest-engines/nautilus/toy_nautilus.py`).
 
 ## 5. Decisions
@@ -317,6 +327,7 @@ These need a brokerage login, so the owner runs them.
 | With the bypass setting off, an order beyond the precautionary settings is rejected or held `Inactive`, and appears in ib_async's raw open-order list | Sections 4.1 and 4.2 | First paper run |
 | The kill-switch tool cancels with the same client id after the node exits, after a Gateway restart and after a new login | Section 4.4 | First paper run |
 | When the evaluation day's bar is final, and what a download before the next open returns | Earliest run time; section 4.6 | First paper run |
+| The trading hours IB reports for an ETF around a holiday and an early close, and how many days ahead they reach | The calendar check (section 4.6) | First paper run |
 | The date `ADJUSTED_LAST` is anchored to, and how both series change on a later download | Snapshots | First paper run |
 | The free market-data feed is enough for daily history; the paper login needs 2FA or not | Data subscription; paper operation | First paper run |
 | MOO submit and cancel cutoffs. Paper accounts do not run real auctions, so this needs IBKR support or a small live order (research note 18) | The cutoff (4.3); kill switch limits | Refined after the first live order |
