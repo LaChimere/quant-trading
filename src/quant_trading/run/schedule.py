@@ -177,7 +177,7 @@ def _calendar() -> exchange_calendars.ExchangeCalendar:
 def exchange_sessions(start: date, end: date) -> list[Session]:
     """Return the exchange's sessions from `start` to `end`, both included.
 
-    The calendar covers 1990 to one year after today, so that the data checks
+    The calendar covers the first session of 1990 to one year after today, so that the data checks
     can ask for every session since an instrument's first bar. A range that
     reaches outside it raises `CalendarRangeError`. What an old release
     of the library lacks is not dates but closures announced after it, so the

@@ -461,6 +461,58 @@ def test_the_exchange_calendar_knows_past_special_closures(day: date):
     assert exchange_sessions(day, day) == []
 
 
+SESSIONS_PER_YEAR = {
+    1990: 253,
+    1991: 253,
+    1992: 254,
+    1993: 253,
+    1994: 252,
+    1995: 252,
+    1996: 254,
+    1997: 253,
+    1998: 252,
+    1999: 252,
+    2000: 252,
+    2001: 248,
+    2002: 252,
+    2003: 252,
+    2004: 252,
+    2005: 252,
+    2006: 251,
+    2007: 251,
+    2008: 253,
+    2009: 252,
+    2010: 252,
+    2011: 252,
+    2012: 250,
+    2013: 252,
+    2014: 252,
+    2015: 252,
+    2016: 252,
+    2017: 251,
+    2018: 251,
+    2019: 252,
+    2020: 253,
+    2021: 252,
+    2022: 251,
+    2023: 250,
+    2024: 252,
+    2025: 250,
+}
+
+
+def test_the_number_of_sessions_in_each_past_year_does_not_change_unnoticed():
+    """An upgrade of the library that rewrites history shows here.
+
+    The counts are the pinned release's; a review compared its sessions from
+    1990 to 2027 with an independently written holiday rule and found no
+    difference (2026-12-11).
+    """
+    for year, expected in SESSIONS_PER_YEAR.items():
+        first = date(1990, 1, 2) if year == 1990 else date(year, 1, 1)
+        assert len(exchange_sessions(first, date(year, 12, 31))) == expected, year
+
+
 def test_the_exchange_calendar_reaches_back_to_the_first_bar_of_spy():
     """The data checks ask for every session since an instrument's first bar."""
     sessions = exchange_sessions(date(1993, 1, 29), date(1993, 12, 31))
