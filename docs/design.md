@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table and the ledger file of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge and the ledger file of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -93,6 +93,11 @@
   - The Flex query, when the session date lies inside the report's period (`fromDate` to `toDate`) and the report was generated on a later day (`whenGenerated`). This usually holds from the next day. These report attributes are inferred (c) and tested in section 9.
 
   Fills already in the ledger are part of the merge, so a fill recorded earlier still counts when no IB source shows it today. Evidence that contradicts itself or the ledger goes to owner resolution before any row applies: merged fills above the order quantity, merged fills below the quantity the ledger already holds, and fills on an order that IB shows cancelled before its fill session. The second case means the merge left the ledger out or IB revised a fill downward; rule out the first before recording a resolution. A MOO order's time in force ends with its opening auction.
+- **Fill merge.** Where the text above is silent, the code that merges fills does the following. The owner has not confirmed these readings:
+  1. **Revision.** The part of an execution id after its final period is read as a number, and the highest number is the latest revision. An id that does not end in a period and digits is a contradiction, not a fill.
+  2. **What a correction keeps.** Of the properties the text lists, the merge sees the order, the contract and the shares; revisions of one execution that differ in any of them are a contradiction. Price and time may change. The `permId`, the account, the side and the cumulative quantity are not in the stored fill, so they are not compared.
+  3. **Twice the same id.** One execution id with two different contents is a contradiction, also when a later revision exists. The same record from two sources counts once.
+  4. **Scope.** A contradiction anywhere in the fills given stops the merge, also in another order's fills.
 - **Owner resolution.** When IB evidence cannot settle an order, the owner records an order-resolution event with the state, quantity and evidence. Besides contradictory evidence, three cases need it:
   - an unresolved order older than the configured Flex period;
   - Flex data without Order Reference, which is possible on paper (section 9);
