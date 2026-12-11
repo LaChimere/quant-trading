@@ -19,7 +19,8 @@ lazy from collections.abc import Iterable, Mapping
 from quant_trading.orders.fills import merge_fills, split_execution_id
 from quant_trading.orders.planning import Side
 from quant_trading.orders.states import UNFINISHED_ORDER_STATES
-lazy from quant_trading.ledger.store import Adjustment, Fill, OrderRecord
+lazy from quant_trading.common.records import Fill
+lazy from quant_trading.ledger.store import Adjustment, OrderRecord
 
 
 @dataclass(frozen=True, slots=True)

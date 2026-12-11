@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from quant_trading.ledger.store import Fill
+from quant_trading.common.records import Fill
 from quant_trading.orders.fills import (
     ExecutionId,
     FillConflictError,

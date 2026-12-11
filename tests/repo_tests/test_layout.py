@@ -64,3 +64,15 @@ def test_no_source_file_is_hidden():
     ]
 
     assert hidden == []
+
+
+@pytest.mark.parametrize('package', ['common', 'orders', 'strategy', 'data', 'run'])
+def test_only_the_ledger_package_knows_the_ledger(package: str):
+    """Signals, targets, orders and data stay usable without SQLite, as in a backtest."""
+    importers = [
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / 'src' / 'quant_trading' / package).rglob('*.py')
+        if 'quant_trading.ledger' in path.read_text(encoding='utf-8')
+    ]
+
+    assert importers == []
