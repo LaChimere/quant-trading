@@ -38,12 +38,30 @@ def confirm(
     """
     question = f'Paper account ending in {settings.account[-4:]}. {action} [y/N] '
     try:
-        answer = input(question) if ask is None else ask(question)
+        answer = ask_at_terminal(question) if ask is None else ask(question)
     except EOFError:
         answer = ''
     if answer.strip().lower() not in {'y', 'yes'}:
         message = 'not confirmed; nothing was sent'
         raise PaperOnlyError(message)
+
+
+def attended() -> bool:
+    """Return whether a person is at the keyboard."""
+    return sys.stdin.isatty()
+
+
+def ask_at_terminal(question: str) -> str:
+    """Put a question on the screen and read the answer; refuse without a terminal.
+
+    The question goes to the error stream, so redirecting a command's output
+    to a file does not write the question there.
+    """
+    if not attended():
+        message = 'an order stage needs a person at a terminal'
+        raise PaperOnlyError(message)
+    print(question, end='', file=sys.stderr, flush=True)
+    return input('')
 
 
 @contextmanager
@@ -60,7 +78,7 @@ def paper_gateway(
     account type is the first request. Yields the connection and that type.
 
     ib_async's `readonly` flag only leaves out its own order requests at
-    startup; it does not stop an order. These commands place none, and the
+    startup; it does not stop an order. For a stage that places none, the
     Gateway's own Read-Only API setting is what refuses one.
     """
     quiet_ib_logging()

@@ -7,15 +7,18 @@ and its Read-Only API setting turned off:
    It sends one share of SPY at the next open and leaves it resting.
 2. Disconnect, restart the Gateway or log out and in again, then
    `python -m tests.paper_tests.moo check`. Repeat for each of the three.
-3. `python -m tests.paper_tests.moo cancel` to take the order back, or leave
-   it to fill and run `check` again after the open.
+3. `python -m tests.paper_tests.moo cancel` to take the order back. Or leave
+   it to fill, run `check` after the open, which records the bought share,
+   then `sell` during trading hours and `check` once more.
 """
 
 import json
 import sys
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 lazy from collections.abc import Sequence
+lazy from pathlib import Path
 lazy from typing import Any
 
 from tests.paper_tests import common, gateway
@@ -25,14 +28,33 @@ REFERENCE_PREFIX = 'qt-paper-'
 STAGE_FILE = 'moo-stage.json'
 _SETTLE_SECONDS = 10
 _STEP_SECONDS = 0.5
+_FILLED = 'Filled'
+_CANCELLED = frozenset({'Cancelled', 'ApiCancelled'})
 
-PLACE_FIELDS = frozenset({'sent', 'status', 'error_code', 'listed_open_after_sending'})
+SEND_FIELDS = frozenset({'sent', 'status', 'error_code', 'listed_open_after_sending'})
 CHECK_FIELDS = frozenset(
-    {'listed_open', 'open_status', 'listed_completed', 'completed_status', 'holds_spy'}
+    {
+        'listed_open',
+        'open_status',
+        'listed_completed',
+        'completed_status',
+        'holds_spy',
+        'share_recorded',
+        'sell_status',
+    }
 )
 CANCEL_FIELDS = frozenset(
-    {'open_orders', 'status_after_cancel', 'still_open_after_cancel'}
+    {'open_orders', 'cancelled', 'still_open_after_cancel', 'share_recorded'}
 )
+
+
+@dataclass
+class Stage:
+    """What the stages keep between runs: the order sent and the share it bought."""
+
+    reference: str
+    bought: bool = False
+    sell_reference: str | None = None
 
 
 def ours(trades: Sequence[Any], reference: str | None = None) -> list[Any]:
@@ -45,18 +67,56 @@ def ours(trades: Sequence[Any], reference: str | None = None) -> list[Any]:
     ]
 
 
-def stage_path() -> Any:
-    """Return where the reference of the resting order is kept between stages."""
+def filled(trades: Sequence[Any]) -> bool:
+    """Return whether IB lists any of these trades as filled."""
+    return any(trade.orderStatus.status == _FILLED for trade in trades)
+
+
+def status(trades: Sequence[Any]) -> str | None:
+    """Return the status of the first of these trades, if there is one."""
+    return trades[0].orderStatus.status if trades else None
+
+
+def stage_path() -> Path:
+    """Return where the stage is kept between runs."""
     return common.RESULTS / STAGE_FILE
 
 
-def read_stage() -> str:
-    """Return the reference of the order `place` sent, or stop if there is none."""
+def read_stage() -> Stage | None:
+    """Return the stage that an earlier run left, if any."""
     path = stage_path()
     if not path.is_file():
-        message = 'no order was placed by `moo place`, or it was already cancelled'
+        return None
+    kept = json.loads(path.read_text(encoding='utf-8'))
+    return Stage(str(kept['reference']), bool(kept['bought']), kept['sell_reference'])
+
+
+def write_stage(stage: Stage | None) -> None:
+    """Keep the stage for the next run, or forget it."""
+    if stage is None:
+        stage_path().unlink(missing_ok=True)
+        return
+    common.RESULTS.mkdir(exist_ok=True)
+    stage_path().write_text(json.dumps(asdict(stage)), encoding='utf-8')
+
+
+def need_stage() -> Stage:
+    """Return the stage, or stop if `place` left none."""
+    stage = read_stage()
+    if stage is None:
+        message = 'no order of `moo place` is on record'
         raise PaperOnlyError(message)
-    return str(json.loads(path.read_text(encoding='utf-8'))['reference'])
+    return stage
+
+
+def holds_spy(ib: Any, settings: common.Settings) -> bool:
+    """Ask IB for the positions and return whether the account holds SPY."""
+    return any(
+        position.account == settings.account
+        and position.contract.symbol == 'SPY'
+        and bool(position.position)
+        for position in ib.reqPositions()
+    )
 
 
 def settle(ib: Any, trade: Any) -> None:
@@ -71,112 +131,204 @@ def settle(ib: Any, trade: Any) -> None:
 
 
 def last_error(trade: Any) -> int | None:
-    """Return the last error code IB attached to a trade, if any."""
+    """Return the last error or warning code IB attached to a trade, if any."""
     codes = [entry.errorCode for entry in trade.log if entry.errorCode]
     return codes[-1] if codes else None
 
 
-def place(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact]:
-    """Send one share of SPY at the open and report IB's first answer."""
-    from ib_async import Order, Stock
+def reference_at(now: datetime, side: str) -> str:
+    """Return the order reference for an order sent now."""
+    return f'{REFERENCE_PREFIX}{side}-{now.strftime("%Y%m%dT%H%M%SZ")}'
 
-    if ours(ib.reqAllOpenOrders()) or stage_path().is_file():
-        message = 'an order of these commands is still open; run `moo cancel` first'
-        raise PaperOnlyError(message)
-    gateway.confirm(settings, 'Send a BUY of 1 share of SPY at the next open?')
+
+def send(ib: Any, settings: common.Settings, order: Any) -> dict[str, Fact]:
+    """Send one order for SPY and report IB's first answer."""
+    from ib_async import Stock
+
     (contract,) = ib.qualifyContracts(Stock('SPY', 'SMART', 'USD'))
     if contract is None:
         message = 'IB did not recognise the SPY contract'
         raise PaperOnlyError(message)
-    reference = f'{REFERENCE_PREFIX}{now.strftime("%Y%m%dT%H%M%SZ")}'
-    order = Order(
-        action='BUY',
-        totalQuantity=Decimal(1),
-        orderType='MKT',
-        tif='OPG',
-        account=settings.account,
-        orderRef=reference,
-    )
-    # The reference is written down before the order leaves, so a crash cannot lose it.
-    common.RESULTS.mkdir(exist_ok=True)
-    stage_path().write_text(json.dumps({'reference': reference}), encoding='utf-8')
+    order.account = settings.account
     trade = ib.placeOrder(contract, order)
     settle(ib, trade)
     return {
         'sent': True,
         'status': trade.orderStatus.status,
         'error_code': last_error(trade),
-        'listed_open_after_sending': bool(ours(ib.reqAllOpenOrders(), reference)),
+        'listed_open_after_sending': bool(ours(ib.reqAllOpenOrders(), order.orderRef)),
     }
 
 
-def check(ib: Any, settings: common.Settings) -> dict[str, Fact]:
-    """Report whether the order `place` sent is still listed, and how."""
-    reference = read_stage()
-    still_open = ours(ib.reqAllOpenOrders(), reference)
-    completed = ours(ib.reqCompletedOrders(apiOnly=False), reference)
-    holds = any(
-        position.contract.symbol == 'SPY' and position.position
-        for position in ib.positions(settings.account)
+def place(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact]:
+    """Send one share of SPY at the open and report IB's first answer."""
+    from ib_async import Order
+
+    if ours(ib.reqAllOpenOrders()):
+        message = 'an order of these commands is open; run `moo cancel` first'
+        raise PaperOnlyError(message)
+    if read_stage() is not None:
+        message = (
+            'an earlier `moo place` is on record; run `moo check`, then `moo cancel`,'
+            ' or `moo sell` if its share was bought'
+        )
+        raise PaperOnlyError(message)
+    held = 'The account already holds SPY. ' if holds_spy(ib, settings) else ''
+    gateway.confirm(settings, f'{held}Send a BUY of 1 share of SPY at the next open?')
+    reference = reference_at(now, 'buy')
+    order = Order(
+        action='BUY',
+        totalQuantity=Decimal(1),
+        orderType='MKT',
+        tif='OPG',
+        orderRef=reference,
     )
+    # The reference is written down before the order leaves, so a crash cannot lose it.
+    write_stage(Stage(reference))
+    return send(ib, settings, order)
+
+
+def sell(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact]:
+    """Sell the one share that `place` bought, and only that one."""
+    from ib_async import Order
+
+    stage = need_stage()
+    if not stage.bought:
+        message = 'no bought share is on record; run `moo check` after the open'
+        raise PaperOnlyError(message)
+    if stage.sell_reference is not None or ours(ib.reqAllOpenOrders()):
+        message = 'a sell was already sent or an order is open; run `moo check`'
+        raise PaperOnlyError(message)
+    gateway.confirm(settings, 'Send a SELL of 1 share of SPY at the market?')
+    reference = reference_at(now, 'sell')
+    order = Order(
+        action='SELL',
+        totalQuantity=Decimal(1),
+        orderType='MKT',
+        tif='DAY',
+        orderRef=reference,
+    )
+    stage.sell_reference = reference
+    write_stage(stage)
+    return send(ib, settings, order)
+
+
+def update(
+    stage: Stage, listed: Sequence[Any], finished: Sequence[Any]
+) -> Stage | None:
+    """Bring the stage up to date with what IB lists; None once the share is sold."""
+    everything = [*listed, *finished]
+    if filled(ours(everything, stage.reference)):
+        stage.bought = True
+    if stage.sell_reference is not None:
+        if filled(ours(everything, stage.sell_reference)):
+            return None
+        if not ours(listed, stage.sell_reference):
+            stage.sell_reference = None
+    return stage
+
+
+def check(ib: Any, settings: common.Settings) -> dict[str, Fact]:
+    """Report whether the order `place` sent is still listed, and record its fill."""
+    stage = need_stage()
+    listed = ib.reqAllOpenOrders()
+    finished = ib.reqCompletedOrders(apiOnly=False)
+    sell_reference = stage.sell_reference
+    sell_status = (
+        status(ours([*listed, *finished], sell_reference)) if sell_reference else None
+    )
+    buy_open = ours(listed, stage.reference)
+    buy_finished = ours(finished, stage.reference)
+    stage_now = update(stage, listed, finished)
+    write_stage(stage_now)
     return {
-        'listed_open': bool(still_open),
-        'open_status': still_open[0].orderStatus.status if still_open else None,
-        'listed_completed': bool(completed),
-        'completed_status': completed[0].orderStatus.status if completed else None,
-        'holds_spy': holds,
+        'listed_open': bool(buy_open),
+        'open_status': status(buy_open),
+        'listed_completed': bool(buy_finished),
+        'completed_status': status(buy_finished),
+        'holds_spy': holds_spy(ib, settings),
+        'share_recorded': stage_now is not None and stage_now.bought,
+        'sell_status': sell_status,
     }
 
 
 def cancel(ib: Any, settings: common.Settings) -> dict[str, Fact]:
-    """Cancel every open order these commands sent, and forget the stage.
+    """Cancel every open order these commands sent; forget the stage if nothing was bought.
 
     It needs no stage file, so it also cleans up after a `place` that was
-    interrupted.
+    interrupted. A bought share stays on record until `sell` has sold it.
     """
     still_open = ours(ib.reqAllOpenOrders())
-    if not still_open:
-        stage_path().unlink(missing_ok=True)
-        return {
-            'open_orders': 0,
-            'status_after_cancel': None,
-            'still_open_after_cancel': 0,
-        }
-    gateway.confirm(
-        settings, f'Cancel {len(still_open)} resting order(s) of these commands?'
-    )
-    for trade in still_open:
-        ib.cancelOrder(trade.order)
-    for trade in still_open:
-        settle(ib, trade)
-    left = len(ours(ib.reqAllOpenOrders()))
-    if not left:
-        stage_path().unlink(missing_ok=True)
+    if still_open:
+        gateway.confirm(
+            settings, f'Cancel {len(still_open)} resting order(s) of these commands?'
+        )
+        for trade in still_open:
+            ib.cancelOrder(trade.order)
+        for trade in still_open:
+            settle(ib, trade)
+    listed = ib.reqAllOpenOrders()
+    left = ours(listed)
+    stage = read_stage()
+    if stage is not None:
+        stage = update(stage, listed, ib.reqCompletedOrders(apiOnly=False))
+        if stage is not None and not stage.bought and not left:
+            stage = None
+        write_stage(stage)
     return {
         'open_orders': len(still_open),
-        'status_after_cancel': still_open[0].orderStatus.status,
-        'still_open_after_cancel': left,
+        'cancelled': sum(
+            trade.orderStatus.status in _CANCELLED for trade in still_open
+        ),
+        'still_open_after_cancel': len(left),
+        'share_recorded': stage is not None and stage.bought,
     }
+
+
+def run(
+    stage: str, ib: Any, settings: common.Settings, now: datetime
+) -> dict[str, Fact]:
+    """Run the named stage on an open, checked connection."""
+    if stage == 'place':
+        return place(ib, settings, now=now)
+    if stage == 'sell':
+        return sell(ib, settings, now=now)
+    if stage == 'check':
+        return check(ib, settings)
+    return cancel(ib, settings)
+
+
+FIELDS = {
+    'place': SEND_FIELDS,
+    'sell': SEND_FIELDS,
+    'check': CHECK_FIELDS,
+    'cancel': CANCEL_FIELDS,
+}
 
 
 def main(argv: list[str]) -> None:
     """Run one stage of this command."""
-    stage = gateway.stage(frozenset({'place', 'check', 'cancel'}), argv)
+    stage = gateway.stage(frozenset(FIELDS), argv)
     now = datetime.now(UTC)
     try:
         settings = gateway.load_settings()
         with gateway.paper_gateway(settings, orders=stage != 'check') as (ib, _):
-            if stage == 'place':
-                facts, fields = place(ib, settings, now=now), PLACE_FIELDS
-            elif stage == 'check':
-                facts, fields = check(ib, settings), CHECK_FIELDS
-            else:
-                facts, fields = cancel(ib, settings), CANCEL_FIELDS
+            facts = run(stage, ib, settings, now)
     except PaperOnlyError as error:
         gateway.stop(error)
         return
+    except (TimeoutError, OSError) as error:
+        # Only the kind of failure is shown: IB's messages can carry the account id.
+        gateway.stop(
+            f'the Gateway did not answer ({type(error).__name__});'
+            ' run `moo check` to see what was sent'
+        )
+        return
     write_result(
-        'moo', stage, checked_facts(facts, allowed=fields, settings=settings), now=now
+        'moo',
+        stage,
+        checked_facts(facts, allowed=FIELDS[stage], settings=settings),
+        now=now,
     )
 
 

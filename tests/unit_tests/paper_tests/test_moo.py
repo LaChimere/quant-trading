@@ -18,7 +18,9 @@ PAPER = 'DU0000001'
 ENV = {'QT_IB_PORT': '4002', 'QT_IB_CLIENT_ID': '17', 'QT_IB_ACCOUNT': PAPER}
 SETTINGS = Settings('127.0.0.1', 4002, 17, PAPER)
 NOW = datetime(2026, 12, 11, 21, 30, tzinfo=UTC)
-REFERENCE = 'qt-paper-20261211T213000Z'
+REFERENCE = 'qt-paper-buy-20261211T213000Z'
+SELL_REFERENCE = 'qt-paper-sell-20261214T150000Z'
+LATER = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
 
 
 def must_not_ask(_question: str) -> str:
@@ -70,10 +72,14 @@ class FakeBroker:
         self.calls.append(f'reqCompletedOrders apiOnly={apiOnly}')
         return list(self.completed)
 
-    def positions(self, account: str) -> list[Any]:
-        """List the positions."""
+    def positions(self, _account: str = '') -> list[Any]:
+        """Return ib_async's cache, which is empty: nothing was fetched at startup."""
         self.calls.append('positions')
-        assert account == PAPER
+        return []
+
+    def reqPositions(self) -> list[Any]:  # noqa: N802 - ib_async's name
+        """Ask for the positions."""
+        self.calls.append('reqPositions')
         return list(self.held)
 
     def qualifyContracts(self, contract: Any) -> list[Any]:  # noqa: N802 - ib_async's name
@@ -87,7 +93,9 @@ class FakeBroker:
         self.placed.append((contract, order))
         placed = trade(order.orderRef, self.answer_status, self.answer_error)
         placed.order = order
-        if self.answer_status not in {'Cancelled', 'Inactive'}:
+        if self.answer_status in {'Cancelled', 'Inactive'}:
+            self.completed.append(placed)
+        else:
             self.open.append(placed)
         return placed
 
@@ -98,6 +106,7 @@ class FakeBroker:
             if listed.order is order and self.cancel_works:
                 listed.orderStatus.status = 'Cancelled'
                 self.open.remove(listed)
+                self.completed.append(listed)
 
     def sleep(self, seconds: float) -> None:
         """Do not really wait."""
@@ -109,12 +118,56 @@ def broker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeBroker:
     """Send results to a temporary folder and answer yes to every question."""
     monkeypatch.setattr(common, 'RESULTS', tmp_path)
     monkeypatch.setattr('builtins.input', answer_yes)
+    monkeypatch.setattr(gateway, 'attended', lambda: True)
     return FakeBroker()
 
 
 def stage_file(tmp_path: Path) -> Path:
     """Return the stage file's path."""
     return tmp_path / moo.STAGE_FILE
+
+
+def kept(tmp_path: Path) -> dict[str, Any]:
+    """Return what the stage file holds."""
+    return json.loads(stage_file(tmp_path).read_text())
+
+
+def spy(shares: float, account: str = PAPER) -> Any:
+    """Build a position in SPY."""
+    return SimpleNamespace(
+        account=account, contract=SimpleNamespace(symbol='SPY'), position=shares
+    )
+
+
+def fill(broker: FakeBroker, reference: str) -> None:
+    """Let the exchange fill an open order."""
+    (listed,) = [each for each in broker.open if each.order.orderRef == reference]
+    listed.orderStatus.status = 'Filled'
+    broker.open.remove(listed)
+    broker.completed.append(listed)
+
+
+def test_a_question_without_a_terminal_stops_the_stage(monkeypatch: pytest.MonkeyPatch):
+    """A pipe that answers yes is not the owner."""
+    monkeypatch.setattr(gateway, 'attended', lambda: False)
+    monkeypatch.setattr('builtins.input', answer_yes)
+
+    with pytest.raises(PaperOnlyError, match='needs a person at a terminal'):
+        gateway.confirm(SETTINGS, 'Send it?')
+
+
+def test_the_question_goes_to_the_error_stream(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Redirecting the output to a file must not write the four characters there."""
+    monkeypatch.setattr(gateway, 'attended', lambda: True)
+    monkeypatch.setattr('builtins.input', answer_yes)
+
+    gateway.confirm(SETTINGS, 'Send it?')
+
+    printed = capsys.readouterr()
+    assert printed.out == ''
+    assert printed.err == 'Paper account ending in 0001. Send it? [y/N] '
 
 
 # Confirmation.
@@ -173,49 +226,76 @@ def test_place_sends_one_share_of_spy_at_the_open_on_the_named_account(
         'MKT',
         'OPG',
     )
-    assert (order.account, order.orderRef) == (PAPER, REFERENCE)
+    assert (order.account, order.orderRef, order.transmit) == (PAPER, REFERENCE, True)
     assert facts == {
         'sent': True,
         'status': 'PreSubmitted',
         'error_code': None,
         'listed_open_after_sending': True,
     }
-    assert json.loads(stage_file(tmp_path).read_text()) == {'reference': REFERENCE}
+    assert kept(tmp_path) == {
+        'reference': REFERENCE,
+        'bought': False,
+        'sell_reference': None,
+    }
     assert (
-        common.checked_facts(facts, allowed=moo.PLACE_FIELDS, settings=SETTINGS)
-        == facts
+        common.checked_facts(facts, allowed=moo.SEND_FIELDS, settings=SETTINGS) == facts
     )
 
 
 def test_place_asks_before_it_sends_and_sends_nothing_on_a_no(
     broker: FakeBroker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """Nothing reaches the Gateway but the first listing of open orders."""
+    """Nothing reaches the Gateway but the listings of open orders and positions."""
     monkeypatch.setattr('builtins.input', answer_no)
 
     with pytest.raises(PaperOnlyError, match='not confirmed'):
         moo.place(broker, SETTINGS, now=NOW)
 
-    assert broker.calls == ['reqAllOpenOrders']
+    assert broker.calls == ['reqAllOpenOrders', 'reqPositions']
     assert broker.placed == []
     assert not stage_file(tmp_path).exists()
 
 
+@pytest.mark.parametrize(
+    ('held', 'told'),
+    [([], 'no'), ([spy(3)], 'yes'), ([spy(0)], 'no'), ([spy(3, 'DU0000002')], 'no')],
+)
+def test_the_question_says_when_the_account_already_holds_spy(
+    broker: FakeBroker, monkeypatch: pytest.MonkeyPatch, held: list[Any], told: str
+):
+    """The owner sees the position before agreeing; the cache is not what is read."""
+    broker.held = held
+    asked: list[str] = []
+
+    def ask(question: str) -> str:
+        asked.append(question)
+        return 'y'
+
+    monkeypatch.setattr(gateway, 'ask_at_terminal', ask)
+
+    moo.place(broker, SETTINGS, now=NOW)
+
+    (question,) = asked
+    assert ('already holds SPY' in question) is (told == 'yes')
+    assert 'positions' not in broker.calls
+
+
 def test_place_refuses_while_an_order_of_these_commands_is_open(broker: FakeBroker):
     """A rerun must not add a second share."""
-    broker.open = [trade('qt-paper-20261204T213000Z')]
+    broker.open = [trade('qt-paper-buy-20261204T213000Z')]
 
-    with pytest.raises(PaperOnlyError, match='still open; run `moo cancel` first'):
+    with pytest.raises(PaperOnlyError, match='is open; run `moo cancel` first'):
         moo.place(broker, SETTINGS, now=NOW)
 
     assert broker.placed == []
 
 
-def test_place_refuses_while_a_stage_file_is_left(broker: FakeBroker, tmp_path: Path):
+def test_place_refuses_while_an_earlier_stage_is_on_record(broker: FakeBroker):
     """An earlier order may have filled; the owner looks first."""
-    stage_file(tmp_path).write_text(json.dumps({'reference': 'qt-paper-old'}))
+    moo.write_stage(moo.Stage('qt-paper-buy-old'))
 
-    with pytest.raises(PaperOnlyError, match='still open'):
+    with pytest.raises(PaperOnlyError, match='an earlier `moo place` is on record'):
         moo.place(broker, SETTINGS, now=NOW)
     assert broker.placed == []
 
@@ -235,7 +315,7 @@ def test_the_reference_is_written_down_before_the_order_leaves(
     """A crash right after sending must not lose track of the order."""
 
     def crash(_contract: Any, _order: Any) -> Any:
-        assert json.loads(stage_file(tmp_path).read_text()) == {'reference': REFERENCE}
+        assert kept(tmp_path)['reference'] == REFERENCE
         raise KeyboardInterrupt
 
     monkeypatch.setattr(broker, 'placeOrder', crash)
@@ -281,7 +361,7 @@ def test_place_stops_if_ib_does_not_know_the_contract(broker: FakeBroker):
 # check.
 
 
-def test_check_finds_the_order_after_a_disconnect(broker: FakeBroker):
+def test_check_finds_the_order_after_a_disconnect(broker: FakeBroker, tmp_path: Path):
     """Still listed, with its status, and nothing held yet."""
     moo.place(broker, SETTINGS, now=NOW)
 
@@ -293,21 +373,24 @@ def test_check_finds_the_order_after_a_disconnect(broker: FakeBroker):
         'listed_completed': False,
         'completed_status': None,
         'holds_spy': False,
+        'share_recorded': False,
+        'sell_status': None,
     }
+    assert kept(tmp_path)['bought'] is False
     assert (
         common.checked_facts(facts, allowed=moo.CHECK_FIELDS, settings=SETTINGS)
         == facts
     )
 
 
-def test_check_reports_a_filled_order_and_the_position(broker: FakeBroker):
-    """After the open: no longer open, listed as completed, one share held."""
+def test_check_records_the_share_a_filled_order_bought(
+    broker: FakeBroker, tmp_path: Path
+):
+    """After the open: listed as completed, one share held, and the share on record."""
     moo.place(broker, SETTINGS, now=NOW)
-    broker.completed = [trade(REFERENCE, 'Filled'), trade('by hand', 'Cancelled')]
-    broker.open = []
-    broker.held = [
-        SimpleNamespace(contract=SimpleNamespace(symbol='SPY'), position=1.0)
-    ]
+    fill(broker, REFERENCE)
+    broker.completed.append(trade('by hand', 'Cancelled'))
+    broker.held = [spy(1)]
 
     facts = moo.check(broker, SETTINGS)
 
@@ -317,7 +400,28 @@ def test_check_reports_a_filled_order_and_the_position(broker: FakeBroker):
         'listed_completed': True,
         'completed_status': 'Filled',
         'holds_spy': True,
+        'share_recorded': True,
+        'sell_status': None,
     }
+    assert kept(tmp_path) == {
+        'reference': REFERENCE,
+        'bought': True,
+        'sell_reference': None,
+    }
+    assert 'reqPositions' in broker.calls
+    assert 'positions' not in broker.calls
+
+
+def test_a_fill_of_another_order_records_nothing(broker: FakeBroker, tmp_path: Path):
+    """Only the order on record counts."""
+    moo.place(broker, SETTINGS, now=NOW)
+    broker.completed = [
+        trade('qt-paper-buy-other', 'Filled'),
+        trade('by hand', 'Filled'),
+    ]
+
+    assert moo.check(broker, SETTINGS)['share_recorded'] is False
+    assert kept(tmp_path)['bought'] is False
 
 
 def test_check_reports_an_order_that_has_vanished(broker: FakeBroker):
@@ -332,7 +436,7 @@ def test_check_reports_an_order_that_has_vanished(broker: FakeBroker):
 
 def test_check_needs_an_order_that_place_sent(broker: FakeBroker):
     """Without a stage file there is nothing to look for."""
-    with pytest.raises(PaperOnlyError, match='no order was placed'):
+    with pytest.raises(PaperOnlyError, match='no order of `moo place` is on record'):
         moo.check(broker, SETTINGS)
 
 
@@ -349,8 +453,9 @@ def test_cancel_takes_the_order_back_and_forgets_the_stage(
 
     assert facts == {
         'open_orders': 1,
-        'status_after_cancel': 'Cancelled',
+        'cancelled': 1,
         'still_open_after_cancel': 0,
+        'share_recorded': False,
     }
     assert f'cancelOrder {REFERENCE}' in broker.calls
     assert not stage_file(tmp_path).exists()
@@ -369,7 +474,7 @@ def test_cancel_cleans_up_without_a_stage_file_and_leaves_other_orders(
 
     facts = moo.cancel(broker, SETTINGS)
 
-    assert facts['open_orders'] == 2
+    assert (facts['open_orders'], facts['cancelled']) == (2, 2)
     assert broker.open == [by_hand]
     assert [call for call in broker.calls if call.startswith('cancelOrder')] == [
         'cancelOrder qt-paper-a',
@@ -377,21 +482,36 @@ def test_cancel_cleans_up_without_a_stage_file_and_leaves_other_orders(
     ]
 
 
-def test_cancel_with_nothing_open_asks_nothing_and_forgets_a_stale_stage(
+def test_cancel_with_nothing_open_asks_nothing_and_forgets_an_unfilled_stage(
     broker: FakeBroker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """A filled order leaves a stage file; cancel clears it without a question."""
-    stage_file(tmp_path).write_text(json.dumps({'reference': REFERENCE}))
+    """A rejected or interrupted order leaves a stage file; cancel clears it without a question."""
+    moo.write_stage(moo.Stage(REFERENCE))
     monkeypatch.setattr('builtins.input', must_not_ask)
 
     facts = moo.cancel(broker, SETTINGS)
 
     assert facts == {
         'open_orders': 0,
-        'status_after_cancel': None,
+        'cancelled': 0,
         'still_open_after_cancel': 0,
+        'share_recorded': False,
     }
     assert not stage_file(tmp_path).exists()
+
+
+def test_cancel_keeps_the_record_of_a_bought_share(broker: FakeBroker, tmp_path: Path):
+    """Shares must not pile up: after a fill, cancel does not free the way for another buy."""
+    moo.place(broker, SETTINGS, now=NOW)
+    fill(broker, REFERENCE)
+
+    facts = moo.cancel(broker, SETTINGS)
+
+    assert facts['share_recorded'] is True
+    assert kept(tmp_path)['bought'] is True
+    with pytest.raises(PaperOnlyError, match='an earlier `moo place` is on record'):
+        moo.place(broker, SETTINGS, now=LATER)
+    assert len(broker.placed) == 1
 
 
 def test_cancel_that_does_not_take_keeps_the_stage(broker: FakeBroker, tmp_path: Path):
@@ -401,7 +521,7 @@ def test_cancel_that_does_not_take_keeps_the_stage(broker: FakeBroker, tmp_path:
 
     facts = moo.cancel(broker, SETTINGS)
 
-    assert facts['still_open_after_cancel'] == 1
+    assert (facts['cancelled'], facts['still_open_after_cancel']) == (0, 1)
     assert stage_file(tmp_path).exists()
 
 
@@ -415,6 +535,129 @@ def test_cancel_sends_nothing_on_a_no(
     with pytest.raises(PaperOnlyError, match='not confirmed'):
         moo.cancel(broker, SETTINGS)
     assert not [call for call in broker.calls if call.startswith('cancelOrder')]
+
+
+# sell.
+
+
+def bought(broker: FakeBroker) -> None:
+    """Place the order, let it fill and let check record the share."""
+    moo.place(broker, SETTINGS, now=NOW)
+    fill(broker, REFERENCE)
+    broker.held = [spy(1)]
+    moo.check(broker, SETTINGS)
+
+
+def test_sell_sells_the_one_recorded_share(broker: FakeBroker, tmp_path: Path):
+    """One sell, market, for the day, on the named account."""
+    bought(broker)
+
+    facts = moo.sell(broker, SETTINGS, now=LATER)
+
+    (_, (_, order)) = broker.placed
+    assert (order.action, order.totalQuantity, order.orderType, order.tif) == (
+        'SELL',
+        Decimal(1),
+        'MKT',
+        'DAY',
+    )
+    assert (order.account, order.orderRef) == (PAPER, SELL_REFERENCE)
+    assert facts['sent'] is True
+    assert kept(tmp_path) == {
+        'reference': REFERENCE,
+        'bought': True,
+        'sell_reference': SELL_REFERENCE,
+    }
+
+
+def test_nothing_is_sold_without_a_record(broker: FakeBroker):
+    """Whatever the account holds."""
+    broker.held = [spy(5)]
+
+    with pytest.raises(PaperOnlyError, match='no order of `moo place` is on record'):
+        moo.sell(broker, SETTINGS, now=LATER)
+    assert broker.placed == []
+
+
+def test_nothing_is_sold_before_a_fill_is_on_record(broker: FakeBroker):
+    """A resting buy is not a share."""
+    moo.place(broker, SETTINGS, now=NOW)
+
+    with pytest.raises(PaperOnlyError, match='no bought share is on record'):
+        moo.sell(broker, SETTINGS, now=LATER)
+    assert len(broker.placed) == 1
+
+
+def test_the_share_is_sold_only_once(broker: FakeBroker):
+    """A second sell would open a short position."""
+    bought(broker)
+    moo.sell(broker, SETTINGS, now=LATER)
+
+    with pytest.raises(PaperOnlyError, match='a sell was already sent'):
+        moo.sell(broker, SETTINGS, now=LATER)
+    assert len(broker.placed) == 2
+
+
+def test_sell_asks_first(
+    broker: FakeBroker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A no sends nothing and records no sell."""
+    bought(broker)
+    monkeypatch.setattr('builtins.input', answer_no)
+
+    with pytest.raises(PaperOnlyError, match='not confirmed'):
+        moo.sell(broker, SETTINGS, now=LATER)
+    assert len(broker.placed) == 1
+    assert kept(tmp_path)['sell_reference'] is None
+
+
+def test_check_after_the_sell_filled_forgets_the_stage(
+    broker: FakeBroker, tmp_path: Path
+):
+    """The round trip is over and place may run again."""
+    bought(broker)
+    moo.sell(broker, SETTINGS, now=LATER)
+    fill(broker, SELL_REFERENCE)
+    broker.held = []
+
+    facts = moo.check(broker, SETTINGS)
+
+    assert (facts['sell_status'], facts['share_recorded'], facts['holds_spy']) == (
+        'Filled',
+        False,
+        False,
+    )
+    assert not stage_file(tmp_path).exists()
+
+
+def test_a_cancelled_sell_leaves_the_share_on_record_to_sell_again(
+    broker: FakeBroker, tmp_path: Path
+):
+    """The share is still there, so the record is too, and a new sell may go."""
+    bought(broker)
+    moo.sell(broker, SETTINGS, now=LATER)
+
+    facts = moo.cancel(broker, SETTINGS)
+
+    assert (facts['cancelled'], facts['share_recorded']) == (1, True)
+    assert kept(tmp_path) == {
+        'reference': REFERENCE,
+        'bought': True,
+        'sell_reference': None,
+    }
+    moo.sell(broker, SETTINGS, now=LATER)
+    assert len(broker.placed) == 3
+
+
+def test_a_resting_sell_is_not_forgotten_by_check(broker: FakeBroker, tmp_path: Path):
+    """While the sell is open its reference stays."""
+    bought(broker)
+    moo.sell(broker, SETTINGS, now=LATER)
+
+    facts = moo.check(broker, SETTINGS)
+
+    assert facts['sell_status'] == 'PreSubmitted'
+    assert kept(tmp_path)['sell_reference'] == SELL_REFERENCE
 
 
 # The command.
@@ -461,6 +704,7 @@ def command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> type[FakeGateway
     monkeypatch.setattr(gateway, 'load_settings', lambda: settings_from(ENV))
     monkeypatch.setattr(common, 'RESULTS', tmp_path)
     monkeypatch.setattr('builtins.input', answer_yes)
+    monkeypatch.setattr(gateway, 'attended', lambda: True)
     FakeGateway.instances = []
     FakeGateway.managed = [PAPER]
     return FakeGateway
@@ -473,11 +717,12 @@ def test_the_place_stage_checks_the_account_before_it_lists_or_sends_anything(
     moo.main(['tests.paper_tests.moo', 'place'])
 
     (connection,) = command.instances
-    assert connection.calls[:7] == [
+    assert connection.calls[:8] == [
         'connect readonly=False fetch=0',
         'managedAccounts',
         'accountSummary',
         'reqAllOpenOrders',
+        'reqPositions',
         'qualifyContracts SPY',
         'placeOrder',
         'reqAllOpenOrders',
@@ -508,9 +753,9 @@ def test_a_gateway_that_manages_another_account_gets_no_order(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_check_stage_connects_read_only(command: type[FakeGateway], tmp_path: Path):
+def test_the_check_stage_connects_read_only(command: type[FakeGateway]):
     """Looking sends nothing."""
-    (tmp_path / moo.STAGE_FILE).write_text(json.dumps({'reference': REFERENCE}))
+    moo.write_stage(moo.Stage(REFERENCE))
 
     moo.main(['tests.paper_tests.moo', 'check'])
 
@@ -521,13 +766,38 @@ def test_the_check_stage_connects_read_only(command: type[FakeGateway], tmp_path
     )
 
 
-def test_an_unknown_stage_lists_the_three(capsys: pytest.CaptureFixture[str]):
+def test_an_unknown_stage_lists_the_four(capsys: pytest.CaptureFixture[str]):
     """Usage, and exit status 2."""
     with pytest.raises(SystemExit) as stopped:
-        moo.main(['tests.paper_tests.moo', 'sell'])
+        moo.main(['tests.paper_tests.moo', 'buy'])
 
     assert stopped.value.code == 2
     assert (
         capsys.readouterr().err.strip()
-        == 'usage: python -m tests.paper_tests.moo <cancel | check | place>'
+        == 'usage: python -m tests.paper_tests.moo <cancel | check | place | sell>'
     )
+
+
+@pytest.mark.parametrize(
+    'failure', [TimeoutError('no answer for DU0000001'), ConnectionError()]
+)
+def test_a_gateway_that_stops_answering_ends_the_stage_without_a_traceback(
+    command: type[FakeGateway],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: Exception,
+):
+    """Only the kind of failure is shown: IB's messages can carry the account id."""
+
+    def silent(_self: FakeGateway) -> list[Any]:
+        raise failure
+
+    monkeypatch.setattr(command, 'reqAllOpenOrders', silent)
+
+    with pytest.raises(SystemExit):
+        moo.main(['tests.paper_tests.moo', 'place'])
+
+    printed = capsys.readouterr()
+    assert printed.err.startswith('stopped: the Gateway did not answer')
+    assert PAPER not in printed.out + printed.err
+    assert command.instances[0].calls[-1] == 'disconnect'

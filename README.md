@@ -88,15 +88,18 @@ date: how the answers change is what matters most.
 ### The first order test
 
 `moo` sends **one share of SPY** to the paper account as a market-on-open order and
-checks whether it survives a disconnect. For `place` and `cancel`, turn the Gateway's
-Read-Only API setting **off**; they ask for a yes before anything is sent, showing
-the last four characters of the account id.
+checks whether it survives a disconnect. Turn the Gateway's Read-Only API setting
+**off** for `place`, `cancel` and `sell`. Each asks for a yes before anything is sent,
+showing the last four characters of the account id, and only at a terminal.
 
 1. After the close, or on a weekend:
 
 ```bash
 uv run --locked python -m tests.paper_tests.moo place
 ```
+
+   The order was accepted if `listed_open_after_sending` is true, whatever `status`
+   says. Note `status` and `error_code` too.
 
 2. Then, one at a time: disconnect and reconnect; restart the Gateway; log out and in
    again. After each:
@@ -105,12 +108,25 @@ uv run --locked python -m tests.paper_tests.moo place
 uv run --locked python -m tests.paper_tests.moo check
 ```
 
-3. To take the order back before the open:
+   If `check` stops because the Gateway did not answer, turn Read-Only API off and
+   run it again; tell me that this happened.
+
+3. Either take the order back before the open:
 
 ```bash
 uv run --locked python -m tests.paper_tests.moo cancel
 ```
 
-If you let it fill instead, run `check` again after the open. The share then stays in
-the paper account; close it by hand when you like. `place` refuses to send a second
-order while the first is open or its record is left, and `cancel` clears both.
+   or let it fill. Then run `check` after the open, on the same day: it records the
+   bought share. During trading hours sell it, and run `check` once more:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo sell
+```
+
+`place` sends nothing while an order of these commands is open or an earlier one is
+on record. After a stage that crashed or was interrupted, run `check`, then `cancel`.
+If `cancel` reports `still_open_after_cancel` above zero, cancel the order in TWS or
+the Client Portal of the paper account. `sell` only ever sells the one share that
+`check` recorded; a share that was not recorded stays in the paper account for you to
+close by hand.
