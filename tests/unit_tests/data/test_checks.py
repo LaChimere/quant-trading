@@ -13,6 +13,7 @@ from quant_trading.data.checks import (
     Download,
     Evidence,
     Rule,
+    Verdict,
     Yahoo,
     check_download,
 )
@@ -240,6 +241,37 @@ def test_an_empty_series_fails_without_further_checks():
     assert all(f.rule is Rule.BASIC for f in outcome.failures)
 
 
+def test_days_out_of_order_or_repeated_fail():
+    """A set of days would hide both."""
+    market = Market()
+    download = market.download()
+    swapped = pl.concat(
+        [
+            download.trades.slice(1, 1),
+            download.trades.slice(0, 1),
+            download.trades.slice(2),
+        ]
+    )
+    doubled = pl.concat([download.trades.slice(0, 5), download.trades.slice(4)])
+
+    for broken in (swapped, doubled):
+        outcome = check(Download(broken, download.adjusted), market)
+        assert 'the days are not in increasing order' in messages(outcome)
+
+
+def test_a_close_of_zero_fails():
+    """Nothing divides by it."""
+    market = Market()
+    download = replace_close(market.download(), Series.TRADES, 119, '0')
+
+    outcome = check(
+        download, market, previous=market.download(100), yahoo=market.yahoo()
+    )
+
+    assert 'a close is missing or not above zero' in messages(outcome)
+    assert outcome.verdict is Verdict.STOP
+
+
 # Rule 2.
 
 
@@ -296,7 +328,43 @@ def test_a_new_dividend_rescales_adjusted_last_and_is_explained_by_its_step():
 
     assert outcome.failures == ()
     assert outcome.needs_owner == ()
+    assert outcome.verdict is Verdict.PROCEED
     assert [step.day for step in outcome.dividend_steps] == [market.days[110]]
+    assert outcome.adjusted_factor is not None
+    assert round(outcome.adjusted_factor, 6) == 0.996
+
+
+def test_a_new_dividend_that_yfinance_does_not_confirm_waits_for_the_owner():
+    """A history scaled down before some day looks exactly like a dividend on that day."""
+    market = Market()
+    previous = market.download(100)
+    market.dividends = {market.days[110]: Decimal('0.004')}
+
+    silent = check(market.download(), market, previous=previous)
+    denied = check(
+        market.download(),
+        market,
+        previous=previous,
+        yahoo=market.yahoo(dividend_days=frozenset()),
+    )
+
+    assert silent.failures == ()
+    assert [(f.rule, f.day) for f in silent.needs_owner] == [
+        (Rule.DIVIDEND_STEP, market.days[110])
+    ]
+    assert silent.verdict is Verdict.ASK_OWNER
+    assert denied.verdict is Verdict.STOP
+
+
+def test_an_old_dividend_needs_no_confirmation():
+    """Steps from before the last snapshot were compared with it."""
+    market = Market()
+    market.dividends = {market.days[30]: Decimal('0.004')}
+
+    outcome = check(market.download(), market, previous=market.download(100))
+
+    assert outcome.needs_owner == ()
+    assert outcome.verdict is Verdict.PROCEED
 
 
 def test_adjusted_last_rescaled_beyond_what_the_dividend_explains_fails():
@@ -579,6 +647,32 @@ def test_a_close_that_differs_from_yfinance_fails():
     )
 
 
+@pytest.mark.parametrize('bad', ['NaN', '0', '-5', 'Infinity'])
+def test_a_yfinance_close_that_is_not_a_positive_number_fails(bad: str):
+    """NaN compares false with everything and must not slip through."""
+    market = Market()
+    closes = dict(market.yahoo().closes)
+    closes[market.days[-1]] = Decimal(bad)
+
+    outcome = check(market.download(), market, yahoo=market.yahoo(closes=closes))
+
+    assert [(f.rule, f.day) for f in outcome.failures] == [
+        (Rule.YFINANCE, market.days[-1])
+    ]
+
+
+def test_a_yfinance_split_factor_of_zero_fails_and_does_not_crash():
+    """A broken answer is a difference, not an exception."""
+    market = Market()
+    yahoo = market.yahoo(split_factors={market.days[105]: Decimal(0)})
+
+    outcome = check(
+        market.download(), market, previous=market.download(100), yahoo=yahoo
+    )
+
+    assert any('yfinance reports splits of' in m for m in messages(outcome))
+
+
 def test_dividend_dates_must_agree_with_yfinance():
     """One that only yfinance has, and one that only the download has."""
     market = Market()
@@ -619,6 +713,7 @@ def test_every_failure_is_reported_together():
     [
         {'largest_daily_move': Decimal(0)},
         {'largest_daily_move': 0.25},
+        {'largest_daily_move': Decimal(1)},
         {'rescale_tolerance': Decimal(1)},
         {'rescale_tolerance': Decimal(0)},
         {'smallest_overlap': 0},

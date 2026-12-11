@@ -7,6 +7,7 @@ are computed as floats with polars; the tolerances are many orders wider than
 float error. The stored prices stay exact decimals.
 """
 
+import itertools
 import math
 from dataclasses import dataclass
 from decimal import Decimal
@@ -31,6 +32,16 @@ class Rule(StrEnum):
     LAST_SNAPSHOT = 'last_snapshot'
     DIVIDEND_STEP = 'dividend_step'
     YFINANCE = 'yfinance'
+
+
+class Verdict(StrEnum):
+    """What the run does with a checked download."""
+
+    STOP = 'stop'
+    """There is a failure."""
+    ASK_OWNER = 'ask_owner'
+    """No failure, but the owner must confirm something in the report before approving."""
+    PROCEED = 'proceed'
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +122,7 @@ class Rescale:
 
 @dataclass(frozen=True, slots=True)
 class CheckOutcome:
-    """Everything the checks found. The run stops if there is any failure."""
+    """Everything the checks found. `verdict` says what the run does with it."""
 
     failures: tuple[Finding, ...]
     warnings: tuple[Finding, ...]
@@ -121,11 +132,21 @@ class CheckOutcome:
     """What the owner must confirm in the report before approving."""
     compared_days: int
     """Common days compared with the last snapshot; zero without one."""
+    adjusted_factor: float | None = None
+    """What ADJUSTED_LAST's history was multiplied by since the last snapshot, if compared."""
+
+    @property
+    def verdict(self) -> Verdict:
+        """Return the one thing the run does next."""
+        if self.failures:
+            return Verdict.STOP
+        return Verdict.ASK_OWNER if self.needs_owner else Verdict.PROCEED
 
 
 def _same(one: float, other: float, tolerance: float) -> bool:
     """Tell whether two positive ratios differ by the tolerance's share or less."""
-    return abs(one / other - 1) <= tolerance
+    usable = math.isfinite(one) and math.isfinite(other) and one > 0 and other > 0
+    return usable and abs(one / other - 1) <= tolerance
 
 
 def _days(frame: pl.DataFrame) -> list[date]:
@@ -172,6 +193,10 @@ def _basic(
         (Series.ADJUSTED_LAST, new.adjusted),
     ):
         days = _days(frame)
+        if any(not earlier < later for earlier, later in itertools.pairwise(days)):
+            found.fail(Rule.BASIC, series, None, 'the days are not in increasing order')
+        if frame.filter(pl.col('close').is_null() | (pl.col('close') <= 0)).height:
+            found.fail(Rule.BASIC, series, None, 'a close is missing or not above zero')
         if not days or days[-1] != evaluation_day:
             last = days[-1] if days else None
             found.fail(
@@ -238,7 +263,8 @@ def _steps(found: _Findings, new: Download, limits: CheckLimits) -> list[Dividen
                 Rule.DIVIDEND_STEP,
                 None,
                 day,
-                f'the ratio of ADJUSTED_LAST to TRADES fell by {-change:.6%}',
+                f'the ratio of ADJUSTED_LAST to TRADES fell by {-change:.6%}, beyond the '
+                f'tolerance of {tolerance:.6%}',
             )
             continue
         implied = change / (1 + change)
@@ -274,9 +300,12 @@ def _compare(
     old_days = _days(old)
     old_last = old_days[-1]
     new_days = _days(new)
-    gone = [
-        day for day in old_days[:-1] if day >= new_days[0] and day not in set(new_days)
-    ]
+    present = set(new_days)
+    gone = [day for day in old_days[:-1] if day >= new_days[0] and day not in present]
+    if len(gone) > _SHOWN:
+        found.fail(
+            Rule.LAST_SNAPSHOT, series, None, f'{len(gone) - _SHOWN} more bars are gone'
+        )
     for day in gone[:_SHOWN]:
         found.fail(
             Rule.LAST_SNAPSHOT,
@@ -320,7 +349,8 @@ def _compare(
             Rule.LAST_SNAPSHOT,
             series,
             day,
-            f"the close is {ratio:.8f} times the last snapshot's; the other days are {factor:.8f} times",
+            f"the close is {ratio:.8f} times the last snapshot's; the other days are "
+            f'{factor:.8f} times, and the tolerance is {tolerance:.8f}',
         )
     if len(off) > _SHOWN:
         found.fail(
@@ -331,7 +361,8 @@ def _compare(
             Rule.LAST_SNAPSHOT,
             series,
             old_last,
-            'the last bar of the last snapshot has changed; it may not have been final',
+            f'the last bar of the last snapshot changed by a factor of '
+            f'{last_pair[0][1] / last_pair[0][2]:.8f} where the history changed by {factor:.8f}',
         )
     return _Compared(factor, rest.height, old_last)
 
@@ -368,14 +399,15 @@ def _against_yahoo(
     shown = 0
     for day in common:
         theirs = float(yahoo.closes[day])
-        if theirs <= 0 or abs(theirs / closes[day] - 1) > limit:
+        if not _same(theirs, closes[day], limit):
             shown += 1
             if shown <= _SHOWN:
                 found.fail(
                     Rule.YFINANCE,
                     Series.TRADES,
                     day,
-                    f'yfinance has {theirs:.6f} where TRADES has {closes[day]:.6f}',
+                    f'yfinance has {theirs:.6f} where TRADES has {closes[day]:.6f}; the '
+                    f'tolerance is {limit:.4%}',
                 )
     if shown > _SHOWN:
         found.fail(
@@ -396,8 +428,12 @@ def _against_yahoo(
 
 def _check_limits(limits: CheckLimits) -> None:
     """Refuse limits that are not usable amounts."""
-    require_amount('largest_daily_move', limits.largest_daily_move, above_zero=True)
-    for name in ('rescale_tolerance', 'largest_dividend_yield', 'price_tolerance'):
+    for name in (
+        'largest_daily_move',
+        'rescale_tolerance',
+        'largest_dividend_yield',
+        'price_tolerance',
+    ):
         require_amount(name, getattr(limits, name), above_zero=True, below=_ONE)
     require_shares('smallest_overlap', limits.smallest_overlap, minimum=1)
 
@@ -510,15 +546,17 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
     if trades is not None and adjusted is not None:
         rescale = _split(found, trades, usable, evidence, tolerance)
         _adjusted_explained(found, trades, adjusted, steps, tolerance)
+    since = trades.old_last if trades is not None else None
     for step in steps:
-        if step.day == evaluation_day and (
-            usable is None or step.day not in usable.dividend_days
-        ):
+        new_step = step.day == evaluation_day or (
+            since is not None and step.day > since
+        )
+        if new_step and (usable is None or step.day not in usable.dividend_days):
             found.ask(
                 Rule.DIVIDEND_STEP,
                 None,
                 step.day,
-                f'a dividend step of {step.implied_yield:.4%} on the evaluation day, '
+                f'a new dividend step of {step.implied_yield:.4%} on {step.day}, '
                 'which yfinance does not confirm',
             )
     return CheckOutcome(
@@ -528,4 +566,5 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
         rescale=rescale,
         needs_owner=tuple(found.needs_owner),
         compared_days=trades.days if trades is not None else 0,
+        adjusted_factor=adjusted.factor if adjusted is not None else None,
     )
