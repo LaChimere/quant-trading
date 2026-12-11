@@ -68,8 +68,8 @@ local worktree.
 - Agent instructions live in this file. Do not add `CLAUDE.md`.
 - Research notes, experiment scripts and raw data stay out of the repository.
   Tests that need the owner's paper login are not experiments: they are kept and
-  rerun, and live in `tests/paper_tests/`. They are skipped unless asked for,
-  never run in CI, carry no account information, read account ids and keys only
+  rerun, and live in `tests/paper_tests/`. They are commands that
+  the owner runs (design section 9.1), are never collected by pytest or run in CI, carry no account information, read account ids and keys only
   from environment variables or git-ignored local configuration, and write their
   output to a git-ignored directory.
 - Source code is grouped into packages under `src/quant_trading/` by what it is
