@@ -61,11 +61,63 @@ def test_an_execution_id_of_another_shape_is_refused(bad: str):
 
 
 def test_the_same_execution_from_two_sources_counts_once():
-    """The API today and the Flex query tomorrow."""
+    """The API today and the Flex query tomorrow; which copy is kept follows a rule."""
     from_api, from_flex = fill('a.01'), fill('a.01', origin='flex')
 
     assert merge_fills([from_api, from_flex]) == [from_api]
-    assert merge_fills([from_flex, from_api]) == [from_flex]
+    assert merge_fills([from_flex, from_api]) == [from_api]
+
+
+def test_leading_zeros_do_not_make_a_new_revision():
+    """`.01` and `.1` are one revision, whichever comes first."""
+    padded, bare = fill('a.01'), fill('a.1')
+
+    assert merge_fills([padded, bare]) == [padded]
+    assert merge_fills([bare, padded]) == [padded]
+    with pytest.raises(
+        FillConflictError, match='one revision with different contents'
+    ) as conflict:
+        merge_fills([padded, fill('a.1', price=Decimal(1))])
+    assert conflict.value.execution_ids == ('a.01', 'a.1')
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [' a.1', 'a .1', 'a\t.1', 'a\x00.1', 'a\n.1', 'a.' + '9' * 10, 'a.' + '9' * 5000],
+)
+def test_an_execution_id_with_spaces_or_an_endless_number_is_refused(bad: str):
+    """With the merge's own error, which names the id."""
+    with pytest.raises(FillConflictError) as conflict:
+        merge_fills([fill(bad)])
+    assert conflict.value.execution_ids == (bad,)
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'quantity': 4.0},
+        {'quantity': 0},
+        {'quantity': True},
+        {'price': 512.34},
+        {'price': Decimal('NaN')},
+        {'at': NOW.replace(tzinfo=None)},
+        {'at': '2026-06-15'},
+        {'contract_id': '756733'},
+        {'client_order_id': None},
+    ],
+)
+def test_a_fill_read_from_ib_must_have_usable_values(changes: dict[str, Any]):
+    """Fills from the API have not passed the ledger's checks yet."""
+    with pytest.raises(TypeError, match='not a usable fill'):
+        merge_fills([fill('a.01'), fill('b.01', **changes)])
+
+
+def test_a_conflict_names_the_executions_involved():
+    """The owner-resolution event needs the evidence."""
+    with pytest.raises(FillConflictError) as conflict:
+        merge_fills([fill('a.01'), fill('b.01'), fill('a.02', quantity=5)])
+
+    assert conflict.value.execution_ids == ('a.01', 'a.02')
 
 
 def test_a_correction_replaces_the_execution_it_corrects():
