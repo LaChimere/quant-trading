@@ -204,11 +204,11 @@ An approval is valid for one named session and only until its submit cutoff. The
 
   A rescale of `ADJUSTED_LAST` must be explained by that split or by a new dividend step. The snapshot comparison skips bars that may not have been final when the previous snapshot was taken.
 - **yfinance** runs with `auto_adjust=False` and `repair=False`. Its defaults return dividend-adjusted or repaired closes (research note 12). By default it does not retry or back off on HTTP 429, so failed requests are expected. The owner accepts that automated use conflicts with Yahoo's terms for this low-volume check (D8).
-- **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6).
+- **Calendar.** An exchange calendar library defines rebalance days, sessions, holidays and early closes (research note 12). Weekly evaluation uses the week's last trading day. A run after the cutoff prepares no batch (O6). The library is `exchange-calendars`, used for scheduling, backtests and tests. Before orders are written, the run also checks the fill session against the trading hours IB reports; if the two disagree, no order is sent and the owner looks (owner, 2026-12-11). A static calendar cannot know a closure announced after its release, and IB's hours alone cannot serve a backtest.
 
   Where the text above is silent, the code does the following. The owner has not confirmed these readings:
-  1. **Library.** `exchange-calendars`, pinned to one release, with its `XNYS` calendar, as research note 12 proposed. It brings pandas and numpy (about 70 MB installed) and has no type information, so the repository carries a stub for the calls used. Its calendar covers twenty years back and one year ahead of today.
-  2. **Late closures.** A closure announced after the pinned release is unknown to the program until the pin is raised; the tests name two past special closures but cannot detect a new one. Nothing yet compares the fill session with IB's trading hours.
+  1. **Calendar details.** The library is pinned to one release and its `XNYS` calendar is used. It brings pandas and numpy (about 70 MB installed) and has no type information, so the repository carries a stub for the calls used. Its calendar covers twenty years back and one year ahead of today. The tests name two past special closures; they cannot detect a new one.
+  2. **The check against IB.** It is not built yet. What is compared (the session's date, its open, an early close) and where IB's hours are read from are decided when the IB reads are built and tested (section 9).
   3. **Week.** A week runs Monday to Sunday, so its last trading day is the last session before the next Monday.
   4. **Boundaries.** The window opens at the moment of the evaluation day's close. At the moment of the cutoff, the cutoff has passed.
   5. **Cutoff.** The cutoff is the fill session's open less a configured lead; a lead of two minutes gives 09:28 ET for a 09:30 open. The lead's value is not chosen yet (section 9). A lead that puts the cutoff at or before the evaluation day's close is an error.
@@ -327,6 +327,7 @@ These need a brokerage login, so the owner runs them.
 | With the bypass setting off, an order beyond the precautionary settings is rejected or held `Inactive`, and appears in ib_async's raw open-order list | Sections 4.1 and 4.2 | First paper run |
 | The kill-switch tool cancels with the same client id after the node exits, after a Gateway restart and after a new login | Section 4.4 | First paper run |
 | When the evaluation day's bar is final, and what a download before the next open returns | Earliest run time; section 4.6 | First paper run |
+| The trading hours IB reports for an ETF around a holiday and an early close, and how many days ahead they reach | The calendar check (section 4.6) | First paper run |
 | The date `ADJUSTED_LAST` is anchored to, and how both series change on a later download | Snapshots | First paper run |
 | The free market-data feed is enough for daily history; the paper login needs 2FA or not | Data subscription; paper operation | First paper run |
 | MOO submit and cancel cutoffs. Paper accounts do not run real auctions, so this needs IBKR support or a small live order (research note 18) | The cutoff (4.3); kill switch limits | Refined after the first live order |
