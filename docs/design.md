@@ -360,6 +360,19 @@ These need a brokerage login, so the owner runs them.
 | An open auction order across a split; the same tests for MOC, LOO and LOC | Section 4.2; D9 | When first needed |
 | Earliest SPY daily bar; 30 years in one request | Backtest depth; download pacing | Strategy research |
 
+### 9.1 How the paper tests run
+
+This is the design for `tests/paper_tests/`, written before they are built. The owner decided on 2026-12-11 that these tests live in the repository as a class of their own, are skipped by default, never run in CI, read account ids and keys only from the environment or local configuration, and write their output to a git-ignored directory. The rest below is not confirmed by the owner.
+
+- **Who runs them.** The owner, logged in to the paper account's IB Gateway. The agent never connects.
+- **Switches.** Without `QT_PAPER_TESTS=1` every paper test is skipped. A test that places or cancels an order also needs `QT_PAPER_ORDERS=1`, so that reading can be tried before anything is sent.
+- **Connection.** Host, port, client id and account id come from `QT_IB_HOST`, `QT_IB_PORT`, `QT_IB_CLIENT_ID` and `QT_IB_ACCOUNT`; the Flex token and query id from `QT_FLEX_TOKEN` and `QT_FLEX_QUERY_ID`. Nothing has a default except the host, so a test cannot reach a Gateway by accident.
+- **Paper only.** Before any other request a test checks that the account id given is one the Gateway manages and that every account the Gateway manages is a paper account. IBKR's paper account ids begin with `D` (c, to be confirmed by the first run); any other id ends the run. A test never places an order on an account that fails this, whatever the switches say.
+- **Orders.** An order test sends one share of SPY, tagged with an order reference that starts with `qt-paper-`, and says in its output which order it left resting and how to cancel it. It never sells what it did not buy.
+- **Stages.** Some rows of the table need the owner to act between two steps: disconnect, restart the Gateway, log out, or wait days for the Flex query. Such a test is run once per stage; it keeps what it needs between stages in a file under the output directory and tells the owner what to do next.
+- **Output.** Each test writes one JSON file of what it observed to `paper_results/`, which git ignores. Account ids are replaced by a placeholder before anything is written or printed. The owner tells the agent the outcome in words or shares a file; only the conclusion goes into this section, never the file.
+- **Order of work.** Read-only tests first: the connection and the account check; both daily series for SPY with their decimals, their last bar and their anchor; the trading hours IB reports. Then the tests with orders: a market-on-open order is accepted; it survives the disconnect, the restart and the logout; its fill is read back through the API and the Flex query; an order beyond the precautionary settings is held or rejected; a cancel with the same client id works after a restart. The rows that need the Nautilus node come with the node.
+
 ## 10. Known and accepted risks
 
 - **Survivorship bias.** IB has no delisted ETFs ([R3]).
