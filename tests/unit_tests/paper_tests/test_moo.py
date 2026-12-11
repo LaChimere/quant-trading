@@ -876,6 +876,54 @@ def test_a_question_needs_both_the_keyboard_and_the_screen(
     assert gateway.attended() is False
 
 
+def test_a_fill_outweighs_a_cancel_shown_for_the_same_order(
+    broker: FakeBroker, tmp_path: Path
+):
+    """IB may show an order twice; a share that was bought must be recorded."""
+    moo.place(broker, SETTINGS, now=NOW)
+    broker.open = []
+    broker.completed = [trade(REFERENCE, 'Cancelled'), trade(REFERENCE, 'Filled')]
+    broker.held = [spy(1)]
+
+    assert moo.cancel(broker, SETTINGS)['share_recorded'] is True
+    assert kept(tmp_path)['bought'] is True
+
+
+def test_a_cancel_made_through_the_api_counts_as_cancelled(
+    broker: FakeBroker, tmp_path: Path
+):
+    """IB's status for it is ApiCancelled."""
+    moo.place(broker, SETTINGS, now=NOW)
+    broker.open = []
+    broker.completed = [trade(REFERENCE, 'ApiCancelled')]
+    broker.held = [spy(5)]
+
+    moo.cancel(broker, SETTINGS)
+
+    assert not stage_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize('stage', ['place', 'sell'])
+def test_nothing_is_recorded_if_the_contract_lookup_fails(
+    broker: FakeBroker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stage: str
+):
+    """The record is written only when the order is about to leave."""
+    if stage == 'sell':
+        bought(broker)
+    before = stage_file(tmp_path).read_text() if stage == 'sell' else None
+
+    def silent(_contract: Any) -> list[Any]:
+        raise TimeoutError
+
+    monkeypatch.setattr(broker, 'qualifyContracts', silent)
+
+    with pytest.raises(TimeoutError):
+        moo.run(stage, broker, SETTINGS, LATER)
+
+    after = stage_file(tmp_path).read_text() if stage_file(tmp_path).exists() else None
+    assert after == before
+
+
 # The command.
 
 
@@ -1014,7 +1062,7 @@ def test_a_gateway_that_stops_answering_ends_the_stage_without_a_traceback(
         moo.main(['tests.paper_tests.moo', 'place'])
 
     printed = capsys.readouterr()
-    assert printed.err.startswith('stopped: the Gateway did not answer')
+    assert printed.err.startswith('stopped: the stage did not finish')
     assert PAPER not in printed.out + printed.err
     assert command.instances[0].calls[-1] == 'disconnect'
 

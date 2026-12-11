@@ -125,16 +125,20 @@ uv run --locked python -m tests.paper_tests.moo sell
 ```
 
 `place` sends nothing while an order of these commands is open or an earlier one is
-on record. `sell` only ever sells the one share that `check` recorded, once, and only
+on record. `sell` only ever sells the one recorded share, once, and only
 while the account holds SPY.
+
+Do not trade SPY by hand in the paper account between `place` and the end of the
+round trip: the commands cannot tell your shares from theirs.
 
 If something goes wrong:
 
 - A stage crashed or was interrupted: run `check`. It shows what was sent.
 - `cancel` reports `still_open_after_cancel` above zero: cancel the order in TWS or
   the Client Portal of the paper account.
-- `cancel` reports `stage_kept` true with nothing open: the commands cannot tell
-  whether their share is still in the account. This happens when IB no longer lists
-  an order and the account holds SPY. Look at the paper account, close the share by
+- `sell` refuses although the share is there, or `cancel` reports `stage_kept` true
+  and `share_recorded` false with nothing open: the commands cannot tell whether
+  their share is still in the account, for example because IB no longer lists an
+  order while the account holds SPY. Look at the paper account, close the share by
   hand if it is there, then delete `paper_results/moo-stage.json`.
 - A stage says the stage file cannot be read: the same, look and then delete it.

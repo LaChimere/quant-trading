@@ -174,14 +174,21 @@ def reference_at(now: datetime, side: str) -> str:
     return f'{REFERENCE_PREFIX}{side}-{now.strftime("%Y%m%dT%H%M%SZ")}'
 
 
-def send(ib: Any, settings: common.Settings, order: Any) -> dict[str, Fact]:
-    """Send one order for SPY and report IB's first answer."""
+def spy_contract(ib: Any) -> Any:
+    """Return SPY as IB knows it, or stop."""
     from ib_async import Stock
 
     (contract,) = ib.qualifyContracts(Stock('SPY', 'SMART', 'USD'))
     if contract is None:
         message = 'IB did not recognise the SPY contract'
         raise PaperOnlyError(message)
+    return contract
+
+
+def send(
+    ib: Any, settings: common.Settings, contract: Any, order: Any
+) -> dict[str, Fact]:
+    """Send one order for SPY and report IB's first answer."""
     order.account = settings.account
     trade = ib.placeOrder(contract, order)
     settle(ib, trade)
@@ -217,9 +224,10 @@ def place(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fac
         tif='OPG',
         orderRef=reference,
     )
+    contract = spy_contract(ib)
     # The reference is written down before the order leaves, so a crash cannot lose it.
     write_stage(Stage(reference))
-    return send(ib, settings, order)
+    return send(ib, settings, contract, order)
 
 
 def sell(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact]:
@@ -231,7 +239,10 @@ def sell(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact
         message = 'no bought share is on record; run `moo check` after the open'
         raise PaperOnlyError(message)
     if stage.sell_reference is not None or ours(ib.reqAllOpenOrders()):
-        message = 'a sell was already sent or an order is open; run `moo check`'
+        message = (
+            'a sell was already sent or an order is open; run `moo check`,'
+            ' and see the README if it shows no sell'
+        )
         raise PaperOnlyError(message)
     if spy_shares(ib, settings) < 1:
         message = 'the account holds no share of SPY to sell; run `moo cancel`'
@@ -245,9 +256,10 @@ def sell(ib: Any, settings: common.Settings, *, now: datetime) -> dict[str, Fact
         tif='DAY',
         orderRef=reference,
     )
+    contract = spy_contract(ib)
     stage.sell_reference = reference
     write_stage(stage)
-    return send(ib, settings, order)
+    return send(ib, settings, contract, order)
 
 
 def update(
@@ -381,7 +393,7 @@ def main(argv: list[str]) -> None:
     except (TimeoutError, OSError) as error:
         # Only the kind of failure is shown: IB's messages can carry the account id.
         gateway.stop(
-            f'the Gateway did not answer ({type(error).__name__});'
+            f'the stage did not finish ({type(error).__name__});'
             ' run `moo check` to see what was sent'
         )
         return
