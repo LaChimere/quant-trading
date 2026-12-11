@@ -241,6 +241,47 @@ An approval is valid for one named session and only until its submit cutoff. The
   8. **Monthly.** No monthly evaluation day is defined; the code has daily (every session, also used by a manual run) and weekly only.
 - **Cash.** Buys are sized at the evaluation close and fill later, so a cash buffer is kept. A Nautilus prototype used 0.5% without measuring the need (a, `research/prototypes/04-backtest-engines/nautilus/toy_nautilus.py`).
 
+### 4.7 The run command
+
+This is the design for the command that joins the modules into one rebalance, written before it is built. Sections 4 to 4.6 say what a run must do; this section says how the program is put together to do it. The owner has not confirmed it. A review traced five runs through it against the code (a normal week, a week without orders, a run after the cutoff, a crash after the orders were planned, and the later settling run) and the text below is the second version (c, design review of 2026-12-11).
+
+- **Command.** The owner starts `python -m quant_trading run --config <file>` (D12). `--manual-target <contract id>=<shares>` replaces the rule's target (O7); such a run takes every session as an evaluation day. The commands of sections 4.1 and 4.4 (`kill`, `clear`, `cancel`, `resolve`, `adjust`) get their own design when they are built.
+- **Four ports.** The run reaches the outside only through four interfaces, so that a test can replace each:
+  - `Broker`, over ib_async: connect and disconnect, with the one client id; the accounts the Gateway manages; positions, cash and net value; the raw list of open orders; completed orders with their status, filled quantity and `permId`; today's executions; both daily series of an instrument; the trading hours of a session; the Flex report with its trades, its period, its time of generation and whether it carries Order Reference.
+  - `Submitter`, over the Nautilus node: start for one batch with the client id, the prices from the snapshot, the per-order limit of section 4.2 and a way to read the kill switch; submit one order and report whether it was acknowledged, denied or left unknown; stop.
+  - `Yahoo`: closes, dividend dates and splits of an instrument, or no answer.
+  - `Clock`: the time.
+
+  The real ones are built only by `quant_trading.__main__`. Simulated ones live with the tests; a test starts the same run through a small command of its own under `tests/` that hands them over. No flag, environment variable or configuration value selects them, and a repository test keeps `src` from importing `tests`.
+- **Who orders the sending.** The run, not the `Submitter`, sends the sells first, waits for each acknowledgment, checks the cutoff and the kill switch before each order, and stops at the first order that is not acknowledged (section 4.5). The simulated end-to-end tests therefore exercise these rules.
+- **Steps.** The letters are those of the rebalance diagram.
+
+  | Step | What the run does | Built from |
+  |---|---|---|
+  | a | Takes the run lock and opens the ledger. Connects and checks that the Gateway manages exactly the configured account. Recovers every unfinished order from the broker's evidence and the merged fills; stops the prepared and approved batches of ended runs. | `run.lock`, `ledger.store`, `orders.recovery`, `orders.fills` |
+  | | If an order is still unfinished, stops here: it rests at IB or needs the owner. Otherwise reconciles positions and cash, closes the batches that are finished, and stops on an open difference. Then, and only then, stops if the kill switch is set. | `ledger.reconcile`, `ledger.store` |
+  | | Finds the rebalance; if its cutoff has passed, the run ends here, having settled what there was. | `run.schedule` |
+  | b | Downloads both series and asks yfinance. Runs the data checks. On a failure, writes a run report and stops, storing nothing. If the checks ask for the owner, asks now, each question named; a no stops the run. Only then stores the snapshots. | `data.checks`, `data.snapshots` |
+  | c | Reads positions, open orders, cash and net value. Computes the signal, the capital and the targets. | `strategy.signals`, `strategy.targets` |
+  | d | Computes the orders and applies the pre-trade checks. Stores the batch as prepared, or as `no_orders`, with its targets, orders, snapshots and the configuration's version. | `orders.planning`, `ledger.store` |
+  | e | Writes the batch report; asks the owner; records approved or rejected with the time; appends the decision to the report. | the report, below |
+  | f | Reads the account again and recomputes from the stored targets. Stops the batch if any order differs from the stored ones in contract, side, quantity, order type or time in force, or if the set of blocked orders differs from step d's. Checks the fill session against IB's hours. Asks the kernel that the run lock is still held. | `orders.planning`, `run.lock` |
+  | g | Starts the `Submitter`; if it does not start, the batch is stopped and no order was planned. Checks the cutoff less a send margin. Marks the orders planned and the batch sent in one step. Sends them as said above, recording each result as it arrives. Stops the `Submitter` and disconnects. | `ledger.store` |
+
+  Step h is the next run's step a.
+- **Reports.** A run that fails a data check writes a run report with every finding. A batch gets one Markdown file named by its batch id: paper or live and whether the target was manual; the evaluation day, fill session and cutoff in Eastern time; holdings, cash and net value; each strategy's signal and target; the orders with their values; the blocked orders with their reasons; the warnings and dividend steps of the data checks and what the owner confirmed; the configuration's version; and, appended, the decision. Reports hold amounts and stay outside the repository.
+- **Approval.** A batch with no order gets its report and no question. Otherwise the run prints the report's path and asks the owner to type the batch id; anything else, and the end of input, rejects. A rejected batch keeps its record, report and snapshots.
+- **Batch and order ids.** A batch id is a label for the account from the configuration (such as `paper`), the evaluation day and a counter that the ledger gives out, behind a fixed prefix that marks the program's orders at IB (section 4.4). It never contains the account id, because it travels in order references, file names and reports.
+- **Configuration.** One TOML file per account, every value required: `mode`, paper or live; the account id and its label; the Gateway's host, port and client id; the folders for the ledger, the run lock, the snapshots and the reports; each instrument's IB contract and Yahoo symbol; the strategy with its id, instrument, window, frequency, order type and time in force; the capital cap; the limits of section 4.2; the cutoff lead, the send margin and how long to wait for an acknowledgment; the limits of the data checks; the Flex period. In paper mode the checks of section 9.1 apply to the account id, the port and the managed accounts. The Flex token and query id come from the environment. The file carries a version number that the owner raises with every change; each batch records the version and the file's hash. The file, the ledger and the reports are refused if they lie inside the working copy.
+- **Endings.** Every way a run ends has one line on the screen, a batch state if a batch exists, and an exit status: 0 for sent, for nothing to do, and for a run that only settled; 1 for stopped by a check, a failure, a rejection, an order still resting or the kill switch; 2 for wrong usage or configuration.
+- **What the built modules still lack.** These come before the run, each as its own change:
+  - the calendar reaches back twenty years only, and the data checks need sessions back to the first bar;
+  - a batch stores one snapshot name and no configuration version or hash, and its first event carries no note; the ledger has no counter for batch ids and no listing by evaluation day; the schema changes before any real ledger exists;
+  - nothing records the owner's confirmations of data checks, nor which batches still owe their comparison with the Flex query;
+  - nothing decides when an order's time in force has ended and a source covers its fill session, from the clock, the calendar and the broker's answers.
+- **Waiting on the paper tests.** How long IB lists completed orders; the Flex report's fields and whether paper has it at all; the form of the trading hours; when a bar is final; what the node reports for an acknowledgment. A planned order that was never sent settles only through Flex; without Flex on paper it needs the owner each time.
+- **Open.** Where the configuration file and the reports live. Which of IB's figures are the cash and the net value. Whether the history is downloaded in full or from a fixed first day. Whether one `run` that also settles is right, or a separate `settle` command: as designed, a run after the cutoff or under the kill switch still settles. That reconciliation runs in every run, which settles the open point of section 4.1 in passing. That a batch whose orders were all blocked gets no question (section 4.1). Whether layer 3 of section 11 may use real IB records with ids removed, which section 9.1 does not let leave the owner's machine, or only hand-written ones.
+
 ## 5. Decisions
 
 | ID | Topic | Decision | Date | Rejected |
