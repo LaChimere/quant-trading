@@ -7,6 +7,7 @@ old rows or the new ones. Times are stored as UTC text, amounts as decimal text.
 """
 
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -80,7 +81,16 @@ CREATE TABLE batch (
     fill_session TEXT NOT NULL,
     cutoff TEXT NOT NULL,
     capital TEXT NOT NULL,
-    snapshot TEXT NOT NULL
+    config_version INTEGER NOT NULL CHECK (config_version >= 1),
+    config_hash TEXT NOT NULL,
+    flex_compared_at TEXT
+) STRICT;
+CREATE TABLE batch_snapshot (
+    batch_id TEXT NOT NULL REFERENCES batch,
+    contract_id INTEGER NOT NULL,
+    series TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (batch_id, contract_id, series)
 ) STRICT;
 CREATE TABLE batch_event (
     batch_id TEXT NOT NULL REFERENCES batch,
@@ -150,6 +160,15 @@ CREATE TABLE difference (
     closed_at TEXT,
     adjustment_id INTEGER REFERENCES adjustment
 ) STRICT;
+CREATE TABLE confirmation (
+    account TEXT NOT NULL,
+    at TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    series TEXT,
+    day TEXT,
+    question TEXT NOT NULL,
+    confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1))
+) STRICT;
 CREATE TABLE kill_switch_event (
     account TEXT NOT NULL,
     at TEXT NOT NULL,
@@ -183,6 +202,24 @@ def _schema_of(connection: sqlite3.Connection) -> frozenset[tuple[str, str, str]
     return frozenset((str(kind), str(name), str(sql)) for kind, name, sql in rows)
 
 
+_LABEL = re.compile(r'[a-z0-9]{1,12}')
+BATCH_PREFIX = 'qt'
+"""Every batch id, and so every order reference the program sends, starts with this."""
+
+
+def batch_id(label: str, evaluation_day: date, number: int) -> str:
+    """Build a batch id from the account's label, the evaluation day and a number.
+
+    The label comes from the configuration and is never the account id: the
+    batch id travels in order references, file names and reports.
+    """
+    if type(label) is not str or not _LABEL.fullmatch(label):
+        message = f'label must be 1 to 12 lowercase letters and digits, got {label!r}'
+        raise ValueError(message)
+    day = _day('evaluation_day', evaluation_day).replace('-', '')
+    return f'{BATCH_PREFIX}-{label}-{day}-{_count("number", number, minimum=1)}'
+
+
 class LedgerError(ValueError):
     """A change the ledger refuses, or a row or file it does not hold."""
 
@@ -199,6 +236,29 @@ class OrderTerms:
 
 MARKET_ON_OPEN = OrderTerms(OrderType.MARKET, TimeInForce.OPENING_AUCTION)
 """The MVP's order (D14)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotUse:
+    """One price snapshot a batch was computed from."""
+
+    contract_id: int
+    series: str
+    name: str
+    """The snapshot file's name, which carries its download time and content hash."""
+
+
+@dataclass(frozen=True, slots=True)
+class Confirmation:
+    """The owner's answer to one question of the data checks."""
+
+    account: str
+    at: datetime
+    rule: str
+    series: str | None
+    day: date | None
+    question: str
+    confirmed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,10 +283,15 @@ class NewBatch:
     fill_session: date
     cutoff: datetime
     capital: Decimal
-    snapshot: str
-    """The price snapshot the batch was computed from."""
+    config_version: int
+    config_hash: str
+    """The configuration the batch was computed under."""
+    snapshots: tuple[SnapshotUse, ...]
+    """The price snapshots the batch was computed from, one per instrument and series."""
     targets: tuple[Target, ...]
     orders: tuple[NewOrder, ...]
+    note: str = ''
+    """Goes into the batch's first event."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +306,10 @@ class BatchRecord:
     fill_session: date
     cutoff: datetime
     capital: Decimal
-    snapshot: str
+    config_version: int
+    config_hash: str
+    flex_compared_at: datetime | None
+    """When the batch's fills were compared with the Flex query; None while that is owed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,7 +532,9 @@ def _batch_record(row: tuple[Any, ...]) -> BatchRecord:
         fill_session=date.fromisoformat(row[5]),
         cutoff=datetime.fromisoformat(row[6]),
         capital=Decimal(row[7]),
-        snapshot=row[8],
+        config_version=row[8],
+        config_hash=row[9],
+        flex_compared_at=None if row[10] is None else datetime.fromisoformat(row[10]),
     )
 
 
@@ -619,7 +689,9 @@ class Ledger:
             _day('fill_session', new.fill_session),
             _moment('cutoff', new.cutoff),
             _amount('capital', new.capital),
-            _text('snapshot', new.snapshot),
+            _count('config_version', new.config_version, minimum=1),
+            _text('config_hash', new.config_hash),
+            None,
         )
         if not new.evaluation_day < new.fill_session:
             message = 'the fill session must be after the evaluation day'
@@ -645,14 +717,28 @@ class Ledger:
             )
             for item in new.orders
         ]
+        snapshot_rows = [
+            (
+                new.batch_id,
+                _count('contract_id', used.contract_id, minimum=1),
+                _text('series', used.series),
+                _text('snapshot name', used.name),
+            )
+            for used in new.snapshots
+        ]
+        note = _note(new.note)
         with self._transaction():
             self._require_free(new.account)
             try:
                 self._db.execute(
-                    'INSERT INTO batch VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', batch_row
+                    'INSERT INTO batch VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    batch_row,
                 )
                 self._db.executemany(
                     'INSERT INTO target VALUES (?, ?, ?, ?, ?)', target_rows
+                )
+                self._db.executemany(
+                    'INSERT INTO batch_snapshot VALUES (?, ?, ?, ?)', snapshot_rows
                 )
                 self._db.executemany(
                     'INSERT INTO "order" VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL)',
@@ -663,7 +749,7 @@ class Ledger:
                 raise LedgerError(message) from error
             self._db.execute(
                 'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
-                (new.batch_id, moment, BatchState.PREPARED, ''),
+                (new.batch_id, moment, BatchState.PREPARED, note),
             )
             if not order_rows:
                 self._set_batch_state(
@@ -687,6 +773,56 @@ class Ledger:
             (_text('account', account), BatchState(state)),
         ).fetchall()
         return [_batch_record(row) for row in rows]
+
+    def batches_on(self, account: str, evaluation_day: date) -> list[BatchRecord]:
+        """Return the account's batches for one evaluation day, oldest first."""
+        rows = self._db.execute(
+            'SELECT * FROM batch WHERE account = ? AND evaluation_day = ? ORDER BY rowid',
+            (_text('account', account), _day('evaluation_day', evaluation_day)),
+        ).fetchall()
+        return [_batch_record(row) for row in rows]
+
+    def next_batch_number(self, account: str, evaluation_day: date) -> int:
+        """Return the number for the account's next batch of an evaluation day, from 1.
+
+        The caller holds the account's run lock, so no other run asks at the
+        same time; a number given twice would fail when the batch is stored.
+        """
+        return len(self.batches_on(account, evaluation_day)) + 1
+
+    def snapshots(self, batch_id: str) -> list[SnapshotUse]:
+        """Return the price snapshots a batch was computed from."""
+        self.batch(batch_id)
+        rows = self._db.execute(
+            'SELECT contract_id, series, name FROM batch_snapshot WHERE batch_id = ? '
+            'ORDER BY rowid',
+            (batch_id,),
+        ).fetchall()
+        return [SnapshotUse(*row) for row in rows]
+
+    def mark_flex_compared(self, batch_id: str, *, at: datetime) -> None:
+        """Record that a closed batch's fills were compared with the Flex query."""
+        moment = _moment('at', at)
+        with self._transaction():
+            batch = self.batch(batch_id)
+            if (
+                batch.state is not BatchState.CLOSED
+                or batch.flex_compared_at is not None
+            ):
+                message = f'batch {batch_id} is {batch.state} or was already compared'
+                raise LedgerError(message)
+            self._db.execute(
+                'UPDATE batch SET flex_compared_at = ? WHERE batch_id = ?',
+                (moment, batch_id),
+            )
+
+    def batches_owing_flex(self, account: str) -> list[BatchRecord]:
+        """Return the account's closed batches whose Flex comparison is still owed."""
+        return [
+            batch
+            for batch in self.batches(account, BatchState.CLOSED)
+            if batch.flex_compared_at is None
+        ]
 
     def targets(self, batch_id: str) -> list[Target]:
         """Return the targets a batch was prepared from."""
@@ -1145,6 +1281,46 @@ class Ledger:
         ).fetchall()
         return [
             Difference(row[0], row[1], datetime.fromisoformat(row[2]), row[3])
+            for row in rows
+        ]
+
+    # Confirmations of data checks.
+
+    def record_confirmation(self, confirmation: Confirmation) -> None:
+        """Store the owner's answer to one question of the data checks."""
+        row = (
+            _text('account', confirmation.account),
+            _moment('at', confirmation.at),
+            _text('rule', confirmation.rule),
+            None
+            if confirmation.series is None
+            else _text('series', confirmation.series),
+            None if confirmation.day is None else _day('day', confirmation.day),
+            _text('question', confirmation.question),
+            _flag('confirmed', confirmation.confirmed),
+        )
+        with self._transaction():
+            self._db.execute(
+                'INSERT INTO confirmation VALUES (?, ?, ?, ?, ?, ?, ?)', row
+            )
+
+    def confirmations(self, account: str) -> list[Confirmation]:
+        """Return the account's stored answers, oldest first."""
+        rows = self._db.execute(
+            'SELECT account, at, rule, series, day, question, confirmed FROM confirmation '
+            'WHERE account = ? ORDER BY rowid',
+            (_text('account', account),),
+        ).fetchall()
+        return [
+            Confirmation(
+                row[0],
+                datetime.fromisoformat(row[1]),
+                row[2],
+                row[3],
+                None if row[4] is None else date.fromisoformat(row[4]),
+                row[5],
+                bool(row[6]),
+            )
             for row in rows
         ]
 
