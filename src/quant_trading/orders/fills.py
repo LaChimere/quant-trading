@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 lazy from collections.abc import Iterable
 
-lazy from quant_trading.ledger import Fill
+lazy from quant_trading.ledger.store import Fill
 
 _MAX_REVISION_DIGITS = 9
 

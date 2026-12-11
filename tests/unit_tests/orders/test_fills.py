@@ -8,14 +8,14 @@ from typing import Any
 
 import pytest
 
-from quant_trading.fills import (
+from quant_trading.ledger.store import Fill
+from quant_trading.orders.fills import (
     ExecutionId,
     FillConflictError,
     merge_fills,
     merged_quantity,
     split_execution_id,
 )
-from quant_trading.ledger import Fill
 
 SPY = 756733
 NOW = datetime(2026, 6, 15, 13, 30, tzinfo=UTC)

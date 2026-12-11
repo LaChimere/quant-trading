@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from quant_trading.signals import MovingAverageSignal, moving_average_signal
+from quant_trading.strategy.signals import MovingAverageSignal, moving_average_signal
 
 START = date(2026, 1, 5)
 

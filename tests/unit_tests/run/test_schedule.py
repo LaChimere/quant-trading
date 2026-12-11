@@ -8,8 +8,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from quant_trading import schedule
-from quant_trading.schedule import (
+from quant_trading.run import schedule
+from quant_trading.run.schedule import (
     CalendarRangeError,
     Frequency,
     RebalanceWindow,
@@ -625,7 +625,7 @@ def test_a_time_zone_without_an_offset_is_refused():
 def test_importing_the_schedule_does_not_load_the_calendar_library():
     """Pandas takes seconds to import; only a calendar lookup should pay for it."""
     code = (
-        'import sys, quant_trading.schedule; '
+        'import sys, quant_trading.run.schedule; '
         "print(sorted({'pandas', 'exchange_calendars'} & set(sys.modules)))"
     )
 

@@ -5,14 +5,14 @@ from typing import Any
 
 import pytest
 
-from quant_trading.recovery import (
+from quant_trading.orders.recovery import (
     IbEvidence,
     OrderFacts,
     OwnerResolutionNeeded,
     Recovered,
     recover_order,
 )
-from quant_trading.states import (
+from quant_trading.orders.states import (
     FINAL_ORDER_STATES,
     UNFINISHED_ORDER_STATES,
     OrderState,

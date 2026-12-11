@@ -17,6 +17,10 @@ and approves every batch of orders.
 - [docs/design.md](docs/design.md) is the only design document. Read it before
   changing behavior, and update it in the same change when behavior or a decision
   changes. Keep it concise.
+- To learn what the program does, read the implementation, always. Comments,
+  docstrings and documents are written for people and may lag the code; do not
+  rely on them for behavior. The design document says what the owner decided,
+  not what the code does.
 - Explain a process or a structure with a diagram before prose. Draw diagrams as
   SVG files in `docs/images/`, not Mermaid.
 - Give times in US Eastern time. The owner travels, so no step may assume a local
@@ -63,12 +67,23 @@ local worktree.
 
 - Agent instructions live in this file. Do not add `CLAUDE.md`.
 - Research notes, experiment scripts and raw data stay out of the repository.
+  Tests that need the owner's paper login are not experiments: they are kept and
+  rerun, and live in `tests/paper_tests/`. They are skipped unless asked for,
+  never run in CI, carry no account information, read account ids and keys only
+  from environment variables or git-ignored local configuration, and write their
+  output to a git-ignored directory.
+- Source code is grouped into packages under `src/quant_trading/` by what it is
+  about. Tests are grouped by kind under `tests/`: `unit_tests/` for one module,
+  mirroring the packages; `integration_tests/` for several modules together;
+  `e2e_tests/` for a whole rebalance against a simulated broker; `paper_tests/`;
+  and `repo_tests/` for checks of the repository itself. Every test
+  directory has an `__init__.py`, so two test files may share a name.
 - The repository is public. Keep account ids, positions, cash amounts, keys, raw
   broker records, vendor data and personal details out of commits, pull request
   text and CI logs. Test fixtures use invented values.
 - Do not name a directory under `src` or `tests` after an ignored one, such as
   `target`, `lib`, `build`, `env` or `logs`, or start its name with a dot. Git or
-  a checker would skip it. `tests/test_layout.py` guards against this.
+  a checker would skip it. `tests/repo_tests/test_layout.py` guards against this.
 - A pull request that changes `.github/workflows/`, `.pre-commit-config.yaml` or
   a checker's configuration says so at the top of its description. Such a pull
   request is judged by the checks it changes.

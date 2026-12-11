@@ -22,6 +22,21 @@ ty over the whole project, and fails on errors and warnings:
 uv run --locked pre-commit run --all-files
 ```
 
+Layout:
+
+```text
+src/quant_trading/
+├── common/      # checks and bounds shared by the other packages
+├── strategy/    # signals and target positions
+├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
+├── ledger/      # the SQLite ledger and its comparison with IB's records
+└── run/         # the run lock and the rebalance schedule
+tests/
+├── unit_tests/         # one module at a time, mirroring the packages
+├── integration_tests/  # several modules together
+└── repo_tests/         # checks of the repository itself
+```
+
 Run the tests:
 
 ```sh

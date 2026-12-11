@@ -1,7 +1,7 @@
 """Types for the part of exchange_calendars this project uses.
 
 The package ships no type information. Only the calls made in
-`quant_trading.schedule` are declared, with the argument forms that module
+`quant_trading.run.schedule` are declared, with the argument forms that module
 passes; each was checked against exchange_calendars 4.13.4.
 """
 

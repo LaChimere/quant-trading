@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from quant_trading.states import (
+from quant_trading.orders.states import (
     FINAL_ORDER_STATES,
     UNFINISHED_ORDER_STATES,
     BatchState,
