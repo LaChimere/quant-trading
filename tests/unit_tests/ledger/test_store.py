@@ -5,6 +5,7 @@ import multiprocessing
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -31,6 +32,7 @@ from quant_trading.ledger.store import (
     SnapshotUse,
     TimeInForce,
     batch_id,
+    check_label,
 )
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import (
@@ -523,7 +525,7 @@ def test_batch_ids_carry_a_label_the_evaluation_day_and_a_number():
     'label', ['', 'Paper', 'DU0000001', 'pa per', 'p-1', 'x' * 13, None]
 )
 def test_a_label_that_is_not_short_lowercase_letters_and_digits_is_refused(label: Any):
-    """An account id does not fit the form."""
+    """An account id as IB writes it, in capitals, does not fit the form."""
     with pytest.raises(ValueError, match='label must be'):
         batch_id(label, date(2026, 6, 12), 1)
 
@@ -560,19 +562,108 @@ def test_a_closed_batch_owes_its_flex_comparison_until_it_is_recorded(ledger: Le
 
     assert ledger.batches_owing_flex(ACCOUNT) == []
     with pytest.raises(LedgerError, match='is sent or was already compared'):
-        ledger.mark_flex_compared('b1', at=later)
+        ledger.mark_flex_compared('b1', 'compared', at=later)
 
     ledger.set_order_state(order_id, update(OrderState.FILLED, 10), at=NOW)
     ledger.close_batch('b1', at=NOW)
     assert [b.batch_id for b in ledger.batches_owing_flex(ACCOUNT)] == ['b1']
     assert ledger.batches_owing_flex(OTHER_ACCOUNT) == []
 
-    ledger.mark_flex_compared('b1', at=later)
+    ledger.mark_flex_compared('b1', 'compared: 1 fill, no difference', at=later)
 
     assert ledger.batches_owing_flex(ACCOUNT) == []
     assert ledger.batch('b1').flex_compared_at == later
+    assert ledger.batch_events('b1')[-1] == BatchEvent(
+        later, BatchState.CLOSED, 'flex: compared: 1 fill, no difference'
+    )
     with pytest.raises(LedgerError, match='was already compared'):
-        ledger.mark_flex_compared('b1', at=later)
+        ledger.mark_flex_compared('b1', 'again', at=later)
+
+
+def test_marking_one_batch_leaves_the_others_owing(ledger: Ledger):
+    """Two closed batches; one has nothing to compare, and the reason is recorded."""
+    for name, state, filled in (
+        ('b1', OrderState.FILLED, 10),
+        ('b2', OrderState.EXPIRED, 0),
+    ):
+        order_id = sent_batch(ledger, name)
+        ledger.set_order_state(order_id, update(state, filled), at=NOW)
+        ledger.close_batch(name, at=NOW)
+
+    ledger.mark_flex_compared('b2', 'nothing to compare: no fill', at=NOW)
+
+    assert [b.batch_id for b in ledger.batches_owing_flex(ACCOUNT)] == ['b1']
+    assert ledger.batch('b1').flex_compared_at is None
+
+
+def test_a_comparison_cannot_be_dated_before_the_batch_closed_or_lack_an_outcome(
+    ledger: Ledger,
+):
+    """The outcome says whether fills were compared, absent or waived."""
+    order_id = sent_batch(ledger)
+    ledger.set_order_state(order_id, update(OrderState.FILLED, 10), at=NOW)
+    ledger.close_batch('b1', at=NOW)
+
+    with pytest.raises(LedgerError, match='before it closed'):
+        ledger.mark_flex_compared('b1', 'compared', at=NOW - timedelta(seconds=1))
+    with pytest.raises(TypeError, match='outcome'):
+        ledger.mark_flex_compared('b1', ' ', at=NOW)
+    assert ledger.batches_owing_flex(ACCOUNT)
+
+
+class Kind(StrEnum):
+    """A text enumeration, as the data package uses for series and rules."""
+
+    TRADES = 'trades'
+    LAST_SNAPSHOT = 'last_snapshot'
+
+
+def test_series_and_rules_may_be_given_as_text_enumerations(ledger: Ledger):
+    """The snapshot store and the data checks hand them over that way; plain text is stored."""
+    ledger.create_batch(
+        new_batch(snapshots=(SnapshotUse(SPY, Kind.TRADES, 'a.parquet'),)), at=NOW
+    )
+    ledger.record_confirmation(
+        Confirmation(
+            ACCOUNT,
+            NOW,
+            Kind.LAST_SNAPSHOT,
+            Kind.TRADES,
+            None,
+            'a split',
+            confirmed=True,
+        )
+    )
+
+    (used,) = ledger.snapshots('b1')
+    (answer,) = ledger.confirmations(ACCOUNT)
+    assert (type(used.series), used.series) == (str, 'trades')
+    assert (type(answer.rule), answer.rule, answer.series) == (
+        str,
+        'last_snapshot',
+        'trades',
+    )
+
+
+def test_a_label_must_not_be_the_account_id_in_lower_case():
+    """Its form alone would let `du0000001` through."""
+    check_label('paper', ACCOUNT)
+
+    with pytest.raises(ValueError, match='must not be the account id'):
+        check_label(ACCOUNT.lower(), ACCOUNT)
+    with pytest.raises(ValueError, match='label must be'):
+        check_label(ACCOUNT, ACCOUNT)
+
+
+def test_a_batch_id_that_exists_points_at_a_shared_label(ledger: Ledger):
+    """Two accounts with one label get the same id on the same day."""
+    shared = batch_id('paper', date(2026, 6, 12), 1)
+    ledger.create_batch(new_batch(shared), at=NOW)
+
+    with pytest.raises(
+        LedgerError, match='another account may be using the same label'
+    ):
+        ledger.create_batch(new_batch(shared, OTHER_ACCOUNT, orders=()), at=NOW)
 
 
 def test_the_owners_answers_to_data_check_questions_are_stored(ledger: Ledger):

@@ -220,6 +220,16 @@ def batch_id(label: str, evaluation_day: date, number: int) -> str:
     return f'{BATCH_PREFIX}-{label}-{day}-{_count("number", number, minimum=1)}'
 
 
+def check_label(label: str, account: str) -> None:
+    """Refuse a label that is the account id in another case, which its form alone allows."""
+    if type(label) is not str or not _LABEL.fullmatch(label):
+        message = f'label must be 1 to 12 lowercase letters and digits, got {label!r}'
+        raise ValueError(message)
+    if label == _text('account', account).lower():
+        message = 'the label must not be the account id'
+        raise ValueError(message)
+
+
 class LedgerError(ValueError):
     """A change the ledger refuses, or a row or file it does not hold."""
 
@@ -402,6 +412,14 @@ def _text(name: str, value: object) -> str:
         message = f'{name} must be a non-empty string, got {value!r}'
         raise TypeError(message)
     return value
+
+
+def _name(name: str, value: object) -> str:
+    """Return a name as plain text; an enumeration member of text kind counts as its value."""
+    if not isinstance(value, str) or not value.strip():
+        message = f'{name} must be a non-empty string, got {value!r}'
+        raise TypeError(message)
+    return str(value)
 
 
 def _note(value: object) -> str:
@@ -721,7 +739,7 @@ class Ledger:
             (
                 new.batch_id,
                 _count('contract_id', used.contract_id, minimum=1),
-                _text('series', used.series),
+                _name('series', used.series),
                 _text('snapshot name', used.name),
             )
             for used in new.snapshots
@@ -745,7 +763,10 @@ class Ledger:
                     order_rows,
                 )
             except sqlite3.IntegrityError as error:
-                message = f'batch {new.batch_id} cannot be stored: {error}'
+                message = (
+                    f'batch {new.batch_id} cannot be stored: {error}. If the batch id '
+                    'exists already, another account may be using the same label'
+                )
                 raise LedgerError(message) from error
             self._db.execute(
                 'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
@@ -800,9 +821,15 @@ class Ledger:
         ).fetchall()
         return [SnapshotUse(*row) for row in rows]
 
-    def mark_flex_compared(self, batch_id: str, *, at: datetime) -> None:
-        """Record that a closed batch's fills were compared with the Flex query."""
-        moment = _moment('at', at)
+    def mark_flex_compared(self, batch_id: str, outcome: str, *, at: datetime) -> None:
+        """Record that a closed batch no longer owes its comparison with the Flex query.
+
+        `outcome` says why: the fills were compared, there was nothing to
+        compare, or the comparison was waived and on what ground. It goes
+        into the batch's events. The time may not be before the batch's last
+        event.
+        """
+        moment, outcome = _moment('at', at), _text('outcome', outcome)
         with self._transaction():
             batch = self.batch(batch_id)
             if (
@@ -811,9 +838,16 @@ class Ledger:
             ):
                 message = f'batch {batch_id} is {batch.state} or was already compared'
                 raise LedgerError(message)
+            if at < self.batch_events(batch_id)[-1].at:
+                message = f'batch {batch_id} cannot have been compared before it closed'
+                raise LedgerError(message)
             self._db.execute(
                 'UPDATE batch SET flex_compared_at = ? WHERE batch_id = ?',
                 (moment, batch_id),
+            )
+            self._db.execute(
+                'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
+                (batch_id, moment, batch.state, f'flex: {outcome}'),
             )
 
     def batches_owing_flex(self, account: str) -> list[BatchRecord]:
@@ -1291,10 +1325,10 @@ class Ledger:
         row = (
             _text('account', confirmation.account),
             _moment('at', confirmation.at),
-            _text('rule', confirmation.rule),
+            _name('rule', confirmation.rule),
             None
             if confirmation.series is None
-            else _text('series', confirmation.series),
+            else _name('series', confirmation.series),
             None if confirmation.day is None else _day('day', confirmation.day),
             _text('question', confirmation.question),
             _flag('confirmed', confirmation.confirmed),
