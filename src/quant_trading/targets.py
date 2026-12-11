@@ -1,0 +1,131 @@
+"""Turn target weights into target share counts (design sections 3, 4.2 and 8.3).
+
+Two layers are kept apart. A strategy says what share of the capital each
+instrument should hold and knows nothing about the account. The capital
+layer says how much money that is. The rule here for the capital is the
+MVP's and is provisional: the owner chose it to get the system running, not
+as the final answer (2026-12-11). Replacing it means replacing
+`sizing_capital`; nothing else depends on how the amount was found.
+"""
+
+import decimal
+from collections import Counter
+from dataclasses import dataclass
+from decimal import Decimal
+lazy from collections.abc import Iterable, Mapping
+
+from quant_trading._checks import (
+    EXACT,
+    MAX_SHARES,
+    require_amount,
+    require_contract_id,
+)
+from quant_trading.ledger import Target
+
+_ONE = Decimal(1)
+
+
+@dataclass(frozen=True, slots=True)
+class Weight:
+    """The share of the capital one strategy wants in one instrument."""
+
+    strategy_id: str
+    contract_id: int
+    weight: Decimal
+    """From 0, hold none, to 1, hold the whole capital's worth."""
+
+
+def sizing_capital(*, configured_cap: Decimal, net_value: Decimal) -> Decimal:
+    """Return the capital that target weights are applied to.
+
+    It is the smaller of a cap from the owner's local configuration and the
+    account's net value, so gains and losses change the size up to the cap
+    and money beyond the cap is left alone. Provisional: see the module's
+    note. A net value of zero or less leaves nothing to size from and is
+    refused.
+    """
+    cap = require_amount('configured_cap', configured_cap, above_zero=True)
+    net = require_amount('net_value', net_value, above_zero=True)
+    return min(cap, net)
+
+
+def target_shares(
+    weights: Iterable[Weight],
+    prices: Mapping[int, Decimal],
+    *,
+    capital: Decimal,
+    cash_buffer_rate: Decimal,
+) -> list[Target]:
+    """Return each weight as a whole number of shares at its instrument's price.
+
+    The shares are the capital times the weight, divided by the price raised
+    by the cash buffer rate, rounded down. The buffer is counted here because
+    a buy sized from the whole amount would fail the cash check, which adds
+    the same rate to every buy. For one instrument and a capital no larger
+    than the account's net value, the buy this target leads to passes that
+    check; a change from one instrument to another may still fail it,
+    because the check also counts a buffer on the sell.
+
+    Each strategy has at most one weight per instrument, and each strategy's
+    weights add up to 1 or less.
+    """
+    capital = require_amount('capital', capital, above_zero=True)
+    rate = require_amount('cash_buffer_rate', cash_buffer_rate, below=_ONE)
+    totals: dict[str, Decimal] = {}
+    seen: set[tuple[str, int]] = set()
+    targets: list[Target] = []
+    with decimal.localcontext(EXACT):
+        for item in weights:
+            strategy_id, contract_id = _key(item, seen)
+            weight = require_amount(
+                f'weight of {strategy_id}', item.weight, below=Decimal(2)
+            )
+            price = _price(prices, contract_id)
+            total = totals.get(strategy_id, Decimal(0)) + weight
+            if total > _ONE:
+                message = f'the weights of {strategy_id} add up to more than 1'
+                raise ValueError(message)
+            totals[strategy_id] = total
+            quantity = int((capital * weight) // (price * (_ONE + rate)))
+            if quantity > MAX_SHARES:
+                message = f'the target for {contract_id} is {quantity} shares, more than {MAX_SHARES}'
+                raise ValueError(message)
+            targets.append(Target(strategy_id, contract_id, quantity, price))
+    return targets
+
+
+def _key(item: Weight, seen: set[tuple[str, int]]) -> tuple[str, int]:
+    """Return a weight's strategy and instrument, refusing a repeat or a wrong kind."""
+    if type(item.strategy_id) is not str or not item.strategy_id.strip():
+        message = f'strategy_id must be a non-empty string, got {item.strategy_id!r}'
+        raise TypeError(message)
+    key = (item.strategy_id, require_contract_id('contract_id', item.contract_id))
+    if key in seen:
+        message = (
+            f'{item.strategy_id} has two weights for instrument {item.contract_id}'
+        )
+        raise ValueError(message)
+    seen.add(key)
+    return key
+
+
+def _price(prices: Mapping[int, Decimal], contract_id: int) -> Decimal:
+    """Return an instrument's price, refusing a missing or unusable one."""
+    if contract_id not in prices:
+        message = f'no price for instrument {contract_id}'
+        raise ValueError(message)
+    return require_amount(
+        f'price of {contract_id}', prices[contract_id], above_zero=True
+    )
+
+
+def net_targets(targets: Iterable[Target]) -> dict[int, int]:
+    """Add the strategies' targets up to one target per instrument, for the order formula.
+
+    An instrument with a target of zero stays in the result: the order
+    formula needs it to sell the position.
+    """
+    shares: Counter[int] = Counter()
+    for target in targets:
+        shares[target.contract_id] += target.quantity
+    return dict(sorted(shares.items()))

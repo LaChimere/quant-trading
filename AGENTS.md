@@ -56,6 +56,8 @@ Use the `engineering` plugin's methods by their installed names.
 | Write or edit prose | `unslop` |
 
 Pull requests are squash-merged. Do not use merge commits or rebase merges.
+After a pull request merges, delete its local branch, its remote branch and its
+local worktree.
 
 ## Repository rules
 
