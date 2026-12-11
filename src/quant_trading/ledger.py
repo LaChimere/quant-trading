@@ -854,15 +854,22 @@ class Ledger:
         ).fetchall()
         return [_order_record(row) for row in rows]
 
-    def unfinished_orders(self, account: str) -> list[OrderRecord]:
-        """Return the account's planned orders that are not final, oldest first."""
+    def account_orders(self, account: str) -> list[OrderRecord]:
+        """Return every order of the account, sent or not, oldest first."""
         rows = self._db.execute(
             'SELECT * FROM "order" WHERE batch_id IN '
             '(SELECT batch_id FROM batch WHERE account = ?) ORDER BY rowid',
             (_text('account', account),),
         ).fetchall()
-        records = [_order_record(row) for row in rows]
-        return [record for record in records if record.state in UNFINISHED_ORDER_STATES]
+        return [_order_record(row) for row in rows]
+
+    def unfinished_orders(self, account: str) -> list[OrderRecord]:
+        """Return the account's planned orders that are not final, oldest first."""
+        return [
+            record
+            for record in self.account_orders(account)
+            if record.state in UNFINISHED_ORDER_STATES
+        ]
 
     def order_events(self, client_order_id: str) -> list[OrderEvent]:
         """Return an order's recorded changes, oldest first."""

@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge and the ledger file of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, and the order formula and pre-trade checks of sections 3 and 4.2; nothing connects to IB yet. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -121,6 +121,11 @@
   - for a batch closed from API data, its fills with the Flex trades at the next run, in quantity and price.
 
   The program has its own account (O3), so every position and order there should be in the ledger. Adjustment events count in every comparison. A difference stops new batches until the owner records an adjustment event that explains it, such as a manual trade or a split. The first run records opening positions the same way. Cash is read from IB for the checks and is not reconciled, with one exception: negative cash at IB is a difference. It clears only when IB's cash is zero or more again, after the owner deposits cash and records the deposit as an adjustment event.
+  Where the text above is silent, the comparisons do the following. The owner has not confirmed these readings:
+  1. **Ledger positions.** Each order counts its row's filled quantity, bought or sold, on the order's contract; adjustment events add their share changes. The stored fills are not summed, because an owner resolution settles a quantity without a fill.
+  2. **Position differences.** An instrument that one side does not list counts as zero there. A negative position is compared like any other.
+  3. **Fills against Flex.** Each side is merged first and executions are matched without their revision, so a correction that only Flex shows is compared with what it corrects. A fill that one side lacks, or that differs in shares or price, is a difference; time is not compared, and prices are compared as numbers, exactly.
+  4. **Cash.** Cash below zero is a difference; zero is not.
 - **Drill.** Crash a run once before sending and once after, then rerun. The drill passes when no order was sent twice, each order reaches the state the table gives, and no new batch starts before then.
 
 ### 4.2 Pre-trade checks and recompute
