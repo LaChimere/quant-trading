@@ -440,14 +440,91 @@ def test_the_exchange_calendar_leaves_out_weekends_and_holidays():
 
 @pytest.mark.parametrize(
     'day',
-    [date(2018, 12, 5), date(2025, 1, 9)],
+    [
+        date(1994, 4, 27),
+        date(2001, 9, 11),
+        date(2001, 9, 14),
+        date(2004, 6, 11),
+        date(2007, 1, 2),
+        date(2012, 10, 29),
+        date(2012, 10, 30),
+        date(2018, 12, 5),
+        date(2025, 1, 9),
+    ],
 )
 def test_the_exchange_calendar_knows_past_special_closures(day: date):
-    """Two national days of mourning: the calendar is more than a holiday rule.
+    """Days of mourning, the week of 11 September 2001 and Hurricane Sandy.
 
-    This cannot show that a closure announced after the pinned release is there.
+    The calendar is more than a holiday rule. This cannot show that a closure
+    announced after the pinned release is there.
     """
     assert exchange_sessions(day, day) == []
+
+
+SESSIONS_PER_YEAR = {
+    1990: 253,
+    1991: 253,
+    1992: 254,
+    1993: 253,
+    1994: 252,
+    1995: 252,
+    1996: 254,
+    1997: 253,
+    1998: 252,
+    1999: 252,
+    2000: 252,
+    2001: 248,
+    2002: 252,
+    2003: 252,
+    2004: 252,
+    2005: 252,
+    2006: 251,
+    2007: 251,
+    2008: 253,
+    2009: 252,
+    2010: 252,
+    2011: 252,
+    2012: 250,
+    2013: 252,
+    2014: 252,
+    2015: 252,
+    2016: 252,
+    2017: 251,
+    2018: 251,
+    2019: 252,
+    2020: 253,
+    2021: 252,
+    2022: 251,
+    2023: 250,
+    2024: 252,
+    2025: 250,
+}
+
+
+def test_the_number_of_sessions_in_each_past_year_does_not_change_unnoticed():
+    """An upgrade of the library that rewrites history shows here.
+
+    The counts are the pinned release's; a review compared its sessions from
+    1990 to 2027 with an independently written holiday rule and found no
+    difference (2026-12-11).
+    """
+    for year, expected in SESSIONS_PER_YEAR.items():
+        first = date(1990, 1, 2) if year == 1990 else date(year, 1, 1)
+        assert len(exchange_sessions(first, date(year, 12, 31))) == expected, year
+
+
+def test_the_exchange_calendar_reaches_back_to_the_first_bar_of_spy():
+    """The data checks ask for every session since an instrument's first bar."""
+    sessions = exchange_sessions(date(1993, 1, 29), date(1993, 12, 31))
+
+    assert sessions[0].day == date(1993, 1, 29)
+    assert len(sessions) == 234
+    assert exchange_sessions(date(2001, 9, 10), date(2001, 9, 17)) == [
+        *exchange_sessions(date(2001, 9, 10), date(2001, 9, 10)),
+        *exchange_sessions(date(2001, 9, 17), date(2001, 9, 17)),
+    ]
+    early_close = exchange_sessions(date(1993, 11, 26), date(1993, 11, 26))[0]
+    assert early_close.closes == at(date(1993, 11, 26), '13:00')
 
 
 @pytest.mark.parametrize(
@@ -473,7 +550,7 @@ def test_the_exchange_calendar_gives_new_york_hours_and_early_closes(
 @pytest.mark.parametrize(
     ('start', 'end'),
     [
-        (date(1990, 1, 2), date(1990, 1, 5)),
+        (date(1989, 12, 26), date(1989, 12, 29)),
         (date(2060, 1, 2), date(2060, 1, 5)),
         (date(2026, 7, 7), date(2026, 7, 1)),
     ],

@@ -6,16 +6,18 @@ come from an exchange calendar. All times are timezone-aware.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, timedelta
+from datetime import UTC, date, timedelta
 from enum import StrEnum
 from functools import cache
 lazy from collections.abc import Sequence
-lazy from datetime import date, datetime
+lazy from datetime import datetime
 
 lazy import exchange_calendars
 
 CALENDAR = 'XNYS'
 """The New York Stock Exchange calendar; US-listed ETFs trade on its sessions."""
+FIRST_DAY = date(1990, 1, 1)
+"""The calendar is built from here, before the first bar of any instrument the design names."""
 _LOOK_BACK = timedelta(days=21)
 _LOOK_AHEAD = timedelta(days=14)
 
@@ -169,14 +171,15 @@ def rebalance_window(
 @cache
 def _calendar() -> exchange_calendars.ExchangeCalendar:
     """Build the exchange calendar once; it takes a moment."""
-    return exchange_calendars.get_calendar(CALENDAR)
+    return exchange_calendars.get_calendar(CALENDAR, start=FIRST_DAY)
 
 
 def exchange_sessions(start: date, end: date) -> list[Session]:
     """Return the exchange's sessions from `start` to `end`, both included.
 
-    The calendar covers twenty years before today to one year after. A range
-    that reaches outside it raises `CalendarRangeError`. What an old release
+    The calendar covers the first session of 1990 to one year after today, so that the data checks
+    can ask for every session since an instrument's first bar. A range that
+    reaches outside it raises `CalendarRangeError`. What an old release
     of the library lacks is not dates but closures announced after it, so the
     pinned version is upgraded deliberately and its special closures checked.
     """
