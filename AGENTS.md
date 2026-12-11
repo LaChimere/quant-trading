@@ -14,13 +14,13 @@ and approves every batch of orders.
 
 - Reply to the owner in Chinese. Write code, comments, commit messages, pull
   requests and documents in English.
-- [docs/design.md](docs/design.md) is the only design document. Read it before
-  changing behavior, and update it in the same change when behavior or a decision
-  changes. Keep it concise.
-- To learn what the program does, read the implementation, always. Comments,
-  docstrings and documents are written for people and may lag the code; do not
-  rely on them for behavior. The design document says what the owner decided,
-  not what the code does.
+- Design comes before implementation. [docs/design.md](docs/design.md) is the
+  only design document: write the design there first, implement what it says,
+  and update it in the same change when behavior or a decision changes. Keep it
+  concise.
+- Do not implement from the design document alone. To learn what the program
+  does now, read the implementation, always. Comments, docstrings and documents
+  are written for people and may lag the code; do not rely on them for behavior.
 - Explain a process or a structure with a diagram before prose. Draw diagrams as
   SVG files in `docs/images/`, not Mermaid.
 - Give times in US Eastern time. The owner travels, so no step may assume a local
