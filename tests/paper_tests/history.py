@@ -28,9 +28,10 @@ FIELDS = frozenset(
         'ratio_steps',
         'ratio_falls',
         'first_ratio_millionths',
+        'step_threshold_millionths',
     }
 )
-_STEP = 1e-5
+_SMALLEST_STEP = 1e-5
 
 Bars = Sequence[tuple[date, Decimal]]
 
@@ -39,6 +40,21 @@ def decimals(value: Decimal) -> int:
     """Return how many decimal places a price is given with, trailing zeros left out."""
     exponent = value.normalize().as_tuple().exponent
     return max(0, -exponent) if isinstance(exponent, int) else 0
+
+
+def step_threshold(trades: Bars, adjusted: Bars) -> float:
+    """Return the smallest ratio change that is not rounding, given the decimals IB sent.
+
+    A price given with d places can be off by half a unit of the last place,
+    so the ratio of two prices wobbles by about that over the lowest price,
+    once for each series, on each of two days.
+    """
+    noise = 0.0
+    for bars in (trades, adjusted):
+        if bars:
+            unit = 10.0 ** -max(decimals(close) for _, close in bars)
+            noise += unit / float(min(close for _, close in bars))
+    return max(_SMALLEST_STEP, 2 * noise)
 
 
 def describe(
@@ -52,6 +68,7 @@ def describe(
     traded = dict(trades)
     ratios = [float(close / traded[day]) for day, close in adjusted if traded.get(day)]
     changes = [later / earlier - 1 for earlier, later in itertools.pairwise(ratios)]
+    step = step_threshold(trades, adjusted)
     return {
         'trades_bars': len(trades),
         'adjusted_bars': len(adjusted),
@@ -66,23 +83,24 @@ def describe(
         'adjusted_most_decimals': max(
             (decimals(close) for _, close in adjusted), default=0
         ),
-        'last_ratio_is_one': bool(ratios) and abs(ratios[-1] - 1) <= _STEP,
-        'ratio_steps': sum(change > _STEP for change in changes),
-        'ratio_falls': sum(change < -_STEP for change in changes),
+        'last_ratio_is_one': bool(ratios) and abs(ratios[-1] - 1) <= step,
+        'ratio_steps': sum(change > step for change in changes),
+        'ratio_falls': sum(change < -step for change in changes),
+        'step_threshold_millionths': round(step * 1_000_000),
         'first_ratio_millionths': round(ratios[0] * 1_000_000) if ratios else None,
     }
 
 
 def main(argv: list[str]) -> None:
     """Run the one stage of this command."""
-    gateway.run({'daily': None}, argv)
+    gateway.stage(frozenset({'daily'}), argv)
     from zoneinfo import ZoneInfo
 
     from ib_async import Stock
 
     try:
         settings = gateway.load_settings()
-        with gateway.read_only_gateway(settings) as ib:
+        with gateway.paper_gateway(settings) as (ib, _):
             contract = Stock('SPY', 'SMART', 'USD')
             series: dict[str, Bars] = {}
             for what in ('TRADES', 'ADJUSTED_LAST'):
@@ -103,6 +121,9 @@ def main(argv: list[str]) -> None:
                 ]
     except PaperOnlyError as error:
         gateway.stop(error)
+        return
+    if not series['TRADES'] or not series['ADJUSTED_LAST']:
+        gateway.stop('IB returned no bars for at least one series; nothing is reported')
         return
     now = datetime.now(UTC)
     facts = describe(

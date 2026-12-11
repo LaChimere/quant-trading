@@ -29,21 +29,16 @@ def observe(
 
 def main(argv: list[str]) -> None:
     """Run the one stage of this command."""
-    gateway.run({'check': None}, argv)
+    gateway.stage(frozenset({'check'}), argv)
     try:
         settings = gateway.load_settings()
-        with gateway.read_only_gateway(settings) as ib:
-            types = [
-                v.value
-                for v in ib.accountSummary(settings.account)
-                if v.tag == 'AccountType'
-            ]
+        with gateway.paper_gateway(settings) as (ib, account_type):
             server_time = ib.reqCurrentTime()
     except PaperOnlyError as error:
         gateway.stop(error)
         return
     now = datetime.now(UTC)
-    facts = observe(types[0] if types else None, server_time, now)
+    facts = observe(account_type, server_time, now)
     write_result(
         'connection',
         'check',

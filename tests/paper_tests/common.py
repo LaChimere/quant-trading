@@ -43,8 +43,8 @@ def read_dotenv(path: Path) -> dict[str, str]:
     if not path.is_file():
         return {}
     values: dict[str, str] = {}
-    for line in path.read_text(encoding='utf-8').splitlines():
-        key, separator, value = line.partition('=')
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        key, separator, value = line.removeprefix('export ').partition('=')
         if separator and key.strip() and not key.lstrip().startswith('#'):
             values[key.strip()] = value.strip().strip('"').strip("'")
     return values
@@ -71,6 +71,11 @@ def settings_from(environment: Mapping[str, str]) -> Settings:
         raise PaperOnlyError(message)
     port = _number('QT_IB_PORT', environment)
     client_id = _number('QT_IB_CLIENT_ID', environment)
+    if client_id == 0:
+        message = (
+            'QT_IB_CLIENT_ID must not be 0, which takes over orders placed by hand'
+        )
+        raise PaperOnlyError(message)
     account = environment.get('QT_IB_ACCOUNT', '')
     if not _PAPER_ID.fullmatch(account):
         message = 'QT_IB_ACCOUNT must be a paper account id: DU followed by digits'
@@ -79,16 +84,14 @@ def settings_from(environment: Mapping[str, str]) -> Settings:
         message = f'port {port} is a usual live port; paper commands refuse it'
         raise PaperOnlyError(message)
     return Settings(
-        environment.get('QT_IB_HOST', '127.0.0.1'), port, client_id, account
+        environment.get('QT_IB_HOST') or '127.0.0.1', port, client_id, account
     )
 
 
-def check_paper(
-    settings: Settings, managed: Sequence[str], account_type: str | None
-) -> None:
+def check_managed(settings: Settings, managed: Sequence[str]) -> None:
     """Refuse unless the Gateway manages exactly the paper account that was named.
 
-    The messages never contain an account id.
+    The message never contains an account id.
     """
     if list(managed) != [settings.account]:
         message = (
@@ -96,6 +99,10 @@ def check_paper(
             'the one named in QT_IB_ACCOUNT'
         )
         raise PaperOnlyError(message)
+
+
+def check_account_type(account_type: str | None) -> None:
+    """Refuse an account type that reads as live, if IB reports a type at all."""
     if account_type is not None and any(
         word in account_type.upper() for word in _LIVE_TYPE_WORDS
     ):
@@ -105,9 +112,10 @@ def check_paper(
 
 def quiet_ib_logging() -> None:
     """Keep ib_async's log records, which hold whole account records, off the screen."""
-    logger = logging.getLogger('ib_async')
-    logger.addHandler(logging.NullHandler())
-    logger.propagate = False
+    for name in ('ib_async', 'asyncio'):
+        logger = logging.getLogger(name)
+        logger.addHandler(logging.NullHandler())
+        logger.propagate = False
 
 
 def checked_facts(
@@ -145,9 +153,10 @@ def write_result(
     facts: Mapping[str, Fact],
     *,
     now: datetime,
-    directory: Path = RESULTS,
+    directory: Path | None = None,
 ) -> Path:
     """Write a stage's checked facts as one JSON file and print them; return the file."""
+    directory = RESULTS if directory is None else directory
     directory.mkdir(exist_ok=True)
     stamp = now.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')
     path = directory / f'{name}-{stage}-{stamp}.json'

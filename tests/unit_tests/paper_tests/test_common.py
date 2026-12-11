@@ -5,18 +5,20 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
-from tests.paper_tests import connection, history, hours
+from tests.paper_tests import common, connection, gateway, history, hours
 from tests.paper_tests.common import (
     ROOT,
     PaperOnlyError,
     Settings,
-    check_paper,
+    check_account_type,
+    check_managed,
     checked_facts,
     read_dotenv,
     settings_from,
@@ -80,6 +82,17 @@ def test_a_port_that_is_not_a_whole_number_is_refused(bad: str):
         settings_from(ENV | {'QT_IB_PORT': bad})
 
 
+def test_client_id_zero_is_refused():
+    """With it, ib_async takes over orders that were placed by hand."""
+    with pytest.raises(PaperOnlyError, match='must not be 0'):
+        settings_from(ENV | {'QT_IB_CLIENT_ID': '0'})
+
+
+def test_an_empty_host_means_this_machine():
+    """As when it is not set at all."""
+    assert settings_from(ENV | {'QT_IB_HOST': ''}).host == '127.0.0.1'
+
+
 def test_a_command_never_runs_in_ci():
     """Even with every setting present."""
     with pytest.raises(PaperOnlyError, match='do not run in CI'):
@@ -87,13 +100,19 @@ def test_a_command_never_runs_in_ci():
 
 
 def test_a_dotenv_file_is_read_as_plain_key_value_lines(tmp_path: Path):
-    """Comments and quotes are handled; a missing file is no settings."""
+    """Comments, quotes, a byte-order mark and `export` are handled; a missing file is no settings."""
     file = tmp_path / '.env'
     file.write_text(
-        '# local only\nQT_IB_PORT=4002\nQT_IB_ACCOUNT = "DU0000001"\n\nnot a setting\n'
+        '\ufeff# local only\nQT_IB_PORT=4002\nQT_IB_ACCOUNT = "DU0000001"\n\nnot a setting\n'
+        'export QT_IB_CLIENT_ID=17\n',
+        encoding='utf-8',
     )
 
-    assert read_dotenv(file) == {'QT_IB_PORT': '4002', 'QT_IB_ACCOUNT': PAPER}
+    assert read_dotenv(file) == {
+        'QT_IB_PORT': '4002',
+        'QT_IB_ACCOUNT': PAPER,
+        'QT_IB_CLIENT_ID': '17',
+    }
     assert read_dotenv(tmp_path / 'absent') == {}
 
 
@@ -102,8 +121,7 @@ def test_a_dotenv_file_is_read_as_plain_key_value_lines(tmp_path: Path):
 
 def test_the_gateway_must_manage_exactly_the_named_paper_account():
     """One account, and that one."""
-    check_paper(SETTINGS, [PAPER], None)
-    check_paper(SETTINGS, [PAPER], 'INDIVIDUAL')
+    check_managed(SETTINGS, [PAPER])
 
     for managed in (
         [],
@@ -113,14 +131,17 @@ def test_the_gateway_must_manage_exactly_the_named_paper_account():
         [PAPER, 'U7654321'],
     ):
         with pytest.raises(PaperOnlyError, match='not exactly') as refused:
-            check_paper(SETTINGS, managed, None)
+            check_managed(SETTINGS, managed)
         assert all(account not in str(refused.value) for account in [PAPER, *managed])
 
 
 def test_an_account_type_that_reads_as_live_stops_the_command():
-    """If IB says so, believe it."""
+    """If IB says so, believe it; a type that says nothing of the kind passes."""
+    check_account_type(None)
+    check_account_type('INDIVIDUAL')
+
     with pytest.raises(PaperOnlyError, match='reads as live'):
-        check_paper(SETTINGS, [PAPER], 'Live Individual')
+        check_account_type('Live Individual')
 
 
 # Output.
@@ -253,6 +274,7 @@ def test_the_history_command_reports_counts_dates_and_decimals_but_no_prices():
         'ratio_steps': 2,
         'ratio_falls': 0,
         'first_ratio_millionths': 992000,
+        'step_threshold_millionths': 34,
     }
     assert checked_facts(facts, allowed=history.FIELDS, settings=SETTINGS) == facts
 
@@ -307,6 +329,233 @@ def test_the_hours_command_reports_the_hours_as_ib_wrote_them():
         1,
     )
     assert checked_facts(facts, allowed=hours.FIELDS, settings=SETTINGS) == facts
+
+
+def test_prices_with_two_decimals_do_not_turn_rounding_into_dividend_steps():
+    """One real step of 0.4% among 250 days of cent-rounded prices."""
+    days = [date(2025, 1, 1) + timedelta(days=n) for n in range(250)]
+    trades = [Decimal(600) + Decimal(n % 9) / 7 for n in range(250)]
+    adjusted = [
+        p * (Decimal('0.996') if n < 120 else Decimal(1)) for n, p in enumerate(trades)
+    ]
+    cents = Decimal('0.01')
+
+    facts = history.describe(
+        [(day, price.quantize(cents)) for day, price in zip(days, trades, strict=True)],
+        [
+            (day, price.quantize(cents))
+            for day, price in zip(days, adjusted, strict=True)
+        ],
+        today_in_new_york=days[-1],
+    )
+
+    assert (facts['ratio_steps'], facts['ratio_falls']) == (1, 0)
+    assert facts['step_threshold_millionths'] == 67
+
+
+# The commands against a made-up Gateway.
+
+
+class FakeGateway:
+    """Stands in for `ib_async.IB` and records every call, in order."""
+
+    calls: ClassVar[list[str]] = []
+    managed: ClassVar[list[str]] = [PAPER]
+    account_type: ClassVar[str] = 'INDIVIDUAL'
+    refuse_connection: ClassVar[bool] = False
+    bars: ClassVar[list[Any]] = []
+    details: ClassVar[list[Any]] = []
+    RequestTimeout: float = 0
+
+    def connect(self, host: str, port: int, **options: Any) -> None:
+        """Record how the connection was asked for."""
+        fetch, readonly = options['fetchFields'].value, options['readonly']
+        self.calls.append(f'connect {host}:{port} fetch={fetch} readonly={readonly}')
+        if self.refuse_connection:
+            raise ConnectionRefusedError(61, f'refused for {options["account"]}')
+
+    def managedAccounts(self) -> list[str]:  # noqa: N802 - ib_async's name
+        """Return the accounts the made-up Gateway manages."""
+        self.calls.append('managedAccounts')
+        return self.managed
+
+    def accountSummary(self, account: str) -> list[Any]:  # noqa: N802 - ib_async's name
+        """Return a summary with the account type in it."""
+        self.calls.append('accountSummary')
+        return [
+            SimpleNamespace(tag='AccountType', value=self.account_type, account=account)
+        ]
+
+    def reqCurrentTime(self) -> datetime:  # noqa: N802 - ib_async's name
+        """Return the server's clock."""
+        self.calls.append('reqCurrentTime')
+        return NOW
+
+    def reqHistoricalData(self, contract: Any, **options: Any) -> list[Any]:  # noqa: N802 - ib_async's name
+        """Return the canned bars."""
+        self.calls.append(
+            f'reqHistoricalData {contract.symbol} {options["whatToShow"]}'
+        )
+        return self.bars
+
+    def reqContractDetails(self, contract: Any) -> list[Any]:  # noqa: N802 - ib_async's name
+        """Return the canned contract details."""
+        self.calls.append(f'reqContractDetails {contract.symbol}')
+        return self.details
+
+    def disconnect(self) -> None:
+        """Record the disconnect."""
+        self.calls.append('disconnect')
+
+
+CONNECT = 'connect 127.0.0.1:4002 fetch=0 readonly=True'
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> type[FakeGateway]:
+    """Point the commands at the made-up Gateway and a temporary output folder."""
+    monkeypatch.setattr(gateway, 'IB', FakeGateway)
+    monkeypatch.setattr(gateway, 'load_settings', lambda: settings_from(ENV))
+    monkeypatch.setattr(common, 'RESULTS', tmp_path)
+    FakeGateway.calls = []
+    FakeGateway.managed = [PAPER]
+    FakeGateway.account_type = 'INDIVIDUAL'
+    FakeGateway.refuse_connection = False
+    FakeGateway.bars = [
+        SimpleNamespace(date=date(2026, 12, 10), close=Decimal('600.10')),
+        SimpleNamespace(date=date(2026, 12, 11), close=Decimal('601.20')),
+    ]
+    FakeGateway.details = [
+        SimpleNamespace(
+            timeZoneId='US/Eastern',
+            tradingHours='20261211:0400-20261211:2000',
+            liquidHours='20261211:0930-20261211:1600',
+        )
+    ]
+    return FakeGateway
+
+
+def test_nothing_is_requested_before_the_account_is_known_to_be_the_paper_one(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str]
+):
+    """The connection asks for nothing at startup; the managed accounts come with the handshake."""
+    connection.main(['tests.paper_tests.connection', 'check'])
+
+    assert fake.calls == [
+        CONNECT,
+        'managedAccounts',
+        'accountSummary',
+        'reqCurrentTime',
+        'disconnect',
+    ]
+    printed = capsys.readouterr()
+    assert json.loads(printed.out)['account_type'] == 'INDIVIDUAL'
+    assert PAPER not in printed.out + printed.err
+
+
+@pytest.mark.parametrize('managed', [['U7654321'], [PAPER, 'DU0000002'], []])
+def test_a_gateway_that_manages_another_account_is_left_at_once(
+    fake: type[FakeGateway],
+    capsys: pytest.CaptureFixture[str],
+    managed: list[str],
+    tmp_path: Path,
+):
+    """No request follows the handshake, nothing is written and no id is printed."""
+    fake.managed = managed
+
+    with pytest.raises(SystemExit) as stopped:
+        history.main(['tests.paper_tests.history', 'daily'])
+
+    assert stopped.value.code == 1
+    assert fake.calls == [CONNECT, 'managedAccounts', 'disconnect']
+    printed = capsys.readouterr()
+    assert printed.out == ''
+    assert printed.err.startswith('stopped: the Gateway manages')
+    assert all(account not in printed.err for account in [PAPER, *managed])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_account_type_that_reads_as_live_ends_the_command_after_one_request(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str]
+):
+    """The account type is the first thing asked."""
+    fake.account_type = 'LIVE'
+
+    with pytest.raises(SystemExit):
+        hours.main(['tests.paper_tests.hours', 'show'])
+
+    assert fake.calls == [CONNECT, 'managedAccounts', 'accountSummary', 'disconnect']
+    assert (
+        capsys.readouterr().err
+        == 'stopped: IB reports an account type that reads as live\n'
+    )
+
+
+def test_a_gateway_that_cannot_be_reached_stops_the_command_without_a_traceback(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str]
+):
+    """The error's own text, which could hold anything, is not printed."""
+    fake.refuse_connection = True
+
+    with pytest.raises(SystemExit):
+        connection.main(['tests.paper_tests.connection', 'check'])
+
+    assert capsys.readouterr().err == (
+        'stopped: cannot connect to the Gateway (ConnectionRefusedError)\n'
+    )
+
+
+def test_the_history_command_asks_for_both_series_and_reports_them(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    """One file, the same text printed, and no price in either."""
+    history.main(['tests.paper_tests.history', 'daily'])
+
+    assert fake.calls[3:5] == [
+        'reqHistoricalData SPY TRADES',
+        'reqHistoricalData SPY ADJUSTED_LAST',
+    ]
+    (written,) = tmp_path.iterdir()
+    report = json.loads(written.read_text())
+    assert (
+        report['trades_bars'],
+        report['last_day'],
+        report['trades_most_decimals'],
+    ) == (
+        2,
+        '2026-12-11',
+        1,
+    )
+    assert '600' not in written.read_text()
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_an_answer_with_no_bars_is_not_reported_as_a_result(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    """A request that timed out returns nothing; zeros would read as facts about IB."""
+    fake.bars = []
+
+    with pytest.raises(SystemExit) as stopped:
+        history.main(['tests.paper_tests.history', 'daily'])
+
+    assert stopped.value.code == 1
+    assert 'IB returned no bars' in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_hours_command_reports_what_ib_returned_or_says_there_was_nothing(
+    fake: type[FakeGateway], capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    """Details, and then no details."""
+    hours.main(['tests.paper_tests.hours', 'show'])
+    assert json.loads(capsys.readouterr().out)['time_zone'] == 'US/Eastern'
+
+    fake.details = []
+    with pytest.raises(SystemExit):
+        hours.main(['tests.paper_tests.hours', 'show'])
+    assert 'no contract details' in capsys.readouterr().err
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 # The commands themselves.

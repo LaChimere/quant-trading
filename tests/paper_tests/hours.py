@@ -29,19 +29,19 @@ def describe(time_zone: str, trading_hours: str, liquid_hours: str) -> dict[str,
 
 def main(argv: list[str]) -> None:
     """Run the one stage of this command."""
-    gateway.run({'show': None}, argv)
+    gateway.stage(frozenset({'show'}), argv)
     from ib_async import Stock
 
     try:
         settings = gateway.load_settings()
-        with gateway.read_only_gateway(settings) as ib:
+        with gateway.paper_gateway(settings) as (ib, _):
             details = ib.reqContractDetails(Stock('SPY', 'SMART', 'USD'))
     except PaperOnlyError as error:
         gateway.stop(error)
         return
     if not details:
-        print('IB returned no contract details for SPY', file=sys.stderr)
-        raise SystemExit(1)
+        gateway.stop('IB returned no contract details for SPY')
+        return
     first = details[0]
     facts = describe(first.timeZoneId, first.tradingHours, first.liquidHours)
     now = datetime.now(UTC)
