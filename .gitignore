@@ -2,6 +2,8 @@
 # Research notes, prototypes and raw data stay out of the repository.
 /research/
 paper_results/
+/config/
+/reports/
 # Local agent worktrees hold other checkouts of this repository.
 .claude/worktrees/
 # Secrets
