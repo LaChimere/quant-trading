@@ -159,6 +159,96 @@ def test_a_strategys_weights_add_up_to_one_at_most():
     )
 
 
+def test_every_weight_is_checked_before_any_share_is_counted():
+    """The error does not depend on which weight comes first."""
+    prices = {SPY: Decimal(100)}
+    weights = [Weight('s', SPY, Decimal('0.6')), Weight('s', QQQ, Decimal('0.6'))]
+
+    for order in (weights, weights[::-1]):
+        with pytest.raises(ValueError, match=f'no price for instrument {QQQ}'):
+            target_shares(order, prices, capital=Decimal(1000), cash_buffer_rate=RATE)
+    with pytest.raises(ValueError, match=f'the weight of s in {SPY} is more than 1'):
+        target_shares(
+            [Weight('s', SPY, Decimal('1.5'))],
+            prices,
+            capital=Decimal(1000),
+            cash_buffer_rate=RATE,
+        )
+
+
+@pytest.mark.parametrize('name', ['s ', ' s', '', ' '])
+def test_a_strategy_id_has_no_spaces_around_it(name: str):
+    """`s` and `s ` would count as two strategies."""
+    with pytest.raises(TypeError, match='strategy_id'):
+        target_shares(
+            [Weight(name, SPY, ONE)],
+            {SPY: Decimal(100)},
+            capital=Decimal(1000),
+            cash_buffer_rate=RATE,
+        )
+
+
+def test_while_the_cap_binds_the_target_is_a_constant_value():
+    """A 1% rise sells about 1% of the shares, and a fall buys them back."""
+    at_500 = shares('1', '500', '100000')
+    at_505 = shares('1', '505', '100000')
+    at_495 = shares('1', '495', '100000')
+
+    assert (at_500, at_505, at_495) == (199, 197, 201)
+
+
+def test_while_the_net_value_binds_a_price_move_barely_moves_the_target():
+    """All in one instrument: the net value moves with the price, so the shares stay."""
+    held, cash = 199, Decimal('0.50')
+    for price in (Decimal(495), Decimal(500), Decimal(505)):
+        capital = sizing_capital(
+            configured_cap=Decimal(10**9), net_value=cash + held * price
+        )
+        (target,) = target_shares(
+            [Weight('s', SPY, ONE)],
+            {SPY: price},
+            capital=capital,
+            cash_buffer_rate=RATE,
+        )
+        assert held - target.quantity in {0, 1}
+
+
+def test_a_buy_can_be_blocked_when_the_net_value_was_taken_at_a_higher_price():
+    """Blocked, not overspent: 100 shares marked at 102 and sized at 100 want a 101st."""
+    limits = Limits(
+        instruments=frozenset({SPY}),
+        per_order_cap=Decimal(10**9),
+        precautionary_limit=Decimal(10**9),
+        max_orders=5,
+        minimum_trade_value=Decimal('0.01'),
+        cash_buffer_rate=RATE,
+        manual_buy_cap=Decimal(10**8),
+    )
+    capital = sizing_capital(
+        configured_cap=Decimal(10**9), net_value=Decimal(100 * 102)
+    )
+    targets = target_shares(
+        [Weight('s', SPY, ONE)],
+        {SPY: Decimal(100)},
+        capital=capital,
+        cash_buffer_rate=RATE,
+    )
+
+    plan = plan_orders(
+        targets=net_targets(targets),
+        positions={SPY: 100},
+        working_buys={},
+        working_sells={},
+        prices={SPY: Decimal(100)},
+        cash=Decimal(0),
+        limits=limits,
+    )
+
+    assert net_targets(targets) == {SPY: 101}
+    assert plan.orders == ()
+    assert len(plan.blocked) == 1
+
+
 def test_a_strategy_has_one_weight_per_instrument():
     """Two would contradict each other."""
     twice = [Weight('s', SPY, Decimal('0.2')), Weight('s', SPY, Decimal('0.3'))]

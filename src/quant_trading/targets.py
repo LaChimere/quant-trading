@@ -40,9 +40,10 @@ def sizing_capital(*, configured_cap: Decimal, net_value: Decimal) -> Decimal:
 
     It is the smaller of a cap from the owner's local configuration and the
     account's net value, so gains and losses change the size up to the cap
-    and money beyond the cap is left alone. Provisional: see the module's
-    note. A net value of zero or less leaves nothing to size from and is
-    refused.
+    and money beyond the cap is left alone as cash. While the cap is the
+    smaller, the target is a constant value: shares are sold after a rise
+    and bought after a fall. Provisional: see the module's note. A net value
+    of zero or less leaves nothing to size from and is refused.
     """
     cap = require_amount('configured_cap', configured_cap, above_zero=True)
     net = require_amount('net_value', net_value, above_zero=True)
@@ -61,34 +62,47 @@ def target_shares(
     The shares are the capital times the weight, divided by the price raised
     by the cash buffer rate, rounded down. The buffer is counted here because
     a buy sized from the whole amount would fail the cash check, which adds
-    the same rate to every buy. For one instrument and a capital no larger
-    than the account's net value, the buy this target leads to passes that
-    check; a change from one instrument to another may still fail it,
-    because the check also counts a buffer on the sell.
+    the same rate to every buy.
+
+    The buy this leads to passes the cash check when one instrument is
+    traded, no order is working, and the capital is no more than the cash
+    plus the shares held at this same price. It can still be blocked, never
+    overspent, when the account's net value was taken at a higher price than
+    the one used here, when a sell is working, or when one instrument is
+    exchanged for another.
 
     Each strategy has at most one weight per instrument, and each strategy's
-    weights add up to 1 or less.
+    weights add up to 1 or less. Every weight is checked before any share
+    count is made.
     """
     capital = require_amount('capital', capital, above_zero=True)
     rate = require_amount('cash_buffer_rate', cash_buffer_rate, below=_ONE)
-    totals: dict[str, Decimal] = {}
     seen: set[tuple[str, int]] = set()
+    checked: list[tuple[str, int, Decimal, Decimal]] = []
+    for item in weights:
+        strategy_id, contract_id = _key(item, seen)
+        weight = require_amount(
+            f'weight of {strategy_id} in {contract_id}', item.weight, below=Decimal(2)
+        )
+        if weight > _ONE:
+            message = f'the weight of {strategy_id} in {contract_id} is more than 1'
+            raise ValueError(message)
+        checked.append((strategy_id, contract_id, weight, _price(prices, contract_id)))
     targets: list[Target] = []
     with decimal.localcontext(EXACT):
-        for item in weights:
-            strategy_id, contract_id = _key(item, seen)
-            weight = require_amount(
-                f'weight of {strategy_id}', item.weight, below=Decimal(2)
-            )
-            price = _price(prices, contract_id)
-            total = totals.get(strategy_id, Decimal(0)) + weight
-            if total > _ONE:
+        totals: dict[str, Decimal] = {}
+        for strategy_id, _, weight, _ in checked:
+            totals[strategy_id] = totals.get(strategy_id, Decimal(0)) + weight
+            if totals[strategy_id] > _ONE:
                 message = f'the weights of {strategy_id} add up to more than 1'
                 raise ValueError(message)
-            totals[strategy_id] = total
+        for strategy_id, contract_id, weight, price in checked:
             quantity = int((capital * weight) // (price * (_ONE + rate)))
             if quantity > MAX_SHARES:
-                message = f'the target for {contract_id} is {quantity} shares, more than {MAX_SHARES}'
+                message = (
+                    f'the target for {contract_id} is {quantity} shares, '
+                    f'more than {MAX_SHARES}'
+                )
                 raise ValueError(message)
             targets.append(Target(strategy_id, contract_id, quantity, price))
     return targets
@@ -96,8 +110,12 @@ def target_shares(
 
 def _key(item: Weight, seen: set[tuple[str, int]]) -> tuple[str, int]:
     """Return a weight's strategy and instrument, refusing a repeat or a wrong kind."""
-    if type(item.strategy_id) is not str or not item.strategy_id.strip():
-        message = f'strategy_id must be a non-empty string, got {item.strategy_id!r}'
+    if (
+        type(item.strategy_id) is not str
+        or item.strategy_id.strip() != item.strategy_id
+        or not item.strategy_id
+    ):
+        message = f'strategy_id must be a non-empty string without spaces around it, got {item.strategy_id!r}'
         raise TypeError(message)
     key = (item.strategy_id, require_contract_id('contract_id', item.contract_id))
     if key in seen:
