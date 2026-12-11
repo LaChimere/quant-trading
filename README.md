@@ -84,3 +84,33 @@ line starting with `stopped:` and nothing else. Tell the agent what was printed 
 words, including a `stopped:` line; do not share the files, tracebacks or screenshots.
 Run `history daily` again on a later day and once more after SPY's next ex-dividend
 date: how the answers change is what matters most.
+
+### The first order test
+
+`moo` sends **one share of SPY** to the paper account as a market-on-open order and
+checks whether it survives a disconnect. For `place` and `cancel`, turn the Gateway's
+Read-Only API setting **off**; they ask for a yes before anything is sent, showing
+the last four characters of the account id.
+
+1. After the close, or on a weekend:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo place
+```
+
+2. Then, one at a time: disconnect and reconnect; restart the Gateway; log out and in
+   again. After each:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo check
+```
+
+3. To take the order back before the open:
+
+```bash
+uv run --locked python -m tests.paper_tests.moo cancel
+```
+
+If you let it fill instead, run `check` again after the open. The share then stays in
+the paper account; close it by hand when you like. `place` refuses to send a second
+order while the first is open or its record is left, and `cancel` clears both.

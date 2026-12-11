@@ -3,7 +3,7 @@
 import os
 import sys
 from contextlib import contextmanager
-lazy from collections.abc import Generator
+lazy from collections.abc import Callable, Generator
 
 lazy from ib_async import IB, StartupFetchNONE
 
@@ -28,9 +28,32 @@ def load_settings() -> Settings:
     return settings_from({**read_dotenv(ROOT / '.env'), **os.environ})
 
 
+def confirm(
+    settings: Settings, action: str, *, ask: Callable[[str], str] | None = None
+) -> None:
+    """Ask the owner before a stage that places or cancels an order; anything but yes stops.
+
+    The question shows that the account is the paper one and the last four
+    characters of its id, and nothing more of it.
+    """
+    question = f'Paper account ending in {settings.account[-4:]}. {action} [y/N] '
+    try:
+        answer = input(question) if ask is None else ask(question)
+    except EOFError:
+        answer = ''
+    if answer.strip().lower() not in {'y', 'yes'}:
+        message = 'not confirmed; nothing was sent'
+        raise PaperOnlyError(message)
+
+
 @contextmanager
-def paper_gateway(settings: Settings) -> Generator[tuple[IB, str | None]]:
+def paper_gateway(
+    settings: Settings, *, orders: bool = False
+) -> Generator[tuple[IB, str | None]]:
     """Connect, make sure the account is the paper one, and disconnect at the end.
+
+    `orders` is for a stage that places or cancels an order; such a stage
+    also calls `confirm` before it sends anything.
 
     The connection asks for nothing at startup. The list of managed accounts
     comes with the handshake and is checked before any request is made; the
@@ -49,7 +72,7 @@ def paper_gateway(settings: Settings) -> Generator[tuple[IB, str | None]]:
             settings.port,
             clientId=settings.client_id,
             timeout=_CONNECT_SECONDS,
-            readonly=True,
+            readonly=not orders,
             account=settings.account,
             fetchFields=StartupFetchNONE,
         )
