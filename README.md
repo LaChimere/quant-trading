@@ -35,6 +35,7 @@ src/quant_trading/
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
+├── paper_tests/        # commands the owner runs against the paper account
 └── repo_tests/         # checks of the repository itself
 ```
 
@@ -46,6 +47,34 @@ uv run --locked pytest
 
 GitHub Actions runs the gate and the tests on every pull request
 (`.github/workflows/ci.yml`).
+
+## Paper tests
+
+These are commands the owner runs with IB Gateway logged in to the **paper** account
+(design section 9.1). pytest and CI never run them, and none of the three below sends
+an order. Put the settings in a git-ignored `.env` at the repository's root:
+
+```text
+QT_IB_PORT=4002
+QT_IB_CLIENT_ID=17
+QT_IB_ACCOUNT=<the paper account id, DU and digits>
+```
+
+```bash
+uv run --locked python -m tests.paper_tests.connection check
+```
+
+```bash
+uv run --locked python -m tests.paper_tests.history daily
+```
+
+```bash
+uv run --locked python -m tests.paper_tests.hours show
+```
+
+Each prints a few facts and writes them to `paper_results/`, which git ignores. The
+facts hold no account id, order or amount. Tell the agent the outcome in words; do not
+share the files, tracebacks or screenshots.
 
 ## Fix
 
