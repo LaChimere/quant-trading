@@ -453,6 +453,23 @@ def _kill_config(root: _Table, base: Path) -> KillConfig:
     return KillConfig(mode, account, gateway, paths, timedelta(seconds=timeout))
 
 
+def load_flag_config(path: Path) -> tuple[str, Path]:
+    """Read only the account id and the ledger's path.
+
+    This is all it takes to set the kill switch, when the rest of what the
+    kill switch needs cannot be read.
+    """
+    _, values = _read(path)
+    try:
+        root = _Table('configuration', values)
+        account = root.table('account').text('id', _ACCOUNT)
+        return account, _path(root.table('paths'), 'ledger', path.resolve().parent)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from error
+
+
 def load_kill_config(path: Path) -> KillConfig:
     """Read from a configuration file only what the kill switch needs.
 

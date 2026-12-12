@@ -8,6 +8,7 @@ hands over simulated ones. Nothing here chooses between them.
 """
 
 import argparse
+import contextlib
 import os
 import sqlite3
 import subprocess
@@ -74,8 +75,13 @@ class StreamConsole:
         self._stdout = stdout
 
     def say(self, line: str) -> None:
-        """Show one line."""
-        print(line, file=self._stdout, flush=True)
+        """Show one line; a screen that is gone stops nothing.
+
+        The kill switch reports while it cancels. A closed pipe or a closed
+        stream must not keep it from cancelling, so the line is dropped.
+        """
+        with contextlib.suppress(OSError, ValueError):
+            print(line, file=self._stdout, flush=True)
 
     def ask(self, question: str) -> str:
         """Show a question and return one line of answer; empty at the end of input.
@@ -265,7 +271,8 @@ def main(
     0 for sent, for nothing to do and for a run that only settled; 1 for
     stopped by a check, a failure, a rejection, an order still resting or the
     kill switch; 2 for wrong usage or configuration. The last line shown says
-    how the run ended.
+    how the run ended; after `kill` and `cancel` a warning about the paths
+    may follow it.
     """
     arguments = _parser().parse_args(list(argv))
     console = StreamConsole(stdin, stdout)
@@ -278,4 +285,8 @@ def main(
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status
         ending = Ending(1, f'stopped: {type(error).__name__}')
     console.say(ending.line)
+    if arguments.command in kill_cli.COMMANDS:
+        # After the ending: git can be slow, and the ending must not wait for it.
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            kill_cli.warn_about_paths(arguments, console)
     return ending.status

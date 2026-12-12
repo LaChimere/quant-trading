@@ -13,19 +13,21 @@ keep an order working. `clear` is as strict as a run.
 import contextlib
 import sqlite3
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol
 lazy from argparse import Namespace
 lazy from collections.abc import Callable
-lazy from datetime import datetime
 lazy from pathlib import Path
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.ledger.store import Ledger
+from quant_trading.orders.states import UNFINISHED_ORDER_STATES
 from quant_trading.run import kill
 from quant_trading.run.config import (
     ConfigError,
     check_paths_are_private,
     load_config,
+    load_flag_config,
     load_kill_config,
 )
 from quant_trading.run.lock import RunLockHeldError, lock_path
@@ -134,6 +136,11 @@ def _flag(work: _Work) -> str:
     return f'the kill switch is {"set" if is_set else "NOT set"}'
 
 
+def _no_lock(error: OSError) -> str:
+    """Name a failure of the run lock's file without its path."""
+    return f'the run lock could not be used: {type(error).__name__}'
+
+
 def _kill(arguments: Namespace, work: _Work) -> tuple[int, str]:
     try:
         report = kill.kill(
@@ -149,8 +156,9 @@ def _kill(arguments: Namespace, work: _Work) -> tuple[int, str]:
         # Whatever failed, the owner must learn where the kill switch stands.
         kind = str(error) if isinstance(error, BrokerError) else type(error).__name__
         return 1, (
-            f'stopped: the kill switch failed ({kind}); {_flag(work)}; what IB '
-            f'lists is not known; {_FALLBACK}'
+            f'stopped: the kill switch failed ({kind}); {_flag(work)}; the lines '
+            'above show the cancels that went out, and what IB lists now is not '
+            f'known; {_FALLBACK}'
         )
     for order in report.cancels_sent:
         work.screen.say(f'cancel sent: {order}')
@@ -174,22 +182,33 @@ def _cancel(arguments: Namespace, work: _Work) -> tuple[int, str]:
     held = {order.client_order_id for order in work.ledger.account_orders(work.account)}
     if name not in held:
         return USAGE, f'usage: order {name} is not an order of this account'
-    report = kill.cancel_one(
-        work.account,
-        work.client_id,
-        name,
-        work.ledger,
-        work.lock,
-        work.timing,
-        work.tools,
-    )
+    try:
+        report = kill.cancel_one(
+            work.account,
+            work.client_id,
+            name,
+            work.ledger,
+            work.lock,
+            work.timing,
+            work.tools,
+        )
+    except OSError as error:
+        return 1, f'stopped: {_no_lock(error)}; no cancel was sent'
     _show(work.screen, report.still_listed, (), report.problem)
     if not (report.quiet and report.still_listed == () and not report.problem):
         return 1, f'stopped: it is not confirmed that order {name} is cancelled'
     if not report.cancels_sent:
-        return 0, (
-            f'not listed: IB does not list order {name}, so no cancel was sent; '
+        state = {
+            order.client_order_id: order.state
+            for order in work.ledger.account_orders(work.account)
+        }.get(name)
+        known = (
             'it may have filled or been cancelled already'
+            if state is None or state in UNFINISHED_ORDER_STATES
+            else f'the ledger holds it as {state.value}'
+        )
+        return 0, (
+            f'not listed: IB does not list order {name}, so no cancel was sent; {known}'
         )
     return 0, f'cancel sent: IB no longer lists order {name}'
 
@@ -197,15 +216,18 @@ def _cancel(arguments: Namespace, work: _Work) -> tuple[int, str]:
 def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
     if not work.ledger.kill_switch_is_set(work.account):
         return 0, 'the kill switch was not set; nothing was changed'
-    report = kill.clear(
-        work.account,
-        work.client_id,
-        arguments.reason,
-        work.ledger,
-        work.lock,
-        work.timing,
-        work.tools,
-    )
+    try:
+        report = kill.clear(
+            work.account,
+            work.client_id,
+            arguments.reason,
+            work.ledger,
+            work.lock,
+            work.timing,
+            work.tools,
+        )
+    except OSError as error:
+        return 1, f'stopped: {_no_lock(error)}; the kill switch stays set'
     _show(work.screen, report.still_listed, report.unsettled, report.problem)
     if report.cleared:
         return 0, 'kill switch cleared'
@@ -274,12 +296,52 @@ def command(
         config = load_kill_config(file)
         ports = build_ports(config)
     except ConfigError as error:
+        if arguments.command == KILL:
+            return USAGE, f'usage: {error}; {_flag_alone(file, arguments.reason)}'
         return USAGE, f'usage: {error}'
-    ending = _under_ledger(arguments, config, ports, screen)
-    if arguments.command != CLEAR:
-        # Asked only now: git can be missing or slow, and the orders come first.
-        try:
-            check_paths_are_private(file, config)
-        except ConfigError as error:
-            screen.say(f'warning: {error}')
-    return ending
+    return _under_ledger(arguments, config, ports, screen)
+
+
+def _flag_alone(file: Path, reason: str) -> str:
+    """Set the kill switch when the Gateway's part of the configuration is unusable.
+
+    The flag needs only the account and the ledger, so a mistake in the
+    Gateway's settings or the timing must not leave a run free to send.
+    Returns what the last line says about the flag.
+    """
+    not_set = f'the kill switch is NOT set and no cancel was tried; {_FALLBACK}'
+    try:
+        account, path = load_flag_config(file)
+        if not path.exists():
+            return not_set
+        ledger = Ledger.open(path)
+    except ConfigError, ValueError, OSError, sqlite3.Error:
+        return not_set
+    try:
+        ledger.set_kill_switch(
+            account, is_set=True, reason=reason or kill.NO_REASON, at=datetime.now(UTC)
+        )
+    except ValueError, OSError, sqlite3.Error:
+        return not_set
+    finally:
+        ledger.close()
+    return f'the kill switch is set, but no cancel was tried; {_FALLBACK}'
+
+
+def warn_about_paths(arguments: Namespace, screen: Screen) -> None:
+    """Say, after `kill` or `cancel` has ended, when a path could be committed.
+
+    Asked only then: git can be missing or slow, and the orders come first.
+    `clear` made the check before it did anything.
+    """
+    if arguments.command == CLEAR:
+        return
+    try:
+        config = load_kill_config(arguments.config)
+    except ConfigError:
+        # The ending has said so already.
+        return
+    try:
+        check_paths_are_private(arguments.config, config)
+    except ConfigError as error:
+        screen.say(f'warning: {error}')

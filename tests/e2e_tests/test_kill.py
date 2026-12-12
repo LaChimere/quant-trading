@@ -106,6 +106,12 @@ def test_the_drill_sets_the_flag_cancels_and_lets_a_run_go_on_after_clearing(
     assert resting.run('settle').status == 0
     assert state_of(resting, ORDER) is OrderState.CANCELLED
 
+    final = resting.run('cancel', '--order', ORDER)
+    assert final.last_line == (
+        f'not listed: IB does not list order {ORDER}, so no cancel was sent; '
+        'the ledger holds it as cancelled'
+    )
+
 
 def test_kill_ends_a_run_between_two_orders_and_says_what_is_not_settled(
     tmp_path: Path,
@@ -239,3 +245,55 @@ def test_a_mistake_elsewhere_in_the_configuration_does_not_stop_kill_or_cancel(
     assert cleared.status == 2
     assert cleared.last_line.startswith('usage: ')
     assert switch_is_set(resting) is True
+
+
+def test_kill_cancels_although_nobody_reads_what_it_shows(resting: Scene):
+    """As in `kill | head -1`: a line that cannot be written stops no cancel."""
+    process = resting.start('kill')
+    assert process.stdout is not None
+    assert process.stdin is not None
+    process.stdout.close()
+    process.stdin.close()
+
+    process.wait(timeout=60)
+
+    assert open_refs(resting) == []
+    assert switch_is_set(resting) is True
+
+
+def test_kill_sets_the_flag_although_the_gateways_settings_cannot_be_read(
+    resting: Scene,
+):
+    """The flag needs the account and the ledger only; no cancel can be tried."""
+    text = resting.config.read_text(encoding='utf-8')
+    resting.config.write_text(
+        text.replace('connect_seconds = 5', 'connect_seconds = 5\nsurprise = 1'),
+        encoding='utf-8',
+    )
+
+    killed = resting.run('kill')
+
+    assert killed.status == 2
+    assert killed.last_line == (
+        'usage: configuration.gateway has unknown keys: surprise; the kill '
+        'switch is set, but no cancel was tried; cancel by hand as the manual '
+        'fallback says'
+    )
+    assert switch_is_set(resting) is True
+    assert open_refs(resting) == [ORDER]
+
+
+def test_cancel_and_clear_name_a_run_lock_they_cannot_use(resting: Scene):
+    """Neither does anything, and the last line says what was in the way."""
+    locks = resting.folder / 'state' / 'locks'
+    locks.rename(resting.folder / 'state' / 'locks-moved')
+    locks.write_text('in the way', encoding='utf-8')
+
+    cancelled = resting.run('cancel', '--order', ORDER)
+
+    assert cancelled.status == 1
+    assert cancelled.last_line == (
+        'stopped: the run lock could not be used: NotADirectoryError; no cancel '
+        'was sent'
+    )
+    assert open_refs(resting) == [ORDER]
