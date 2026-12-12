@@ -60,8 +60,16 @@ def _check(resolution: Resolution, record: OrderRecord) -> None:
     if resolution.state not in OUTCOMES:
         message = f'an order is resolved as one of {", ".join(OUTCOMES)}'
         raise RunStopError(message)
-    if not resolution.evidence.strip() or len(resolution.evidence) > MAX_EVIDENCE:
-        message = f'the evidence must be 1 to {MAX_EVIDENCE} characters'
+    evidence = resolution.evidence
+    # A line break would let the evidence write a section of its own into the
+    # report, and a control character would reach the owner's terminal.
+    if (
+        not (evidence.strip() and evidence.isprintable())
+        or len(evidence) > MAX_EVIDENCE
+    ):
+        message = (
+            f'the evidence must be 1 to {MAX_EVIDENCE} printable characters on one line'
+        )
         raise RunStopError(message)
     if not held <= filled <= quantity:
         message = (
@@ -95,8 +103,12 @@ def _confirmed(context: Context, resolution: Resolution, record: OrderRecord) ->
     return answer.strip() == record.client_order_id
 
 
-def _record(context: Context, resolution: Resolution, record: OrderRecord) -> None:
-    """Write the resolution to the ledger and to the batch's report."""
+def _record(context: Context, resolution: Resolution, record: OrderRecord) -> str:
+    """Write the resolution to the ledger, then to the batch's report.
+
+    The ledger is the record. Return what to tell the owner when the report
+    did not get its section, or an empty text.
+    """
     now = context.now()
     update = OrderUpdate(
         resolution.state,
@@ -110,17 +122,22 @@ def _record(context: Context, resolution: Resolution, record: OrderRecord) -> No
         f'{resolution.state} with {resolution.filled_quantity} of '
         f'{record.order.quantity} filled'
     )
-    if report.exists():
-        append_section(
-            report,
-            'Owner resolution',
-            [
-                f'- Order: {record.client_order_id}',
-                f'- Recorded: {recorded}',
-                f'- At: {eastern(now)}',
-                f'- Evidence: {resolution.evidence}',
-            ],
+    lines = [
+        f'- Order: {record.client_order_id}',
+        f'- Recorded: {recorded}',
+        f'- At: {eastern(now)}',
+        f'- Evidence: {resolution.evidence}',
+    ]
+    if not report.exists():
+        return f'batch {record.batch_id} has no report, so only the ledger holds it'
+    try:
+        append_section(report, 'Owner resolution', lines)
+    except OSError as error:
+        return (
+            f'the report of batch {record.batch_id} could not be written '
+            f'({type(error).__name__}), so only the ledger holds it'
         )
+    return ''
 
 
 def _resolve(context: Context, resolution: Resolution) -> Ending:
@@ -152,11 +169,22 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     _check(resolution, record)
     if not _confirmed(context, resolution, record):
         return Ending(1, f'stopped: order {name} was left as it is')
-    _record(context, resolution, record)
+    # The owner may have taken any time to answer: the lock and IB are asked again.
+    context.lock.confirm()
+    reason = can_still_fill(ledger, record, read_records(broker), context.now())
+    if reason:
+        return Ending(
+            1,
+            f'stopped: order {name} was left as it is, because since the '
+            f'question {reason}',
+        )
+    unwritten = _record(context, resolution, record)
     context.console.say(
         f'recorded: order {name} is {resolution.state} with '
         f'{resolution.filled_quantity} filled'
     )
+    if unwritten:
+        context.console.say(f'note: {unwritten}')
     settled = settle(ledger, context.account, broker, context.now())
     say_settled(context.console, settled)
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')

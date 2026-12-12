@@ -68,6 +68,20 @@ def test_run_on_a_live_account_is_refused_and_touches_nothing(tmp_path: Path):
     assert list(tmp_path.iterdir()) == [config]
 
 
+def test_resolve_on_a_live_account_is_refused_like_run(tmp_path: Path):
+    """It writes the ledger only, and still is not among the commands named for live."""
+    config = live(tmp_path, 9)
+
+    ran = program(
+        'resolve', '--config', str(config), '--order', 'qt-live-20261204-1-1',
+        '--state', 'expired', '--filled', '0', '--evidence', 'seen',
+    )  # fmt: skip
+
+    assert ran.returncode == 2
+    assert ran.stdout.startswith('usage: resolve is not enabled for a live account')
+    assert list(tmp_path.iterdir()) == [config]
+
+
 def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):
     """It only reads IB; here it gets as far as the Gateway, which is not there."""
     ran = program('settle', '--config', str(live(tmp_path, 9)))

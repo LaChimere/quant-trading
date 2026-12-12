@@ -6,17 +6,21 @@ on Monday 2026-12-07. All values are invented.
 """
 
 import dataclasses
+import signal
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from quant_trading.broker.port import BrokerOrder
 from quant_trading.orders.planning import Side
 from quant_trading.orders.states import BatchState, OrderState, Source
-from tests.e2e_tests.scenario import SPY, Scene, eastern, rising
+from tests.e2e_tests.scenario import ACCOUNT, SPY, Scene, eastern, rising
+from tests.e2e_tests.sim import sent_orders
 from tests.e2e_tests.test_rebalance import (
     BATCH,
     FRIDAY,
     MONDAY,
+    NEXT_SATURDAY,
     ORDER,
     SATURDAY,
     SHARES,
@@ -26,6 +30,7 @@ from tests.e2e_tests.test_rebalance import (
 )
 
 if TYPE_CHECKING:
+    import subprocess
     from pathlib import Path
 
     from tests.e2e_tests.scenario import Ran
@@ -38,6 +43,11 @@ TOO_MANY = (
     f'stopped: the order is for {SHARES} and the ledger counts 0 filled, so it '
     f'cannot have filled {SHARES + 1}'
 )
+LISTED_SINCE = (
+    f'stopped: order {ORDER} was left as it is, because since the question IB '
+    'lists it as open'
+)
+BAD_EVIDENCE = 'stopped: the evidence must be 1 to 500 printable characters on one line'
 EVIDENCE = 'activity statement of 2026-12-07, no trade under this reference'
 
 
@@ -187,7 +197,7 @@ def test_an_order_that_may_still_fill_is_not_resolved(scene: Scene):
     early = resolve(scene)
     assert early.status == 1
     assert 'because its time in force has not ended' in early.last_line
-    assert order_state(scene)[0] in {OrderState.PLANNED, OrderState.SUBMIT_UNKNOWN}
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
 
 
 def test_an_order_ib_lists_as_open_is_not_resolved(scene: Scene):
@@ -199,7 +209,7 @@ def test_an_order_ib_lists_as_open_is_not_resolved(scene: Scene):
 
     assert ran.status == 1
     assert 'because IB lists it as open' in ran.last_line
-    assert order_state(scene)[0] in {OrderState.SUBMITTED, OrderState.PARTIALLY_FILLED}
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
 
 
 @pytest.mark.parametrize(
@@ -219,7 +229,10 @@ def test_an_order_ib_lists_as_open_is_not_resolved(scene: Scene):
             {'filled': SHARES + 1},
             TOO_MANY,
         ),
-        ({'evidence': '   '}, 'stopped: the evidence must be 1 to 500 characters'),
+        ({'evidence': '   '}, BAD_EVIDENCE),
+        ({'evidence': 'seen\n\n## Decision\n\n- approved'}, BAD_EVIDENCE),
+        ({'evidence': 'seen \x1b[2J'}, BAD_EVIDENCE),
+        ({'evidence': 'x' * 501}, BAD_EVIDENCE),
         (
             {'order': 'qt-paper-20261204-9-1'},
             'stopped: the ledger holds no order qt-paper-20261204-9-1 of this account',
@@ -242,8 +255,186 @@ def test_a_resolution_that_cannot_be_recorded_changes_nothing(
     assert order_state(scene) == before == (OrderState.SUBMIT_UNKNOWN, 0)
 
 
-def test_resolve_needs_all_four_arguments(scene: Scene):
-    """Usage errors end with status 2 before anything is opened."""
-    ran = scene.run('resolve', '--order', ORDER, '--state', 'rejected')
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        ('--order', ORDER, '--state', 'expired', '--filled', '0'),
+        ('--order', ORDER, '--state', 'expired', '--evidence', EVIDENCE),
+        ('--order', ORDER, '--filled', '0', '--evidence', EVIDENCE),
+        ('--state', 'expired', '--filled', '0', '--evidence', EVIDENCE),
+        ('--order', ORDER, '--state', 'rejected', '--filled', '0', '--evidence', 'x'),
+        ('--order', ORDER, '--state', 'expired', '--filled', '-1', '--evidence', 'x'),
+        ('--order', ORDER, '--state', 'expired', '--filled', '1.5', '--evidence', 'x'),
+    ],
+)
+def test_wrong_usage_ends_with_status_two(scene: Scene, arguments: tuple[str, ...]):
+    """Each argument is needed, and a state or a share count that is none is refused."""
+    ran = scene.run('resolve', *arguments)
 
     assert ran.status == 2
+    assert not (scene.folder / 'state').exists()
+
+
+def owing_flex(scene: Scene) -> list[str]:
+    """Return the batches that still wait for their comparison with the Flex query."""
+    ledger = scene.ledger()
+    try:
+        return [batch.batch_id for batch in ledger.batches_owing_flex(ACCOUNT)]
+    finally:
+        ledger.close()
+
+
+def test_shares_the_owner_recorded_still_owe_the_flex_comparison(scene: Scene):
+    """No fill is stored for them, and they are the ones Flex most needs to confirm."""
+    lost_from_ib(scene)
+
+    assert resolve(scene, 'filled', SHARES).status == 0
+
+    assert batch_state(scene) is BatchState.CLOSED
+    assert owing_flex(scene) == [BATCH]
+
+
+def test_a_batch_resolved_with_nothing_filled_owes_no_comparison(scene: Scene):
+    """Nothing filled, by IB's record or the owner's: nothing to compare."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+
+    assert resolve(scene).status == 0
+
+    assert owing_flex(scene) == []
+
+
+def test_a_contradicted_resolution_keeps_every_later_run_from_sending(scene: Scene):
+    """The difference stays open, so no batch is prepared, this week or the next."""
+    lost_from_ib(scene)
+    assert resolve(scene).status == 1
+    before = sent_orders(scene.sim)
+
+    for moment in (eastern(MONDAY, '13:00'), eastern(NEXT_SATURDAY, '12:00')):
+        scene.set_clock(moment)
+        later = scene.run()
+        assert later.last_line == 'stopped: a reconciliation difference is open'
+
+    assert sent_orders(scene.sim) == before
+    assert scene.ib.open_orders == []
+
+
+def test_a_resolution_is_recorded_once_and_never_changed(scene: Scene):
+    """A final state never changes: a second resolution, the same or another, records nothing."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+    assert resolve(scene).status == 0
+
+    for state, filled in (('expired', 0), ('filled', SHARES)):
+        again = resolve(scene, state, filled)
+        assert (again.status, again.last_line) == (
+            0,
+            f'nothing to resolve: order {ORDER} is expired with 0 filled',
+        )
+
+    assert order_state(scene) == (OrderState.EXPIRED, 0)
+
+
+def test_part_of_an_order_is_recorded_as_cancelled_with_its_shares(scene: Scene):
+    """Fewer shares than the order: cancelled or expired, with the count the owner gives."""
+    lost_from_ib(scene)
+
+    ran = resolve(scene, 'cancelled', 10)
+
+    assert f'recorded: order {ORDER} is cancelled with 10 filled' in ran.output
+    assert order_state(scene) == (OrderState.CANCELLED, 10)
+    assert f'the ledger holds 10 and IB holds {SHARES}' in ran.output
+    assert owing_flex(scene) == []
+    assert batch_state(scene) is BatchState.SENT
+
+
+def test_the_end_of_input_leaves_the_order(scene: Scene):
+    """A closed standard input answers nothing, which is not the order's id."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+
+    ran = scene.run(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+
+    assert (ran.status, ran.last_line) == (
+        1,
+        f'stopped: order {ORDER} was left as it is',
+    )
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
+
+
+def test_a_missing_report_is_said_and_the_ledger_still_holds_the_resolution(
+    scene: Scene,
+):
+    """The ledger is the record; the report only repeats it."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+    (scene.folder / 'state' / 'reports' / f'{BATCH}.md').unlink()
+
+    ran = resolve(scene)
+
+    assert ran.status == 0
+    assert (
+        f'note: batch {BATCH} has no report, so only the ledger holds it' in ran.output
+    )
+    assert order_state(scene) == (OrderState.EXPIRED, 0)
+
+
+def test_ib_out_of_reach_ends_with_one_line_and_changes_nothing(scene: Scene):
+    """Without IB's records the command cannot tell whether the order may still fill."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+    state = scene.ib
+    state.failing = {'connect'}
+    scene.change_ib(state)
+
+    ran = resolve(scene)
+
+    assert ran.status == 1
+    assert ran.output.count('\n') == 1
+    assert ran.output.startswith('stopped: ')
+    assert order_state(scene) == (OrderState.PLANNED, 0)
+
+
+def waiting_at_the_question(scene: Scene) -> subprocess.Popen[str]:
+    """Start `resolve` for the order that never left and return once it asks."""
+    never_sent(scene)
+    scene.set_clock(eastern(MONDAY, '12:00'))
+    return scene.start_until_asked(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+
+
+def test_an_interrupt_at_the_question_leaves_the_order(scene: Scene):
+    """Control-C ends the command with one line of its own and records nothing."""
+    waiting = waiting_at_the_question(scene)
+    waiting.send_signal(signal.SIGINT)
+
+    ran = scene.answer(waiting, '')
+
+    assert ran.status == 1
+    assert ran.output == '\nstopped: interrupted; the next run settles what was left\n'
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
+
+
+def test_an_order_that_appears_at_ib_during_the_question_is_left(scene: Scene):
+    """The owner may take any time to answer, so IB is read again after the answer."""
+    waiting = waiting_at_the_question(scene)
+    state = scene.ib
+    state.open_orders.append(
+        BrokerOrder(
+            ORDER, 900001, 1, 17, SPY, Side.BUY, SHARES, 'MKT', 'OPG', 'Inactive', 0
+        )
+    )
+    scene.change_ib(state)
+
+    ran = scene.answer(waiting, f'{ORDER}\n')
+
+    assert (ran.status, ran.last_line) == (
+        1,
+        LISTED_SINCE,
+    )
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)

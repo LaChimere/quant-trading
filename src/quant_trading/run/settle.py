@@ -113,14 +113,14 @@ def can_still_fill(
     It may while IB lists an order under its reference as open, and while
     its time in force has not ended: an order IB does not list yet may be
     on its way there. An order whose fill session the calendar does not
-    know cannot be judged by time and counts as ended.
+    know cannot be judged by time, and that is a reason too.
     """
     if any(order.order_ref == record.client_order_id for order in records.open_orders):
         return 'IB lists it as open'
     try:
         session = _session(ledger, record)
-    except _OwnerNeededError:
-        return ''
+    except _OwnerNeededError as error:
+        return f'{error}, so the end of its time in force is not known'
     if not _ended(record, session, now):
         return 'its time in force has not ended'
     return ''
@@ -330,8 +330,11 @@ def reconcile(ledger: Ledger, account: str, broker: Broker, now: datetime) -> li
 def close_batches(ledger: Ledger, account: str, now: datetime) -> list[str]:
     """Close the sent batches that are finished.
 
-    A batch without a fill has nothing to compare with the Flex query, and
-    that is recorded at once; the others keep owing the comparison.
+    A batch in which nothing filled has nothing to compare with the Flex
+    query, and that is recorded at once; the others keep owing the
+    comparison. Nothing filled means that no order counts a share as filled
+    and no fill is stored: shares the owner recorded without a fill are the
+    ones the Flex query most needs to confirm.
     """
     closed: list[str] = []
     for batch in ledger.batches(account, BatchState.SENT):
@@ -339,7 +342,10 @@ def close_batches(ledger: Ledger, account: str, now: datetime) -> list[str]:
             continue
         closed.append(batch.batch_id)
         orders = ledger.orders(batch.batch_id)
-        if not any(ledger.fills(order.client_order_id) for order in orders):
+        if not any(
+            order.filled_quantity or ledger.fills(order.client_order_id)
+            for order in orders
+        ):
             ledger.mark_flex_compared(batch.batch_id, NOTHING_TO_COMPARE, at=now)
     return closed
 

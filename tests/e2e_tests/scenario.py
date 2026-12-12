@@ -167,6 +167,7 @@ class Ran:
 
 
 QUESTION_END = 'anything else rejects it: '
+RESOLVE_QUESTION_END = 'anything else leaves it: '
 
 
 class Scene:
@@ -293,7 +294,7 @@ class Scene:
             shown = ''
             while character := process.stdout.read(1):
                 shown += character
-                if shown.endswith(QUESTION_END):
+                if shown.endswith((QUESTION_END, RESOLVE_QUESTION_END)):
                     return process
         finally:
             watchdog.cancel()
