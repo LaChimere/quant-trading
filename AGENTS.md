@@ -39,10 +39,13 @@ test and verify without asking again. These stay with the owner:
   options with their trade-offs in a table, and recommend only when asked.
 - The live brokerage account. Do not place, change or cancel an order in it; the
   owner runs anything that touches it. The owner also does every login, paper
-  included: never type the brokerage password. Once the owner has logged IB
-  Gateway in to the paper account, the agent runs the paper commands of design
-  section 9.1 itself, order stages and their yes-or-no question included
-  (owner, 2026-12-12).
+  included: never enter the brokerage password or a second factor, and never
+  start a login. Once the owner has logged IB Gateway in to the paper account,
+  the agent runs the paper commands of design section 9.1 itself, order stages
+  included (owner, 2026-12-12). It answers an order stage's question with yes
+  only when the question is the expected one for the paper account, stops if
+  anything suggests the Gateway is logged in to a live account, and does not
+  change `QT_IB_PORT` or `QT_IB_ACCOUNT` without the owner.
 - Accounts, keys, purchases, paid data and heavy installs. List what is needed
   and what it costs first. Secrets reach the code only through environment
   variables or a git-ignored `.env`.

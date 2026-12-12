@@ -81,8 +81,9 @@ uv run --locked python -m tests.paper_tests.hours show
 
 Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
 The facts hold no account id, order or amount. A command that cannot go on prints one
-line starting with `stopped:` and nothing else. Tell the agent what was printed in
-words, including a `stopped:` line; do not share the files, tracebacks or screenshots.
+line starting with `stopped:` and nothing else. If the owner ran it: tell the agent what
+was printed in words, including a `stopped:` line; do not share the files, tracebacks
+or screenshots.
 Run `history daily` again on a later day and once more after SPY's next ex-dividend
 date: how the answers change is what matters most.
 
@@ -91,7 +92,9 @@ date: how the answers change is what matters most.
 `moo` sends **one share of SPY** to the paper account as a market-on-open order and
 checks whether it survives a disconnect. Turn the Gateway's Read-Only API setting
 **off** for `place`, `cancel` and `sell`. Each asks for a yes before anything is sent,
-showing the last four characters of the account id, and only at a terminal.
+showing the last four characters of the account id, and only at a terminal. The agent
+answers through a pseudo-terminal, and only a question that is word for word the
+expected one (design section 9.1).
 
 1. After the close, or on a weekend:
 
