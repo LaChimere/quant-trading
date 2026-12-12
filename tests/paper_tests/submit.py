@@ -19,9 +19,13 @@ it there, and read the list on new connections until the order is gone.
 The command works under a client id of its own, never the one in
 `QT_IB_CLIENT_ID`, which the other paper commands place their orders under:
 `QT_IB_SUBMIT_CLIENT_ID` if it is set, else `QT_IB_CLIENT_ID` plus one. It
-cancels only orders whose reference starts with `qt-paper-submit-` and that
-were placed under that client id; every other open order is counted before
-and after and must read the same.
+takes every order under that client id for its own, whatever its reference
+reads, and cancels nothing else; every other open order is counted before
+and after and must read the same. Nothing else may use that client id.
+
+The node's risk engine values the `moo` stage's market order at the price the
+command hands it, 1.00, so its order-value limit does not bound what a fill
+would cost; only the quantity, one share, does.
 """
 
 import os
@@ -56,8 +60,10 @@ lazy from quant_trading.submit.port import Submitter
 SPY = 756733
 """SPY's IB contract id."""
 INSTRUMENT = 'SPY.ARCA'
-PREFIX = 'qt-paper-submit-'
-"""What the reference of every order of this command starts with."""
+PREFIX = 'qt-submit-test-'
+"""What the reference of every order of this command starts with.
+
+Not `qt-paper-`, which the other paper commands take for their own orders."""
 LIMIT_PRICE = Decimal('1.00')
 """A price no share of SPY is sold at, so the limit order rests until cancelled."""
 CLIENT_ID_SETTING = 'QT_IB_SUBMIT_CLIENT_ID'
@@ -108,8 +114,10 @@ _START_SECONDS = 60
 _STOP_SECONDS = 30
 _ACKNOWLEDGMENT_SECONDS = 30
 _GONE_SECONDS = 30.0
+_RECONNECT_SECONDS = 10.0
 _STEP_SECONDS = 2.0
 _SATURDAY = 5
+_MAY_BE_LISTED = '{}; an order of this command may be listed, run the cancel stage'
 _AUCTION_FROM, _AUCTION_TO = (9, 0), (9, 35)
 
 
@@ -179,55 +187,94 @@ def node_start(batch: str, now: datetime) -> NodeStart:
     )
 
 
+def _connected(tools: Tools) -> Canceller:
+    """Return a connected canceller, trying again while IB refuses the connection.
+
+    IB can refuse a client id for a moment after the connection before it
+    under the same id was closed (seen on the paper Gateway, 2026-12-12).
+    """
+    deadline = tools.monotonic() + _RECONNECT_SECONDS
+    while True:
+        canceller = tools.canceller()
+        try:
+            canceller.connect()
+        except BrokerError:
+            if tools.monotonic() >= deadline:
+                raise
+            tools.sleep(_STEP_SECONDS)
+        else:
+            return canceller
+
+
 def _listed(tools: Tools) -> list[ListedOrder]:
     """Read the open orders over a connection of its own."""
-    canceller = tools.canceller()
-    canceller.connect()
+    canceller = _connected(tools)
     try:
         return canceller.listed_orders()
     finally:
         canceller.disconnect()
 
 
-def _others(orders: list[ListedOrder]) -> list[tuple[str, int | None, str]]:
+def _is_own(order: ListedOrder, client_id: int) -> bool:
+    """Tell whether an open order is this command's.
+
+    Every order under the command's client id is, whatever its reference
+    reads, since nothing else uses that id; so is one that carries the
+    command's reference under another id.
+    """
+    return order.client_id == client_id or order.order_ref.startswith(PREFIX)
+
+
+def _others(
+    orders: list[ListedOrder], client_id: int
+) -> list[tuple[str, int | None, str]]:
     """Return what must not change: every listed order that is not this command's."""
     return sorted(
         (order.order_ref, order.perm_id, order.status)
         for order in orders
-        if not order.order_ref.startswith(PREFIX)
+        if not _is_own(order, client_id)
     )
 
 
-def _cancel(tools: Tools, client_id: int) -> tuple[int, int]:
-    """Cancel this command's listed orders; return how many were found and sent."""
-    canceller = tools.canceller()
-    canceller.connect()
+def _cancel(tools: Tools, client_id: int, facts: dict[str, Fact]) -> None:
+    """Cancel this command's listed orders, counting each cancel as it goes out."""
+    facts['cancel_sent'] = 0
+    canceller = _connected(tools)
     try:
-        mine = [
-            order
-            for order in canceller.listed_orders()
-            if order.order_ref.startswith(PREFIX)
-        ]
-        sent = 0
-        for order in mine:
+        for order in canceller.listed_orders():
             # Only an order of this client id can be named; another is left alone.
             if order.client_id == client_id and order.order_id is not None:
                 canceller.cancel(order)
-                sent += 1
-        return len(mine), sent
+                facts['cancel_sent'] += 1
     finally:
         canceller.disconnect()
 
 
-def _left(tools: Tools) -> tuple[int, list[ListedOrder]]:
+def _left(tools: Tools, client_id: int, facts: dict[str, Fact]) -> list[ListedOrder]:
     """Read the list until none of this command's orders is on it, or time is up."""
     deadline = tools.monotonic() + _GONE_SECONDS
     while True:
         orders = _listed(tools)
-        mine = sum(order.order_ref.startswith(PREFIX) for order in orders)
+        mine = [order for order in orders if _is_own(order, client_id)]
+        facts['listed_after_cancel'] = len(mine)
         if not mine or tools.monotonic() >= deadline:
-            return mine, orders
+            break
         tools.sleep(_STEP_SECONDS)
+    if mine:
+        elsewhere = sum(order.client_id != client_id for order in mine)
+        _add_problem(
+            facts,
+            f'{len(mine)} order(s) of this command are still listed, {elsewhere} of '
+            'them under another client id, where this command cannot cancel; '
+            'run the cancel stage or cancel by hand',
+        )
+    return orders
+
+
+def _add_problem(facts: dict[str, Fact], text: str) -> None:
+    """Add to what the report says went wrong."""
+    known = facts.get('problem') or ''
+    facts['problem'] = _text(f'{known}; {text}' if known else text)
 
 
 def _text(value: object) -> str:
@@ -235,16 +282,17 @@ def _text(value: object) -> str:
     return _NOT_REPORTABLE.sub(' ', str(value))
 
 
-def _send(tools: Tools, planned: _Planned, start: NodeStart) -> dict[str, Fact]:
+def _send(
+    tools: Tools, planned: _Planned, start: NodeStart, facts: dict[str, Fact]
+) -> None:
     """Start the node, hand it the order, stop it, and say how each went."""
-    facts: dict[str, Fact] = {
-        'node_started': False,
-        'node_stopped': False,
-        'outcome': None,
-        'note': '',
-        'venue_order_id_form': None,
-    }
-    problems: list[str] = []
+    facts.update(
+        node_started=False,
+        node_stopped=False,
+        outcome=None,
+        note='',
+        venue_order_id_form=None,
+    )
     submitter = tools.submitter()
     try:
         submitter.start(start)
@@ -256,15 +304,25 @@ def _send(tools: Tools, planned: _Planned, start: NodeStart) -> dict[str, Fact]:
             permanent = result.ids.venue_order_id.startswith('PERM-')
             facts['venue_order_id_form'] = 'PERM' if permanent else 'order id'
     except SubmitterError as error:
-        problems.append(str(error))
+        _add_problem(facts, str(error))
     finally:
         try:
             submitter.stop()
             facts['node_stopped'] = True
         except SubmitterError as error:
-            problems.append(str(error))
-    facts['problem'] = _text('; '.join(problems))
-    return facts
+            _add_problem(facts, str(error))
+
+
+def _after_sending(facts: dict[str, Fact], error: BrokerError) -> None:
+    """Say what a failure of the canceller leaves open; the facts so far are kept."""
+    if facts.get('cancel_sent'):
+        advice = (
+            'the cancel was sent, and whether the order is gone was not seen; '
+            'run the cancel stage to see'
+        )
+    else:
+        advice = 'no cancel was sent; run the cancel stage'
+    _add_problem(facts, f'after sending: {error}; {advice}')
 
 
 def round_trip(
@@ -274,63 +332,69 @@ def round_trip(
 
     Whatever the node says of the order, the list is read afterwards and an
     order of this command found there is cancelled: nothing is left resting.
+    Each fact is written as it is learned, so a failure half-way reports
+    everything up to it.
     """
     before = _listed(tools)
-    if any(order.order_ref.startswith(PREFIX) for order in before):
+    if any(_is_own(order, client_id) for order in before):
         message = 'an order of this command is still listed; run the cancel stage first'
         raise PaperOnlyError(message)
     batch = f'{PREFIX}{now.astimezone(UTC):%Y%m%dT%H%M%S}'
     planned = _Planned(f'{batch}-1', Order(SPY, Side.BUY, 1), TERMS[stage])
-    facts = _send(tools, planned, node_start(batch, now))
-    facts['other_orders_before'] = len(_others(before))
-    try:
-        facts.update(_take_back(tools, planned, client_id, before))
-    except BrokerError as error:
-        # The order may rest at IB: the report must say so, not be lost.
-        facts['problem'] = _text(
-            f'{facts["problem"]}; after sending: {error}; run the cancel stage'
-        ).removeprefix('; ')
-    return facts
-
-
-def _take_back(
-    tools: Tools, planned: _Planned, client_id: int, before: list[ListedOrder]
-) -> dict[str, Fact]:
-    """Find the order in the canceller's list, cancel it, and wait until it is gone."""
-    mine = [order for order in _listed(tools) if order.order_ref.startswith(PREFIX)]
-    first = mine[0] if mine else None
     facts: dict[str, Fact] = {
-        'listed_after_sending': len(mine),
-        'listed_reference_is_the_order_id': (
-            None if first is None else first.order_ref == planned.client_order_id
-        ),
-        'listed_under_this_client_id': (
-            None if first is None else first.client_id == client_id
-        ),
-        'listed_status': None if first is None else _text(first.status),
+        'problem': '',
+        'other_orders_before': len(_others(before, client_id)),
     }
-    facts['cancel_sent'] = _cancel(tools, client_id)[1] if mine else 0
-    left, after = _left(tools)
-    facts['listed_after_cancel'] = left
-    facts['other_orders_after'] = len(_others(after))
-    facts['other_orders_unchanged'] = _others(before) == _others(after)
+    _send(tools, planned, node_start(batch, now), facts)
+    try:
+        mine = [order for order in _listed(tools) if _is_own(order, client_id)]
+        first = mine[0] if mine else None
+        facts['listed_after_sending'] = len(mine)
+        facts['listed_reference_is_the_order_id'] = (
+            None if first is None else first.order_ref == planned.client_order_id
+        )
+        facts['listed_under_this_client_id'] = (
+            None if first is None else first.client_id == client_id
+        )
+        facts['listed_status'] = None if first is None else _text(first.status)
+        if mine:
+            _cancel(tools, client_id, facts)
+        else:
+            facts['cancel_sent'] = 0
+        _compare(facts, before, _left(tools, client_id, facts), client_id)
+    except BrokerError as error:
+        _after_sending(facts, error)
     return facts
+
+
+def _compare(
+    facts: dict[str, Fact],
+    before: list[ListedOrder],
+    after: list[ListedOrder],
+    client_id: int,
+) -> None:
+    """Say whether every order that is not this command's reads as it did."""
+    facts['other_orders_after'] = len(_others(after, client_id))
+    unchanged = _others(before, client_id) == _others(after, client_id)
+    facts['other_orders_unchanged'] = unchanged
+    if not unchanged:
+        _add_problem(facts, "an order that is not this command's reads differently")
 
 
 def clean_up(tools: Tools, client_id: int) -> dict[str, Fact]:
     """Cancel what an earlier stage left listed, and say what is still there."""
     before = _listed(tools)
-    found, sent = _cancel(tools, client_id)
-    left, after = _left(tools)
-    return {
-        'found': found,
-        'cancel_sent': sent,
-        'listed_after_cancel': left,
-        'other_orders_before': len(_others(before)),
-        'other_orders_after': len(_others(after)),
-        'other_orders_unchanged': _others(before) == _others(after),
+    facts: dict[str, Fact] = {
         'problem': '',
+        'found': sum(_is_own(order, client_id) for order in before),
+        'other_orders_before': len(_others(before, client_id)),
     }
+    try:
+        _cancel(tools, client_id, facts)
+        _compare(facts, before, _left(tools, client_id, facts), client_id)
+    except BrokerError as error:
+        _after_sending(facts, error)
+    return facts
 
 
 def _tools(settings: Settings) -> Tools:
@@ -354,40 +418,67 @@ def _tools(settings: Settings) -> Tools:
     )
 
 
+def _environment() -> dict[str, str]:
+    """Return the environment over the git-ignored `.env`, as the settings read it."""
+    try:
+        kept = read_dotenv(ROOT / '.env')
+    except (OSError, UnicodeDecodeError) as error:
+        message = f'the .env file cannot be read ({type(error).__name__})'
+        raise PaperOnlyError(message) from None
+    return {**kept, **os.environ}
+
+
+def _prepare(stage: str, now: datetime) -> Settings:
+    """Make every check and ask the question; nothing is sent here."""
+    if stage == 'moo':
+        check_moo_time(now)
+    settings = own_settings(gateway.load_settings(), _environment())
+    # The account is checked over a connection of its own, which is closed
+    # before the node or the canceller connects under the same client id.
+    with gateway.paper_gateway(settings):
+        pass
+    gateway.confirm(settings, QUESTIONS[stage])
+    return settings
+
+
+def _run(stage: str, settings: Settings) -> tuple[dict[str, Fact], frozenset[str]]:
+    """Run a stage after its question was answered with yes."""
+    tools = _tools(settings)
+    if stage == 'cancel':
+        return clean_up(tools, settings.client_id), CANCEL_FIELDS
+    # Read again: the question may have waited for its answer.
+    now = datetime.now(UTC)
+    if stage == 'moo':
+        check_moo_time(now)
+    return round_trip(tools, stage, settings.client_id, now), ROUND_FIELDS
+
+
 def main(argv: list[str]) -> None:
     """Run the stage named on the command line."""
     stage = gateway.stage(frozenset(QUESTIONS), argv)
     now = datetime.now(UTC)
     try:
-        if stage == 'moo':
-            check_moo_time(now)
-        kept = read_dotenv(ROOT / '.env')
-        settings = own_settings(gateway.load_settings(), {**kept, **os.environ})
-        # The account is checked over a connection of its own, which is closed
-        # before the node or the canceller connects under the same client id.
-        with gateway.paper_gateway(settings):
-            pass
-        gateway.confirm(settings, QUESTIONS[stage])
-        tools = _tools(settings)
-        if stage == 'cancel':
-            facts, fields = clean_up(tools, settings.client_id), CANCEL_FIELDS
-        else:
-            # Read again: the question above may have waited for its answer.
-            facts = round_trip(tools, stage, settings.client_id, datetime.now(UTC))
-            fields = ROUND_FIELDS
+        settings = _prepare(stage, now)
     except (PaperOnlyError, BrokerError) as error:
         gateway.stop(_text(error))
         return
     except KeyboardInterrupt:
-        gateway.stop(
-            'interrupted; an order of this command may be listed, run the cancel stage'
-        )
+        gateway.stop('interrupted; nothing was sent')
         return
     except (TimeoutError, OSError) as error:
-        gateway.stop(
-            f'{gateway.unanswered(error)}; an order of this command may be '
-            'listed, run the cancel stage'
-        )
+        gateway.stop(f'{gateway.unanswered(error)}; nothing was sent')
+        return
+    try:
+        facts, fields = _run(stage, settings)
+    except (PaperOnlyError, BrokerError) as error:
+        # Raised before the node is started: the first list, or the time of day.
+        gateway.stop(f'{_text(error)}; nothing was sent')
+        return
+    except KeyboardInterrupt:
+        gateway.stop(_MAY_BE_LISTED.format('interrupted'))
+        return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(_MAY_BE_LISTED.format(gateway.unanswered(error)))
         return
     write_result(
         'submit',

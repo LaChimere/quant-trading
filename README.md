@@ -163,7 +163,7 @@ switch's canceller and reports whether the order was acknowledged and is gone.
 `submit moo` does the same with a market-on-open order, and is refused on a weekday
 from 09:00 to 09:35 Eastern. `submit cancel` takes back what either left listed. They
 work under their own client id, `QT_IB_SUBMIT_CLIENT_ID` or else `QT_IB_CLIENT_ID`
-plus one, and touch no order of the other commands.
+plus one, which nothing else may use, and touch no order of the other commands.
 
 Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
 The facts hold no account id, order or amount. A command that cannot go on prints one

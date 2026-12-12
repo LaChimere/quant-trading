@@ -3,14 +3,15 @@
 import functools
 import json
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
-from quant_trading.broker.port import AccountSummary, BrokerOrder
-from quant_trading.common.records import OrderType, TimeInForce
+from quant_trading.broker.port import AccountSummary, BrokerError, BrokerOrder
+from quant_trading.common.records import IbIds, OrderType, TimeInForce
 from quant_trading.orders.planning import Side
 from tests.paper_tests import gateway, submit
 from tests.paper_tests.common import (
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from pathlib import Path
 
+    from quant_trading.broker.port import ListedOrder
+    from quant_trading.submit.port import SubmitResult, SubmittableOrder
+
 ACCOUNT = 'DU0000001'
 MOO_CLIENT, OWN_CLIENT = 17, 18
 SETTINGS = Settings('127.0.0.1', 4002, MOO_CLIENT, ACCOUNT)
@@ -34,11 +38,15 @@ OWN = Settings('127.0.0.1', 4002, OWN_CLIENT, ACCOUNT)
 SUMMARY = AccountSummary('INDIVIDUAL', 'USD', Decimal(1000), Decimal(900), Decimal(900))
 SPY = 756733
 NOW = datetime(2026, 12, 12, 20, 0, tzinfo=UTC)
-ORDER = 'qt-paper-submit-20261212T200000-1'
+ORDER = 'qt-submit-test-20261212T200000-1'
 RESTING = BrokerOrder(
     'qt-paper-moo-1', 900001, 12, MOO_CLIENT, SPY, Side.BUY, 1, 'MKT', 'OPG',
     'PreSubmitted', 0,
 )  # fmt: skip
+UNANSWERED = (
+    'stopped: IB did not answer, or the connection failed (TimeoutError); '
+    'nothing is reported; '
+)
 BY_HAND = BrokerOrder('', 900003, 0, 0, SPY, Side.SELL, 1, 'LMT', 'DAY', 'Submitted', 0)
 
 
@@ -144,7 +152,9 @@ def test_a_node_that_does_not_start_sends_nothing_and_says_why(tmp_path: Path):
     facts = submit.round_trip(world.tools, 'limit', OWN_CLIENT, NOW)
 
     assert (facts['node_started'], facts['outcome']) == (False, None)
-    assert facts['problem'] != ''
+    assert (
+        facts['problem'] == 'the node did not start: running it failed  RuntimeError '
+    )
     assert facts['listed_after_sending'] == 0
     assert world.open() == [RESTING, BY_HAND]
 
@@ -158,6 +168,11 @@ def test_a_cancel_that_does_not_get_through_is_reported_and_the_cancel_stage_ret
     facts = submit.round_trip(world.tools, 'limit', OWN_CLIENT, NOW)
 
     assert (facts['cancel_sent'], facts['listed_after_cancel']) == (1, 1)
+    assert facts['problem'] == (
+        '1 order s  of this command are still listed, 0 of them under another '
+        'client id, where this command cannot cancel; run the cancel stage or '
+        'cancel by hand'
+    )
     assert world.at >= 30
     with pytest.raises(PaperOnlyError, match='run the cancel stage first'):
         submit.round_trip(world.tools, 'limit', OWN_CLIENT, NOW)
@@ -168,13 +183,13 @@ def test_a_cancel_that_does_not_get_through_is_reported_and_the_cancel_stage_ret
     cleaned = submit.clean_up(world.tools, OWN_CLIENT)
 
     assert cleaned == {
+        'problem': '',
         'found': 1,
         'cancel_sent': 1,
         'listed_after_cancel': 0,
         'other_orders_before': 2,
         'other_orders_after': 2,
         'other_orders_unchanged': True,
-        'problem': '',
     }
     assert checked_facts(cleaned, allowed=submit.CANCEL_FIELDS, settings=OWN) == cleaned
     assert world.open() == [RESTING, BY_HAND]
@@ -189,8 +204,13 @@ def test_a_cancel_that_cannot_be_sent_keeps_the_report_and_points_to_the_cancel_
     facts = submit.round_trip(world.tools, 'limit', OWN_CLIENT, NOW)
 
     assert facts['outcome'] == 'acknowledged'
-    assert str(facts['problem']).endswith('; run the cancel stage')
-    assert 'cancel_sent' not in facts
+    assert (facts['listed_after_sending'], facts['cancel_sent']) == (1, 0)
+    assert facts['problem'] == (
+        'after sending: IB did not answer the request for cancel in time; no '
+        'cancel was sent; run the cancel stage'
+    )
+    assert 'listed_after_cancel' not in facts
+    assert checked_facts(facts, allowed=submit.ROUND_FIELDS, settings=OWN) == facts
     assert len(world.open()) == 3
 
 
@@ -201,7 +221,7 @@ def test_the_cancel_stage_leaves_an_order_of_this_command_under_another_client_i
     world = World(tmp_path)
     state = load(world.path)
     foreign = BrokerOrder(
-        'qt-paper-submit-x-1', 900009, 5, 99, SPY, Side.BUY, 1, 'LMT', 'DAY',
+        'qt-submit-test-x-1', 900009, 5, 99, SPY, Side.BUY, 1, 'LMT', 'DAY',
         'Submitted', 0,
     )  # fmt: skip
     state.open_orders.append(foreign)
@@ -211,6 +231,7 @@ def test_the_cancel_stage_leaves_an_order_of_this_command_under_another_client_i
 
     assert (cleaned['found'], cleaned['cancel_sent']) == (1, 0)
     assert cleaned['listed_after_cancel'] == 1
+    assert '1 of them under another client id' in str(cleaned['problem'])
     assert load(world.path).cancels_received == []
 
 
@@ -262,9 +283,15 @@ def no_dotenv(path: Path) -> dict[str, str]:
 
 
 def run_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: World, answer: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    world: World,
+    answer: str,
+    *,
+    stage: str = 'limit',
+    confirm: Callable[[Settings, str], None] | None = None,
 ) -> list[str]:
-    """Run the `limit` stage with the account check, the question and the tools replaced."""
+    """Run a stage with the account check, the question and the tools replaced."""
     events: list[str] = []
 
     @contextmanager
@@ -275,7 +302,7 @@ def run_command(
 
     real_confirm = gateway.confirm
 
-    def confirm(settings: Settings, action: str) -> None:
+    def asked(settings: Settings, action: str) -> None:
         events.append(f'asked: {action}')
         real_confirm(settings, action, ask=lambda _: answer)
 
@@ -286,7 +313,7 @@ def run_command(
     (tmp_path / 'out').mkdir()
     monkeypatch.setattr(gateway, 'load_settings', lambda: SETTINGS)
     monkeypatch.setattr(gateway, 'paper_gateway', checked)
-    monkeypatch.setattr(gateway, 'confirm', confirm)
+    monkeypatch.setattr(gateway, 'confirm', confirm or asked)
     monkeypatch.setattr(submit, '_tools', tools)
     monkeypatch.setattr(submit, 'read_dotenv', no_dotenv)
     monkeypatch.delenv('QT_IB_SUBMIT_CLIENT_ID', raising=False)
@@ -295,7 +322,7 @@ def run_command(
         'write_result',
         functools.partial(write_result, directory=tmp_path / 'out'),
     )
-    submit.main(['tests.paper_tests.submit', 'limit'])
+    submit.main(['tests.paper_tests.submit', stage])
     return events
 
 
@@ -337,3 +364,246 @@ def test_anything_but_yes_sends_nothing(
     assert list((tmp_path / 'out').iterdir()) == []
     assert world.open() == [RESTING, BY_HAND]
     assert load(world.path).cancels_received == []
+
+
+def test_an_order_whose_reference_reads_differently_is_still_this_commands(
+    tmp_path: Path,
+):
+    """Everything under the command's client id is its own, so nothing is stranded."""
+    world = World(tmp_path)
+
+    class Renaming(SimulatedSubmitter):
+        @override
+        def stop(self) -> None:
+            super().stop()
+            state = load(world.path)
+            state.open_orders = [
+                replace(order, order_ref='O-20261212-001')
+                if order.client_id == OWN_CLIENT
+                else order
+                for order in state.open_orders
+            ]
+            save(state, world.path)
+
+    tools = replace(
+        world.tools,
+        submitter=lambda: Renaming(
+            world.path, ACCOUNT, client_id=OWN_CLIENT, now=lambda: NOW
+        ),
+    )
+
+    facts = submit.round_trip(tools, 'limit', OWN_CLIENT, NOW)
+
+    assert facts['listed_reference_is_the_order_id'] is False
+    assert (facts['cancel_sent'], facts['listed_after_cancel']) == (1, 0)
+    assert facts['other_orders_unchanged'] is True
+    assert world.open() == [RESTING, BY_HAND]
+
+
+def test_a_connection_ib_refuses_for_a_moment_is_tried_again_and_the_facts_are_kept(
+    tmp_path: Path,
+):
+    """As seen on the paper Gateway: the id of the last connection is not free at once."""
+    world = World(tmp_path)
+    connects: list[int] = []
+
+    class Slow(SimulatedCanceller):
+        @override
+        def connect(self) -> None:
+            connects.append(1)
+            if len(connects) in {4, 5}:
+                message = 'cannot connect to IB (ConnectionError)'
+                raise BrokerError(message)
+            super().connect()
+
+    tools = replace(
+        world.tools,
+        canceller=lambda: Slow(world.path, ACCOUNT, client_id=OWN_CLIENT),
+    )
+
+    facts = submit.round_trip(tools, 'limit', OWN_CLIENT, NOW)
+
+    assert (facts['cancel_sent'], facts['listed_after_cancel']) == (1, 0)
+    assert facts['problem'] == ''
+    assert len(connects) == 6
+
+
+def test_a_connection_that_stays_refused_after_the_cancel_says_the_cancel_went_out(
+    tmp_path: Path,
+):
+    """The facts up to the failure are reported, and the advice fits them."""
+    world = World(tmp_path)
+    connects: list[int] = []
+
+    class Gone(SimulatedCanceller):
+        @override
+        def connect(self) -> None:
+            connects.append(1)
+            if len(connects) > 3:
+                message = 'cannot connect to IB (ConnectionError)'
+                raise BrokerError(message)
+            super().connect()
+
+    tools = replace(
+        world.tools,
+        canceller=lambda: Gone(world.path, ACCOUNT, client_id=OWN_CLIENT),
+    )
+
+    facts = submit.round_trip(tools, 'limit', OWN_CLIENT, NOW)
+
+    assert (facts['outcome'], facts['cancel_sent']) == ('acknowledged', 1)
+    assert facts['problem'] == (
+        'after sending: cannot connect to IB  ConnectionError ; the cancel was '
+        'sent, and whether the order is gone was not seen; run the cancel stage '
+        'to see'
+    )
+    assert world.open() == [RESTING, BY_HAND]
+    assert checked_facts(facts, allowed=submit.ROUND_FIELDS, settings=OWN) == facts
+
+
+def test_an_acknowledgment_before_ib_gave_a_permanent_id_is_told_apart(tmp_path: Path):
+    """The port allows IB's order id in its place."""
+    world = World(tmp_path)
+
+    class Early(SimulatedSubmitter):
+        @override
+        def submit(self, order: SubmittableOrder) -> SubmitResult:
+            result = super().submit(order)
+            return replace(result, ids=IbIds(OWN_CLIENT, '31'))
+
+    tools = replace(
+        world.tools,
+        submitter=lambda: Early(
+            world.path, ACCOUNT, client_id=OWN_CLIENT, now=lambda: NOW
+        ),
+    )
+
+    facts = submit.round_trip(tools, 'limit', OWN_CLIENT, NOW)
+
+    assert facts['venue_order_id_form'] == 'order id'
+
+
+def test_the_moo_stage_checks_the_time_again_after_the_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Started at 08:59 and answered at 09:29, the order must not go out."""
+    world = World(tmp_path)
+    moments = iter(
+        [
+            datetime(2026, 12, 14, 13, 59, tzinfo=UTC),
+            datetime(2026, 12, 14, 14, 29, tzinfo=UTC),
+        ]
+    )
+
+    class Clock(datetime):
+        @classmethod
+        @override
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            del tz
+            return next(moments)
+
+    monkeypatch.setattr(submit, 'datetime', Clock)
+
+    with pytest.raises(SystemExit) as stopped:
+        run_command(tmp_path, monkeypatch, world, 'y', stage='moo')
+
+    assert stopped.value.code == 1
+    assert capsys.readouterr().err == (
+        'stopped: the moo stage is refused on a weekday from 09:00 to 09:35 '
+        'Eastern; use the limit stage; nothing was sent\n'
+    )
+    assert world.open() == [RESTING, BY_HAND]
+    assert list((tmp_path / 'out').iterdir()) == []
+
+
+def test_the_cancel_stage_runs_from_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With nothing of the command listed it finds nothing and sends nothing."""
+    world = World(tmp_path)
+
+    events = run_command(tmp_path, monkeypatch, world, 'yes', stage='cancel')
+
+    assert events[2] == f'asked: {submit.QUESTIONS["cancel"]}'
+    (written,) = (tmp_path / 'out').iterdir()
+    report = json.loads(written.read_text(encoding='utf-8'))
+    assert (report['stage'], report['found'], report['cancel_sent']) == ('cancel', 0, 0)
+    assert report['other_orders_unchanged'] is True
+
+
+@pytest.mark.parametrize(
+    ('error', 'line'),
+    [
+        (KeyboardInterrupt(), 'stopped: interrupted; '),
+        (TimeoutError(f'for {ACCOUNT}'), UNANSWERED),
+    ],
+)
+def test_a_stage_that_is_cut_short_says_an_order_may_be_listed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+    line: str,
+):
+    """One line, without the account, that names the stage to run next."""
+    world = World(tmp_path)
+
+    def cut_short(seconds: float) -> None:
+        del seconds
+        raise error
+
+    class Deaf(SimulatedCanceller):
+        @override
+        def cancel(self, order: ListedOrder) -> None:
+            del order
+
+    world.tools = replace(
+        world.tools,
+        canceller=lambda: Deaf(world.path, ACCOUNT, client_id=OWN_CLIENT),
+        sleep=cut_short,
+    )
+    world.now = lambda: datetime.now(UTC)
+
+    with pytest.raises(SystemExit) as stopped:
+        run_command(tmp_path, monkeypatch, world, 'y')
+
+    assert stopped.value.code == 1
+    assert capsys.readouterr().err == (
+        f'{line}an order of this command may be listed, run the cancel stage\n'
+    )
+
+
+def test_an_interruption_at_the_question_says_nothing_was_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Before the answer nothing has left, and the line says so."""
+    world = World(tmp_path)
+
+    def interrupted(settings: Settings, action: str) -> None:
+        del settings, action
+        raise KeyboardInterrupt
+
+    with pytest.raises(SystemExit):
+        run_command(tmp_path, monkeypatch, world, 'y', confirm=interrupted)
+
+    assert capsys.readouterr().err == 'stopped: interrupted; nothing was sent\n'
+    assert world.open() == [RESTING, BY_HAND]
+
+
+def test_a_dotenv_that_cannot_be_read_ends_with_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """No traceback, and no claim that an order may be listed."""
+
+    def unreadable(path: Path) -> dict[str, str]:
+        raise UnicodeDecodeError('utf-8', b'', 0, 1, str(path))
+
+    monkeypatch.setattr(gateway, 'load_settings', lambda: SETTINGS)
+    monkeypatch.setattr(submit, 'read_dotenv', unreadable)
+
+    with pytest.raises(SystemExit):
+        submit.main(['tests.paper_tests.submit', 'limit'])
+
+    assert capsys.readouterr().err == (
+        'stopped: the .env file cannot be read  UnicodeDecodeError \n'
+    )
