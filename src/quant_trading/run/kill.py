@@ -1,0 +1,396 @@
+"""The kill switch, the single-order cancel and the clearing (design section 4.4).
+
+The kill switch sets the account's flag, ends a run that holds the run lock,
+and cancels every order of the program that IB lists as open, through
+ib_async and not through Nautilus. A cancel is only a request: an order
+counts as gone when IB's list no longer shows it, and the tool says so only
+after two lists, some time apart, both without a program order.
+
+Nothing here imports the ledger. The callers hand over the ledger, which
+fits `KillLedger`, and a way to open a canceller for a client id.
+"""
+
+import os
+import signal
+import time
+from dataclasses import dataclass
+from typing import Protocol
+lazy from collections.abc import Callable, Sequence
+lazy from datetime import datetime
+lazy from pathlib import Path
+
+from quant_trading.broker.port import BrokerError
+from quant_trading.orders.states import UNFINISHED_ORDER_STATES, OrderState
+from quant_trading.run.lock import RunLock, RunLockHeldError, holder
+lazy from quant_trading.broker.port import Canceller, ListedOrder
+
+MAX_ROUNDS = 1000
+_UNSETTLED = frozenset({OrderState.PLANNED, OrderState.SUBMIT_UNKNOWN})
+_NO_LOCK = 'the run lock is held by a process that could not be ended'
+
+
+class LedgerOrder(Protocol):
+    """What the kill switch reads of an order in the ledger."""
+
+    @property
+    def client_order_id(self) -> str:
+        """Return the id that travels in IB's `orderRef`."""
+        ...
+
+    @property
+    def batch_id(self) -> str:
+        """Return the batch the order belongs to."""
+        ...
+
+    @property
+    def state(self) -> OrderState | None:
+        """Return the order's state, or None while its batch is not sent."""
+        ...
+
+
+class KillLedger(Protocol):
+    """The ledger's calls the kill switch uses; the ledger itself fits."""
+
+    def set_kill_switch(
+        self, account: str, *, is_set: bool, reason: str, at: datetime
+    ) -> None:
+        """Set or clear the account's kill switch, with the reason."""
+        ...
+
+    def account_orders(self, account: str) -> Sequence[LedgerOrder]:
+        """Return every order of the account."""
+        ...
+
+    def record_cancel_request(self, client_order_id: str, *, at: datetime) -> None:
+        """Record that a cancel is about to be sent for an unfinished order."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Timing:
+    """How long each step of the tool waits."""
+
+    term_seconds: float
+    """After SIGTERM, how long the run gets to end before SIGKILL."""
+    lock_seconds: float
+    """How long to wait for the run lock."""
+    quiet_seconds: float
+    """How far apart the two lists without a program order must be; the
+    acknowledgment timeout, since an order sent just before the kill can
+    take that long to appear."""
+    limit_seconds: float
+    """When the cancelling gives up."""
+    poll_seconds: float
+    """The pause between two lists."""
+
+
+@dataclass(frozen=True, slots=True)
+class Tools:
+    """What the tool works with; a test replaces each."""
+
+    open_canceller: Callable[[int], Canceller]
+    """Return a canceller, not yet connected, for one client id."""
+    now: Callable[[], datetime]
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    send_signal: Callable[[int, int], None] = os.kill
+
+
+@dataclass(frozen=True, slots=True)
+class CancelReport:
+    """What the cancelling did and what it could not confirm."""
+
+    cancels_sent: tuple[str, ...]
+    """The `orderRef` of each order a cancel was sent for, in order."""
+    still_listed: tuple[str, ...]
+    """Program orders IB still listed at the last look."""
+    unsettled: tuple[str, ...]
+    """Orders the ledger holds as `planned` or `submit_unknown`: IB may yet
+    list one of them."""
+    quiet: bool
+    """Whether two lists, far enough apart, both showed no program order."""
+    problem: str
+    """Why the tool had to stop early, or an empty text."""
+
+    @property
+    def confirmed(self) -> bool:
+        """Tell whether no program order is working, as far as IB and the ledger say."""
+        return (
+            self.quiet
+            and not self.still_listed
+            and not self.unsettled
+            and not self.problem
+        )
+
+
+def end_run(lock_path: Path, timing: Timing, tools: Tools) -> RunLock:
+    """End the run that holds the lock, if one does, and take the lock (step 1).
+
+    The holder is asked again before each signal, so a process id that was
+    reused in between is never signalled. Raises `RunLockHeldError` when the
+    lock cannot be had: the kernel does not name the holder, a signal is not
+    allowed, or the holder outlives SIGKILL.
+    """
+    pid = holder(lock_path)
+    if pid is not None and pid != os.getpid():
+        _signal(tools, lock_path, pid, signal.SIGTERM)
+        deadline = tools.monotonic() + timing.term_seconds
+        while holder(lock_path) == pid and tools.monotonic() < deadline:
+            tools.sleep(min(timing.poll_seconds, 0.05))
+        if holder(lock_path) == pid:
+            _signal(tools, lock_path, pid, signal.SIGKILL)
+    return RunLock.acquire(lock_path, wait_seconds=timing.lock_seconds)
+
+
+def _signal(tools: Tools, lock_path: Path, pid: int, number: int) -> None:
+    """Send one signal to the lock's holder; a holder that is gone is fine."""
+    try:
+        tools.send_signal(pid, number)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        raise RunLockHeldError(lock_path, pid) from None
+
+
+def _program_refs(orders: Sequence[LedgerOrder]) -> Callable[[str], bool]:
+    """Return the test for an `orderRef` that carries one of the account's batch ids."""
+    known = {order.client_order_id for order in orders}
+    prefixes = tuple({f'{order.batch_id}-' for order in orders})
+
+    def is_program_order(order_ref: str) -> bool:
+        return order_ref in known or order_ref.startswith(prefixes)
+
+    return is_program_order
+
+
+class _Cancelling:
+    """One pass of steps 2 and 3 over an account's open orders."""
+
+    def __init__(
+        self,
+        account: str,
+        client_id: int,
+        ledger: KillLedger,
+        tools: Tools,
+        only: str | None,
+    ) -> None:
+        self._account = account
+        self._client_id = client_id
+        self._ledger = ledger
+        self._tools = tools
+        self._only = only
+        self.sent: list[str] = []
+        self._asked: set[tuple[str, int | None, int | None]] = set()
+
+    def _wanted(self) -> Callable[[str], bool]:
+        """Return the test for the orders this pass is to cancel."""
+        only = self._only
+        if only is not None:
+            return lambda order_ref: order_ref == only
+        return _program_refs(self._ledger.account_orders(self._account))
+
+    def look(self) -> list[ListedOrder]:
+        """List the open orders, cancel the wanted ones not yet asked for, return them.
+
+        The list is read under the configured client id. Orders placed under
+        another client id are cancelled over a connection under that one,
+        one connection at a time.
+        """
+        wanted = self._wanted()
+        waiting = [self._client_id]
+        tried: set[int] = set()
+        listed: list[ListedOrder] = []
+        while waiting:
+            client_id = waiting.pop(0)
+            tried.add(client_id)
+            canceller = self._tools.open_canceller(client_id)
+            canceller.connect()
+            try:
+                orders = [o for o in canceller.listed_orders() if wanted(o.order_ref)]
+                if client_id == self._client_id:
+                    listed = orders
+                for order in orders:
+                    other = order.client_id
+                    if other == client_id:
+                        self._cancel(canceller, order)
+                    elif other is not None and other not in tried | set(waiting):
+                        waiting.append(other)
+            finally:
+                canceller.disconnect()
+        return listed
+
+    def _cancel(self, canceller: Canceller, order: ListedOrder) -> None:
+        """Record a cancel in the ledger, then send it; once per order."""
+        key = (order.order_ref, order.client_id, order.order_id)
+        if key in self._asked or order.order_id is None:
+            return
+        self._asked.add(key)
+        states = {
+            held.client_order_id: held.state
+            for held in self._ledger.account_orders(self._account)
+        }
+        # An order the ledger does not know, or holds as final, is cancelled
+        # all the same: IB lists it as open under one of the program's ids.
+        if states.get(order.order_ref) in UNFINISHED_ORDER_STATES:
+            self._ledger.record_cancel_request(order.order_ref, at=self._tools.now())
+        canceller.cancel(order)
+        self.sent.append(order.order_ref)
+
+
+def cancel_orders(
+    account: str,
+    client_id: int,
+    ledger: KillLedger,
+    timing: Timing,
+    tools: Tools,
+    *,
+    only: str | None = None,
+) -> CancelReport:
+    """Cancel the account's program orders IB lists, or the one named (steps 2 to 4).
+
+    It reads the list, cancels, and reads again until two lists at least
+    `quiet_seconds` apart show none of them, or `limit_seconds` have passed.
+    A failed read or cancel ends it with the reason in the report.
+    """
+    cancelling = _Cancelling(account, client_id, ledger, tools, only)
+    started = tools.monotonic()
+    quiet_since: float | None = None
+    listed: list[ListedOrder] = []
+    quiet, problem = False, ''
+    for _ in range(MAX_ROUNDS):
+        try:
+            listed = cancelling.look()
+        except BrokerError as error:
+            problem = str(error)
+            break
+        moment = tools.monotonic()
+        if listed:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = moment
+        elif moment - quiet_since >= timing.quiet_seconds:
+            quiet = True
+            break
+        if moment - started >= timing.limit_seconds:
+            break
+        tools.sleep(timing.poll_seconds)
+    unsettled = tuple(
+        order.client_order_id
+        for order in ledger.account_orders(account)
+        if order.state in _UNSETTLED and only in {None, order.client_order_id}
+    )
+    return CancelReport(
+        cancels_sent=tuple(cancelling.sent),
+        still_listed=tuple(order.order_ref for order in listed),
+        unsettled=unsettled,
+        quiet=quiet,
+        problem=problem,
+    )
+
+
+def kill(
+    account: str,
+    client_id: int,
+    reason: str,
+    ledger: KillLedger,
+    lock_path: Path,
+    timing: Timing,
+    tools: Tools,
+) -> CancelReport:
+    """Set the account's kill switch and cancel its program orders (steps 1 to 4).
+
+    The flag is set first, so a run that cannot be ended still sends nothing
+    more. When the run lock cannot be had, the cancelling is tried all the
+    same and the report says that nothing is confirmed.
+    """
+    ledger.set_kill_switch(account, is_set=True, reason=reason, at=tools.now())
+    try:
+        lock = end_run(lock_path, timing, tools)
+    except RunLockHeldError:
+        report = cancel_orders(account, client_id, ledger, timing, tools)
+        return CancelReport(
+            report.cancels_sent,
+            report.still_listed,
+            report.unsettled,
+            report.quiet,
+            f'{_NO_LOCK}; {report.problem}' if report.problem else _NO_LOCK,
+        )
+    with lock:
+        return cancel_orders(account, client_id, ledger, timing, tools)
+
+
+def cancel_one(
+    account: str,
+    client_id: int,
+    client_order_id: str,
+    ledger: KillLedger,
+    lock_path: Path,
+    timing: Timing,
+    tools: Tools,
+) -> CancelReport:
+    """Cancel one named order without setting the flag.
+
+    It waits for the run lock instead of ending a run, and raises
+    `RunLockHeldError` when the wait is over. An order the ledger does not
+    hold for the account is refused with `ValueError`.
+    """
+    known = {order.client_order_id for order in ledger.account_orders(account)}
+    if client_order_id not in known:
+        message = f'order {client_order_id} is not an order of this account'
+        raise ValueError(message)
+    with RunLock.acquire(lock_path, wait_seconds=timing.lock_seconds):
+        return cancel_orders(
+            account, client_id, ledger, timing, tools, only=client_order_id
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClearReport:
+    """Whether the kill switch was cleared, and what stood in the way."""
+
+    cleared: bool
+    still_listed: tuple[str, ...]
+    unsettled: tuple[str, ...]
+    problem: str
+
+
+def clear(
+    account: str,
+    client_id: int,
+    reason: str,
+    ledger: KillLedger,
+    lock_path: Path,
+    timing: Timing,
+    tools: Tools,
+) -> ClearReport:
+    """Clear the account's kill switch, if nothing of the program is open.
+
+    It waits for the run lock and raises `RunLockHeldError` when the wait is
+    over. It clears only when IB lists no program order and the ledger holds
+    no order as `planned` or `submit_unknown`, and records the reason.
+    """
+    with RunLock.acquire(lock_path, wait_seconds=timing.lock_seconds):
+        orders = ledger.account_orders(account)
+        is_program_order = _program_refs(orders)
+        unsettled = tuple(
+            order.client_order_id for order in orders if order.state in _UNSETTLED
+        )
+        canceller = tools.open_canceller(client_id)
+        listed: tuple[str, ...] = ()
+        problem = ''
+        try:
+            canceller.connect()
+            try:
+                listed = tuple(
+                    order.order_ref
+                    for order in canceller.listed_orders()
+                    if is_program_order(order.order_ref)
+                )
+            finally:
+                canceller.disconnect()
+        except BrokerError as error:
+            problem = str(error)
+        cleared = not (listed or unsettled or problem)
+        if cleared:
+            ledger.set_kill_switch(account, is_set=False, reason=reason, at=tools.now())
+        return ClearReport(cleared, listed, unsettled, problem)

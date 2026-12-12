@@ -121,6 +121,55 @@ class BrokerExecution:
     """When IB executed it, with a time zone."""
 
 
+@dataclass(frozen=True, slots=True)
+class ListedOrder:
+    """An open order as far as cancelling needs it (design section 4.4).
+
+    The strict read of `Broker.open_orders` stops on any order it cannot read
+    whole. This record asks for less, so that an order placed by hand with a
+    quantity or a side the program does not know cannot keep the kill switch
+    from seeing the program's own orders. An id IB sent in a form the program
+    cannot use is None.
+    """
+
+    order_ref: str
+    perm_id: int | None
+    order_id: int | None
+    """IB's order id, which a cancel names; valid under `client_id` only."""
+    client_id: int | None
+    status: str
+    """IB's own word, or an empty text when IB sent none."""
+
+
+class Canceller(Protocol):
+    """Cancel open orders of one account, under one client id (design section 4.4).
+
+    IB takes a cancel only from the client id that placed the order, so one
+    canceller serves the orders of one client id. A cancel is a request: it
+    counts only when a later list no longer shows the order.
+    """
+
+    def connect(self) -> None:
+        """Connect to IB; raise `BrokerError` unless it manages exactly the account."""
+        ...
+
+    def disconnect(self) -> None:
+        """Close the connection; does nothing when there is none."""
+        ...
+
+    def listed_orders(self) -> list[ListedOrder]:
+        """Return every open order IB lists for the account, of every client."""
+        ...
+
+    def cancel(self, order: ListedOrder) -> None:
+        """Ask IB to cancel one order of the last list.
+
+        Raise `BrokerError` when the order was placed under another client
+        id, has no usable order id, or was not in the last list.
+        """
+        ...
+
+
 class Broker(Protocol):
     """Read IB's records for one account over one connection.
 

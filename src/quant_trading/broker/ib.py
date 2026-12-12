@@ -23,6 +23,7 @@ lazy from ib_async import (
     ContractDetails,
     ExecutionFilter,
     Fill,
+    Order,
     Position,
     RequestError,
     StartupFetchNONE,
@@ -36,6 +37,7 @@ from quant_trading.broker.port import (
     BrokerError,
     BrokerExecution,
     BrokerOrder,
+    ListedOrder,
     require_years,
 )
 from quant_trading.common.checks import MAX_CONTRACT_ID, MAX_SHARES
@@ -204,6 +206,30 @@ def order_from(trade: Trade, account: str, *, completed: bool) -> BrokerOrder:
     )
 
 
+def _usable_id(value: object) -> int | None:
+    """Return an id IB sent if a cancel can name it, else None."""
+    return value if type(value) is int and 0 < value < MAX_CONTRACT_ID else None
+
+
+def listed_from(trade: Trade, account: str) -> ListedOrder:
+    """Build what cancelling needs from a row of IB's open list.
+
+    Nothing about quantity, side or type is read, so no order placed by hand
+    can stop this read. An order of another account still stops it: it
+    cannot be placed, and dropping it could hide a working order.
+    """
+    order, status = trade.order, trade.orderStatus
+    _own('an open order', order.account, account)
+    reference, word = order.orderRef, status.status
+    return ListedOrder(
+        order_ref=reference if type(reference) is str else '',
+        perm_id=_usable_id(order.permId or status.permId),
+        order_id=_usable_id(order.orderId),
+        client_id=_usable_id(order.clientId),
+        status=word if type(word) is str else '',
+    )
+
+
 def completed_from(trades: Iterable[Trade], account: str) -> list[BrokerOrder]:
     """Build the completed orders, refusing a record that an open order left behind.
 
@@ -299,6 +325,63 @@ def hours_from(details: ContractDetails) -> TradingHours:
         raise BrokerError(message) from None
 
 
+def _connected(connection: Connection, given: IB | None) -> IB:
+    """Connect without fetching anything and check the managed accounts.
+
+    ib_async's `readonly` flag is set for every connection: it only leaves
+    out ib_async's own order requests at startup and stops no cancel.
+    """
+    if connection.client_id == 0:
+        # ib_async asks IB to send client 0 every order placed by hand, unasked.
+        message = 'the client id must not be 0'
+        raise BrokerError(message)
+    quiet_ib_logging()
+    ib = IB() if given is None else given
+    ib.RequestTimeout = connection.request_seconds
+    ib.RaiseRequestErrors = True
+    try:
+        ib.connect(
+            connection.host,
+            connection.port,
+            clientId=connection.client_id,
+            timeout=connection.connect_seconds,
+            readonly=True,
+            account=connection.account,
+            fetchFields=StartupFetchNONE,
+        )
+    except (OSError, TimeoutError) as error:
+        message = f'cannot connect to IB ({type(error).__name__})'
+        raise BrokerError(message) from None
+    managed = ib.managedAccounts()
+    if managed != [connection.account]:
+        ib.disconnect()
+        message = (
+            f'IB manages {len(managed)} account(s) and they are not exactly '
+            'the configured one'
+        )
+        raise BrokerError(message)
+    return ib
+
+
+def _asked[T](ib: IB | None, what: str, request: Callable[[IB], T]) -> T:
+    """Run one request, turning every way it can fail into a `BrokerError`."""
+    if ib is None or not ib.isConnected():
+        message = f'not connected to IB; cannot read {what}'
+        raise BrokerError(message)
+    try:
+        return request(ib)
+    except TimeoutError:
+        message = f'IB did not answer the request for {what} in time'
+        raise BrokerError(message) from None
+    except RequestError as error:
+        # IB's own message can hold the account id; only its code is shown.
+        message = f'IB refused the request for {what} (error {error.code})'
+        raise BrokerError(message) from None
+    except OSError as error:
+        message = f'the connection failed while reading {what} ({type(error).__name__})'
+        raise BrokerError(message) from None
+
+
 class IbBroker:
     """Read one account's records from IB Gateway through ib_async."""
 
@@ -313,37 +396,7 @@ class IbBroker:
         if self._ib is not None:
             message = 'already connected to IB'
             raise BrokerError(message)
-        settings = self._connection
-        if settings.client_id == 0:
-            # ib_async asks IB to send client 0 every order placed by hand, unasked.
-            message = 'the client id must not be 0'
-            raise BrokerError(message)
-        quiet_ib_logging()
-        ib = IB() if self._given is None else self._given
-        ib.RequestTimeout = settings.request_seconds
-        ib.RaiseRequestErrors = True
-        try:
-            ib.connect(
-                settings.host,
-                settings.port,
-                clientId=settings.client_id,
-                timeout=settings.connect_seconds,
-                readonly=True,
-                account=settings.account,
-                fetchFields=StartupFetchNONE,
-            )
-        except (OSError, TimeoutError) as error:
-            message = f'cannot connect to IB ({type(error).__name__})'
-            raise BrokerError(message) from None
-        managed = ib.managedAccounts()
-        if managed != [settings.account]:
-            ib.disconnect()
-            message = (
-                f'IB manages {len(managed)} account(s) and they are not exactly '
-                'the configured one'
-            )
-            raise BrokerError(message)
-        self._ib = ib
+        self._ib = _connected(self._connection, self._given)
 
     def disconnect(self) -> None:
         """Close the connection; does nothing when there is none."""
@@ -352,25 +405,8 @@ class IbBroker:
             ib.disconnect()
 
     def _ask[T](self, what: str, request: Callable[[IB], T]) -> T:
-        """Run one request, turning every way it can fail into a `BrokerError`."""
-        ib = self._ib
-        if ib is None or not ib.isConnected():
-            message = f'not connected to IB; cannot read {what}'
-            raise BrokerError(message)
-        try:
-            return request(ib)
-        except TimeoutError:
-            message = f'IB did not answer the request for {what} in time'
-            raise BrokerError(message) from None
-        except RequestError as error:
-            # IB's own message can hold the account id; only its code is shown.
-            message = f'IB refused the request for {what} (error {error.code})'
-            raise BrokerError(message) from None
-        except OSError as error:
-            message = (
-                f'the connection failed while reading {what} ({type(error).__name__})'
-            )
-            raise BrokerError(message) from None
+        """Run one request on this broker's connection."""
+        return _asked(self._ib, what, request)
 
     def account_summary(self) -> AccountSummary:
         """Subscribe to the account summary anew, so that the figures are current."""
@@ -450,3 +486,60 @@ class IbBroker:
     def trading_hours(self, contract_id: int) -> TradingHours:
         """Ask IB for an instrument's contract details and read its hours."""
         return hours_from(self._details(contract_id)[1])
+
+
+class IbCanceller:
+    """Cancel one account's open orders through ib_async, under one client id.
+
+    A cancel changes ib_async's own record of the order at once, before IB
+    has answered. So a canceller is connected, asked for the list, used for
+    its cancels and disconnected; the next list is read on a new connection.
+    """
+
+    def __init__(self, connection: Connection, *, gateway: IB | None = None) -> None:
+        """Remember where to connect; `gateway` replaces ib_async's client in a test."""
+        self._connection = connection
+        self._given = gateway
+        self._ib: IB | None = None
+        self._listed: dict[tuple[int, int], Order] = {}
+
+    def connect(self) -> None:
+        """Connect without fetching anything, then check the managed accounts."""
+        if self._ib is not None:
+            message = 'already connected to IB'
+            raise BrokerError(message)
+        self._ib = _connected(self._connection, self._given)
+
+    def disconnect(self) -> None:
+        """Close the connection; does nothing when there is none."""
+        ib, self._ib = self._ib, None
+        self._listed = {}
+        if ib is not None:
+            ib.disconnect()
+
+    def listed_orders(self) -> list[ListedOrder]:
+        """Ask IB for the raw open-order list of every client."""
+        trades = _asked(self._ib, 'the open orders', lambda ib: ib.reqAllOpenOrders())
+        listed: list[ListedOrder] = []
+        held: dict[tuple[int, int], Order] = {}
+        for trade in trades:
+            order = listed_from(trade, self._connection.account)
+            listed.append(order)
+            if order.client_id is not None and order.order_id is not None:
+                held[order.client_id, order.order_id] = trade.order
+        self._listed = held
+        return listed
+
+    def cancel(self, order: ListedOrder) -> None:
+        """Send IB a cancel for one order of the last list, placed under this client id."""
+        if order.order_id is None or order.client_id != self._connection.client_id:
+            message = (
+                'an order can be cancelled only under the client id it was '
+                'placed with, by its order id'
+            )
+            raise BrokerError(message)
+        held = self._listed.get((self._connection.client_id, order.order_id))
+        if held is None:
+            message = 'the order to cancel was not in the last list of open orders'
+            raise BrokerError(message)
+        _asked(self._ib, 'the cancel', lambda ib: ib.cancelOrder(held))
