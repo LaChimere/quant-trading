@@ -1,0 +1,144 @@
+"""The `Broker` port: everything the run reads from IB (design sections 3 and 4.8).
+
+The run reaches IB's records only through this interface, so that a test can
+hand it a simulated broker. Nothing here imports ib_async. Every record is
+already filtered to the one account the broker is bound to and carries no
+account id, so a record can be shown in a report or a log.
+"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+lazy from datetime import datetime
+lazy from decimal import Decimal
+
+lazy from quant_trading.broker.hours import TradingHours
+lazy from quant_trading.data.snapshots import Bar, Series
+lazy from quant_trading.orders.planning import Side
+
+
+class BrokerError(RuntimeError):
+    """A read from IB failed or returned something the program does not accept.
+
+    The run stops on it. A failed read never passes as an empty answer. The
+    message names the read and the kind of failure, and never holds an
+    account id or IB's own message text, which can hold one.
+    """
+
+
+class AccountFigure(StrEnum):
+    """The account figures the program reads, by IB's account-summary tag."""
+
+    NET_LIQUIDATION = 'NetLiquidation'
+    TOTAL_CASH = 'TotalCashValue'
+    SETTLED_CASH = 'SettledCash'
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSummary:
+    """The account's figures in its base currency, as IB reports them now.
+
+    Which figure the run takes as the net value and which as the cash is the
+    run's choice (design section 4.7, open).
+    """
+
+    account_type: str | None
+    """IB's account type, such as INDIVIDUAL; None if IB reports none."""
+    currency: str
+    """The one currency all three figures are in."""
+    net_liquidation: Decimal
+    total_cash: Decimal
+    settled_cash: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerOrder:
+    """One order as IB lists it, open or completed."""
+
+    order_ref: str
+    """IB's `orderRef`; the program's orders carry their client order id here."""
+    perm_id: int
+    """IB's permanent id; zero while IB has assigned none."""
+    order_id: int
+    """The id the sending client gave the order; zero if IB reports none."""
+    client_id: int
+    contract_id: int
+    side: Side
+    quantity: int
+    """Shares ordered, as IB reports them. IB may report zero on a completed order."""
+    order_type: str
+    """IB's own name, such as MKT or LMT."""
+    time_in_force: str
+    """IB's own name, such as OPG or DAY."""
+    status: str
+    """IB's status, such as PreSubmitted, Submitted, Inactive, Filled or Cancelled."""
+    filled_quantity: int | None
+    """Shares IB counts as filled; None when IB's record does not say."""
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerExecution:
+    """One execution as the API reports it; the API covers the current day only."""
+
+    execution_id: str
+    order_ref: str
+    """Empty for an order that was not sent with a reference, such as a manual one."""
+    perm_id: int
+    order_id: int
+    client_id: int
+    contract_id: int
+    side: Side
+    quantity: int
+    cumulative_quantity: int
+    """Shares of the order filled up to and including this execution."""
+    price: Decimal
+    at: datetime
+    """When IB executed it, with a time zone."""
+
+
+class Broker(Protocol):
+    """Read IB's records for one account over one connection.
+
+    Every method but `connect` needs an open connection and raises
+    `BrokerError` when the read fails, times out, or returns a record the
+    program does not accept. Each call asks IB again; nothing is cached.
+    """
+
+    def connect(self) -> None:
+        """Connect, and refuse unless IB manages exactly the bound account."""
+        ...
+
+    def disconnect(self) -> None:
+        """Close the connection; does nothing when there is none."""
+        ...
+
+    def account_summary(self) -> AccountSummary:
+        """Return the account's net value and cash figures."""
+        ...
+
+    def positions(self) -> dict[int, int]:
+        """Return the shares held per contract id; instruments at zero are left out."""
+        ...
+
+    def open_orders(self) -> list[BrokerOrder]:
+        """Return IB's raw open-order list of every client, in any status.
+
+        An order that IB holds as `Inactive` is in it (design section 4.1).
+        """
+        ...
+
+    def completed_orders(self) -> list[BrokerOrder]:
+        """Return the completed orders IB still lists, placed by the API or by hand."""
+        ...
+
+    def executions(self) -> list[BrokerExecution]:
+        """Return the executions the API reports, every revision of each."""
+        ...
+
+    def daily_bars(self, contract_id: int, series: Series, *, years: int) -> list[Bar]:
+        """Return an instrument's daily bars up to now, oldest first, never empty."""
+        ...
+
+    def trading_hours(self, contract_id: int) -> TradingHours:
+        """Return the hours IB lists for an instrument over the coming days."""
+        ...

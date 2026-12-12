@@ -83,7 +83,8 @@ local worktree.
   about. Tests are grouped by kind under `tests/`: `unit_tests/` for one module,
   mirroring the packages; `integration_tests/` for several modules together;
   `e2e_tests/` for a whole rebalance against a simulated broker; `paper_tests/`;
-  and `repo_tests/` for checks of the repository itself. Every test
+  and `repo_tests/` for checks of the repository itself. `simulation/` holds the
+  simulated stand-ins the tests share and no tests of its own. Every test
   directory has an `__init__.py`, so two test files may share a name.
 - The repository is public. Keep account ids, positions, cash amounts, keys, raw
   broker records, vendor data and personal details out of commits, pull request
