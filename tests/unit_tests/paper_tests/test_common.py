@@ -78,11 +78,11 @@ def test_a_missing_setting_stops_the_command(missing: str):
 def test_an_account_id_that_does_not_look_like_a_paper_id_stops_the_command(
     account: str,
 ):
-    """The form is DU, at most one letter, then digits; the message does not repeat what was given."""
+    """The form is DU, at most one capital letter, then digits; the message does not repeat what was given."""
     with pytest.raises(PaperOnlyError) as refused:
         settings_from(ENV | {'QT_IB_ACCOUNT': account})
 
-    assert account in {'DU', 'DUK'} or account.strip() not in str(refused.value)
+    assert account == 'DU' or account.strip() not in str(refused.value)
 
 
 @pytest.mark.parametrize('port', ['4001', '7496'])

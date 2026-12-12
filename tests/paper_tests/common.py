@@ -78,7 +78,7 @@ def settings_from(environment: Mapping[str, str]) -> Settings:
         raise PaperOnlyError(message)
     account = environment.get('QT_IB_ACCOUNT', '')
     if not _PAPER_ID.fullmatch(account):
-        message = 'QT_IB_ACCOUNT must be a paper account id: DU, at most one letter, then digits'
+        message = 'QT_IB_ACCOUNT must be a paper account id: DU, at most one capital letter, then digits'
         raise PaperOnlyError(message)
     if port in LIVE_PORTS:
         message = f'port {port} is a usual live port; paper commands refuse it'
