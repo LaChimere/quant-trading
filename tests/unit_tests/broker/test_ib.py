@@ -4,6 +4,7 @@ Nothing here connects anywhere. ib_async's own record types are built by
 hand, with invented values, in the shape ib_async 3.1 hands them over.
 """
 
+import dataclasses
 import inspect
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -26,11 +27,13 @@ from ib_async import (
     Trade,
 )
 from ib_async.objects import CommissionReport
+from ib_async.order import OrderState
 
 from quant_trading.broker.ib import (
     Connection,
     IbBroker,
     bars_from,
+    completed_from,
     execution_from,
     order_from,
     positions_from,
@@ -100,8 +103,13 @@ def open_trade(**changes: Any) -> Trade:
     contract_id = changes.pop('contract_id', SPY)
     for name, change in changes.items():
         (status_facts if name in {'status', 'filled'} else order_facts)[name] = change
+    order = Order(**order_facts)
+    # ib_async sets `serverOrder` on every trade it builds from an open-order message.
     return Trade(
-        Contract(conId=contract_id), Order(**order_facts), OrderStatus(**status_facts)
+        Contract(conId=contract_id),
+        order,
+        OrderStatus(**status_facts),
+        serverOrder=dataclasses.replace(order),
     )
 
 
@@ -712,6 +720,66 @@ def test_an_order_ib_announced_unasked_cannot_be_read_as_completed():
         broker.completed_orders()
 
 
+def wrapper_trade(*, open_first: bool) -> Trade:
+    """Drive ib_async's own wrapper, offline, and return the trade it keeps for an order.
+
+    IB reports the order as completed with a quantity of 0 and 3 filled,
+    after an open-order message for 5 shares or without one.
+    """
+    wrapper = IB().wrapper
+    contract = Contract(conId=SPY)
+    if open_first:
+        resting = open_trade(totalQuantity=Decimal(5)).order
+        wrapper.openOrder(12, contract, resting, OrderState(status='PreSubmitted'))
+    wrapper.completedOrder(
+        contract,
+        completed_trade().order,
+        OrderState(completedStatus='Filled Size: 3'),
+    )
+    return wrapper.permId2Trade[900001]
+
+
+def test_ib_asyncs_own_record_of_a_completed_order_is_read():
+    """ib_async's own record of a completed order is read."""
+    trade = wrapper_trade(open_first=False)
+
+    (order,) = completed_from([trade], ACCOUNT)
+
+    assert trade.serverOrder is None
+    assert (order.status, order.quantity, order.filled_quantity) == ('Filled', 0, 3)
+
+
+def test_ib_asyncs_record_is_refused_when_an_open_order_message_came_first():
+    """ib_async's record is refused when an open order message came first."""
+    # This also happens inside one request: the open-order message can arrive
+    # while the completed orders are being collected.
+    trade = wrapper_trade(open_first=True)
+
+    assert (trade.order.totalQuantity, trade.order.filledQuantity) == (5, None)
+    assert trade.orderStatus.status == 'Filled'
+    with pytest.raises(BrokerError, match='new connection'):
+        completed_from([trade], ACCOUNT)
+
+
+def test_an_open_order_message_during_the_request_is_caught():
+    """An open order message during the request is caught."""
+    # Nothing was known before the request; the answer holds a reused record.
+    stale = open_trade(status='Filled')
+    broker, gateway = connected(reqCompletedOrders=[stale])
+    assert gateway.kept == []
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+
+def test_one_stale_record_stops_the_whole_list():
+    """One stale record stops the whole list."""
+    trades = [completed_trade(permId=900002), wrapper_trade(open_first=True)]
+
+    with pytest.raises(BrokerError, match='new connection'):
+        completed_from(trades, ACCOUNT)
+
+
 def test_a_completed_order_without_a_permanent_id_is_refused():
     """A completed order without a permanent id is refused."""
     broker, _ = connected(
@@ -733,19 +801,16 @@ def test_completed_orders_can_be_read_again_and_after_other_open_ones():
     assert len(gateway.kept) == 2
 
 
-def test_a_completed_read_that_failed_is_not_trusted_the_next_time():
-    """A completed read that failed is not trusted the next time."""
-    # The first answer held a row the program cannot read. ib_async kept its
-    # trades, and nothing shows that they did not come from an open order.
-    broker, gateway = connected(
-        reqCompletedOrders=[completed_trade(permId=900002, action='SSHORT')]
-    )
-    with pytest.raises(BrokerError, match='completed order'):
+def test_a_completed_read_that_failed_can_be_tried_again():
+    """A completed read that failed can be tried again."""
+    # The record came from the completed orders, so no open order left it behind.
+    broker, gateway = connected(reqCompletedOrders=TimeoutError())
+    with pytest.raises(BrokerError, match='in time'):
         broker.completed_orders()
     gateway.answers['reqCompletedOrders'] = [completed_trade(permId=900002)]
 
-    with pytest.raises(BrokerError, match='new connection'):
-        broker.completed_orders()
+    assert [order.filled_quantity for order in broker.completed_orders()] == [3]
+    assert [order.filled_quantity for order in broker.completed_orders()] == [3]
 
 
 def test_client_id_zero_is_refused_before_connecting():

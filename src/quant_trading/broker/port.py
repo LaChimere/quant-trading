@@ -155,10 +155,10 @@ class Broker(Protocol):
         """Return the completed orders IB still lists, placed by the API or by hand.
 
         A broker raises `BrokerError` when it cannot vouch for an order's
-        quantities. The ib_async broker does so for a completed order that
-        its connection already knew as open, and for one without a permanent
-        id: ib_async then repeats what it read while the order was open, and
-        the order must be read on a new connection.
+        quantities. The ib_async broker does so for an order that ib_async
+        has seen in an open-order message at any time on this connection,
+        and for one without a permanent id: ib_async then repeats what it
+        read while the order was open. A new connection reads it afresh.
         """
         ...
 
