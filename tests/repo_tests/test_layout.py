@@ -115,7 +115,6 @@ def _named_as_text(call: ast.Call) -> set[str]:
 
 JOINING_MODULES = frozenset(
     {
-        '__main__.py',
         'run/cli.py',
         'run/rebalance.py',
         'run/settle.py',

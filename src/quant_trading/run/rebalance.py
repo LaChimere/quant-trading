@@ -558,20 +558,23 @@ def _node_start(context: Context, prepared: _Prepared, plan: OrderPlan) -> NodeS
     )
 
 
+_RECORDED_AS = {
+    Outcome.ACKNOWLEDGED: OrderState.SUBMITTED,
+    Outcome.DENIED: OrderState.DENIED,
+    Outcome.UNKNOWN: OrderState.SUBMIT_UNKNOWN,
+}
+
+
 def _record(context: Context, client_order_id: str, result: SubmitResult) -> None:
     """Write one submit's outcome to the ledger as it arrives.
 
-    An order that was not sent stays planned and ends expired (section 4.3).
+    An order that was not sent stays planned (section 4.3). An outcome this
+    code does not know is recorded as `submit_unknown`, like the port's own
+    unknown: the order may be at IB.
     """
-    match result.outcome:
-        case Outcome.NOT_SENT:
-            return
-        case Outcome.ACKNOWLEDGED:
-            state = OrderState.SUBMITTED
-        case Outcome.DENIED:
-            state = OrderState.DENIED
-        case Outcome.UNKNOWN:
-            state = OrderState.SUBMIT_UNKNOWN
+    if result.outcome is Outcome.NOT_SENT:
+        return
+    state = _RECORDED_AS.get(result.outcome, OrderState.SUBMIT_UNKNOWN)
     update = OrderUpdate(
         state, 0, Source.SUBMITTING_RUN, note=result.note, ids=result.ids
     )

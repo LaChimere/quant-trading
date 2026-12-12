@@ -609,6 +609,23 @@ def test_nothing_is_sent_after_an_order_that_was_not_acknowledged(
     pair.check_rules(settled=False)
 
 
+def test_orders_the_submitter_held_back_wait_like_a_crash_before_sending(pair: Scene):
+    """Not sent by the port: the batch is sent, its orders stay unfinished, none goes out."""
+    pair.control(clock_becomes=AFTER_CUTOFF, on_call=1)
+    assert pair.approve(PAIR, *EXCHANGE).status == 1
+    pair.control()
+
+    pair.set_clock(eastern(WEDNESDAY, '12:00'))
+    later = pair.run()
+
+    # Without the Flex query nothing covers the session of an order IB never saw.
+    assert later.status == 1
+    assert order_state(pair, SELL) == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert order_state(pair, BUY) == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert sent_orders(pair.sim) == []
+    pair.check_rules(settled=False)
+
+
 def test_the_kill_switch_set_between_two_orders_holds_the_second_back(pair: Scene):
     """The flag is read before every order, not once per batch."""
     pair.control(pause=True, on_call=1)

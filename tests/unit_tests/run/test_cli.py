@@ -47,6 +47,32 @@ def test_run_is_refused_until_its_ports_are_built(tmp_path: Path):
     assert list(tmp_path.iterdir()) == [config]
 
 
+def test_settle_builds_its_ports_without_loading_nautilus(tmp_path: Path):
+    """Nautilus is large; only a batch that starts the submitter loads it."""
+    config = tmp_path / 'paper.toml'
+    config.write_text(CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW))
+    code = (
+        'import sys\n'
+        'import quant_trading.__main__ as program\n'
+        'from quant_trading.run.config import load_config\n'
+        'from pathlib import Path\n'
+        "ports = program._ports(load_config(Path(sys.argv[1])), 'settle')\n"
+        'ports.submitter.stop()\n'
+        "print(sorted(name for name in sys.modules if 'nautilus' in name))\n"
+    )
+
+    ran = subprocess.run(  # noqa: S603 - this interpreter and a fixed script
+        [sys.executable, '-c', code, str(config)],
+        cwd=ROOT / 'src',
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, '[]\n', '')
+
+
 def test_wrong_arguments_end_with_status_two(tmp_path: Path):
     """A manual target that is not a contract id and a share count, and no command."""
     bad = program(
