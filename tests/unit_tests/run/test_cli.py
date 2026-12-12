@@ -91,6 +91,19 @@ def test_resolve_on_a_live_account_is_refused_like_run(tmp_path: Path):
     assert list(tmp_path.iterdir()) == [config]
 
 
+def test_status_runs_on_a_live_account_without_a_gateway(tmp_path: Path):
+    """It reads the ledger only, so nothing about a live account is at risk."""
+    ran = program('status', '--config', str(live(tmp_path, 9)))
+
+    assert (ran.returncode, ran.stderr) == (0, '')
+    assert ran.stdout.splitlines() == [
+        'mode: live',
+        'run lock: free',
+        'status: there is no ledger yet, so nothing blocks a new batch',
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['live.toml']
+
+
 def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):
     """It only reads IB; here it gets as far as the Gateway, which is not there."""
     ran = program('settle', '--config', str(live(tmp_path, 9)))
