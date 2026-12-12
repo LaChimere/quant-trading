@@ -115,6 +115,18 @@ def _differences(ledger: Ledger, account: str, screen: Screen) -> None:
         )
 
 
+def _adjustments(ledger: Ledger, account: str, screen: Screen) -> None:
+    """Show how many adjustment events the account has, and the last one."""
+    events = ledger.adjustments(account)
+    if not events:
+        return
+    last = events[-1]
+    screen.say(
+        f'adjustment events: {len(events)}, the last on {_eastern(last.at)}: '
+        f'{plain(last.kind)}'
+    )
+
+
 def _read(ledger: Ledger, account: str, screen: Screen) -> list[str]:
     """Show what the ledger holds for the account and return what blocks a new batch.
 
@@ -126,6 +138,7 @@ def _read(ledger: Ledger, account: str, screen: Screen) -> list[str]:
         _orders(ledger, account, screen)
         _batches(ledger, account, screen)
         _differences(ledger, account, screen)
+        _adjustments(ledger, account, screen)
     reasons = [
         f'{count} {name}'
         for count, name in (

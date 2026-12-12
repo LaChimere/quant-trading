@@ -56,6 +56,8 @@ class _Proposal:
     differences: tuple[Difference, ...]
     lines: tuple[str, ...]
     """Per change, the shares the ledger counts before and after."""
+    held: tuple[tuple[int, int], ...]
+    """The positions the ledger and IB agree on afterwards, per contract id."""
 
 
 def _one_line(name: str, text: str, longest: int) -> None:
@@ -133,7 +135,7 @@ def _propose(context: Context, request: Request) -> _Proposal:
         f'{before.get(contract, 0)} to {after[contract]} in the ledger'
         for contract, shares in request.changes
     )
-    return _Proposal(differences, lines)
+    return _Proposal(differences, lines, tuple(sorted(after.items())))
 
 
 def _confirmed(context: Context, request: Request, proposal: _Proposal) -> bool:
@@ -146,6 +148,29 @@ def _confirmed(context: Context, request: Request, proposal: _Proposal) -> bool:
         say(f'closes difference {difference.difference_id}: {difference.description}')
     answer = context.console.ask(f'Type {WORD} to record it; anything else leaves it: ')
     return answer.strip() == WORD
+
+
+def _warnings(context: Context, proposal: _Proposal) -> list[str]:
+    """Name the positions a run will stop on although nothing blocks the account.
+
+    The adjustment is recorded all the same: it is what IB holds. The run
+    trades only the configuration's instruments and never from a short
+    position, so the owner hears now what the next run would say.
+    """
+    listed = {instrument.contract_id for instrument in context.config.instruments}
+    notes: list[str] = []
+    for contract, shares in proposal.held:
+        if shares < 0:
+            notes.append(
+                f'instrument {contract} is short by {-shares}; every run stops '
+                'while the account is short'
+            )
+        elif shares and contract not in listed:
+            notes.append(
+                f"instrument {contract} is not one of the configuration's "
+                'instruments; every run stops while the account holds it'
+            )
+    return notes
 
 
 def _record(context: Context, request: Request) -> None:
@@ -192,7 +217,7 @@ def _adjust(context: Context, request: Request) -> Ending:
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
     try:
-        _propose(context, request)
+        proposal = _propose(context, request)
     except RunStopError as error:
         return Ending(
             1,
@@ -201,6 +226,8 @@ def _adjust(context: Context, request: Request) -> Ending:
     _record(context, request)
     settled = settle(ledger, context.account, broker, context.reading())
     say_settled(context.console, settled)
+    for note in _warnings(context, proposal):
+        context.console.say(f'note: {note}')
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 
 

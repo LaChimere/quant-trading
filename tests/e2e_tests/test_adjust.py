@@ -7,6 +7,7 @@ invented.
 """
 
 import dataclasses
+import signal
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -108,9 +109,13 @@ def test_an_opening_position_is_recorded_and_the_account_is_free(scene: Scene):
     assert 'recorded: adjustment 1' in ran.output
     assert 'closed difference 1' in ran.output
     assert recorded(scene) == ([('opening position', SPY, HELD)], 0)
-    later = scene.run()
+    assert 'note:' not in ran.output
+    later = scene.approve(BATCH)
+    assert later.status == 0
     assert 'difference' not in later.output
-    assert f'batch {BATCH}' in later.output
+    assert [(line['side'], line['quantity']) for line in sent_orders(scene.sim)] == [
+        ('buy', SHARES - HELD)
+    ]
 
 
 def test_a_contradicted_resolution_is_corrected_without_deleting_the_ledger(
@@ -363,3 +368,159 @@ def test_a_request_that_says_nothing_or_cannot_be_read_is_refused(scene: Scene):
         assert ledger.adjustments(ACCOUNT) == []
     finally:
         ledger.close()
+
+
+def test_the_same_adjustment_is_not_recorded_twice(scene: Scene):
+    """The second time the ledger would count the shares twice, and IB does not."""
+    holds_at_ib(scene, SPY, HELD)
+    assert adjust(scene, '--change', f'{SPY}=+{HELD}').status == 0
+
+    again = adjust(scene, '--change', f'{SPY}=+{HELD}')
+
+    assert (again.status, again.last_line) == (
+        1,
+        (
+            'stopped: the ledger and IB would not agree afterwards: instrument '
+            f'{SPY}: the ledger would hold {2 * HELD} and IB holds {HELD}'
+        ),
+    )
+    assert recorded(scene) == ([('opening position', SPY, HELD)], 0)
+
+
+def test_an_instrument_outside_the_configuration_is_recorded_with_a_warning(
+    scene: Scene,
+):
+    """IB holds it, so the ledger must; the run will not trade it and says what to do."""
+    holds_at_ib(scene, QQQ, HELD)
+
+    ran = adjust(scene, '--change', f'{QQQ}=+{HELD}', kind='manual trade')
+
+    assert (ran.status, ran.last_line) == (0, FREE)
+    assert (
+        f"note: instrument {QQQ} is not one of the configuration's instruments; "
+        'every run stops while the account holds it'
+    ) in ran.output
+    assert recorded(scene) == ([('manual trade', QQQ, HELD)], 0)
+    later = scene.run()
+    assert later.status == 1
+    assert (
+        f'instrument {QQQ} is held or on order and is not one of the '
+        "configuration's instruments; the program does not trade it, so sell it "
+        'at IB and record that with adjust, or add it to the configuration'
+    ) in later.last_line
+    assert 'target' not in later.last_line
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_short_position_is_recorded_with_a_warning(scene: Scene):
+    """The ledger agrees with IB, and every run still stops on the short position."""
+    holds_at_ib(scene, SPY, -HELD)
+
+    ran = adjust(scene, '--change', f'{SPY}=-{HELD}', kind='manual trade')
+
+    assert (ran.status, ran.last_line) == (0, FREE)
+    assert (
+        f'note: instrument {SPY} is short by {HELD}; every run stops while the '
+        'account is short'
+    ) in ran.output
+    later = scene.run()
+    assert later.status == 1
+    assert f'instrument {SPY} has a short position of {-HELD}' in later.last_line
+    assert sent_orders(scene.sim) == []
+
+
+def test_adjust_runs_while_the_kill_switch_is_set(scene: Scene):
+    """It sends nothing, so the kill switch does not stop it."""
+    holds_at_ib(scene, SPY, HELD)
+    scene.run()
+    assert scene.run('kill', '--reason', 'looking into it').status == 0
+
+    ran = adjust(scene, '--change', f'{SPY}=+{HELD}', '--closes', '1')
+
+    assert (ran.status, ran.last_line) == (0, FREE)
+    assert recorded(scene) == ([('opening position', SPY, HELD)], 0)
+    assert scene.run().last_line == 'stopped: the kill switch is set'
+
+
+def test_an_input_that_ends_records_nothing(scene: Scene):
+    """No answer at all, as from a closed pipe, leaves the ledger."""
+    holds_at_ib(scene, SPY, HELD)
+    scene.run()
+
+    ran = scene.run(
+        'adjust', '--kind', 'opening position', '--evidence', EVIDENCE,
+        '--change', f'{SPY}=+{HELD}', '--closes', '1',
+    )  # fmt: skip
+
+    assert (ran.status, ran.last_line) == (1, LEFT)
+    assert recorded(scene) == ([], 1)
+
+
+def test_a_difference_from_the_flex_comparison_is_closed_on_the_owners_word(
+    scene: Scene,
+):
+    """Nothing can check it against IB's positions; the evidence is the record."""
+    assert scene.run('settle').status == 0
+    ledger = scene.ledger()
+    ledger.open_difference(
+        ACCOUNT,
+        f'order {ORDER}: execution 0001.01 differs between the ledger and the '
+        'Flex report',
+        at=eastern(SATURDAY, '11:00'),
+    )
+    ledger.close()
+    assert scene.run('settle').last_line == OPEN
+
+    ran = adjust(scene, '--closes', '1', kind='price correction')
+
+    assert (ran.status, ran.last_line) == (0, FREE)
+    assert recorded(scene) == ([('price correction', None, None)], 0)
+
+
+def test_an_interrupt_at_the_question_records_nothing(scene: Scene):
+    """Control-C ends the command with one line of its own."""
+    holds_at_ib(scene, SPY, HELD)
+    scene.run()
+    waiting = scene.start_until_asked(
+        'adjust', '--kind', 'opening position', '--evidence', EVIDENCE,
+        '--change', f'{SPY}=+{HELD}', '--closes', '1',
+    )  # fmt: skip
+    waiting.send_signal(signal.SIGINT)
+
+    ran = scene.answer(waiting, '')
+
+    assert ran.status == 1
+    assert ran.output == (
+        '\nstopped: interrupted; `status` shows whether the difference is still open\n'
+    )
+    assert recorded(scene) == ([], 1)
+
+
+def test_positions_that_cannot_be_read_stop_the_adjustment(scene: Scene):
+    """Without IB's positions nothing can be compared, so nothing is recorded."""
+    assert scene.run('settle').status == 0
+    state = scene.ib
+    state.positions[SPY] = HELD
+    state.failing.add('positions')
+    scene.change_ib(state)
+
+    ran = adjust(scene, '--change', f'{SPY}=+{HELD}')
+
+    assert ran.status == 1
+    assert ran.last_line.startswith('stopped: ')
+    assert 'Type' not in ran.output
+    assert recorded(scene) == ([], 0)
+
+
+def test_status_counts_the_adjustment_events(scene: Scene):
+    """The number of events and the last one's kind and time."""
+    holds_at_ib(scene, SPY, HELD)
+    assert adjust(scene, '--change', f'{SPY}=+{HELD}').status == 0
+
+    shown = scene.run('status')
+
+    assert (
+        'adjustment events: 1, the last on 2026-12-05 12:00 EST: opening position'
+        in shown.output.splitlines()
+    )
+    assert shown.last_line.startswith('status: nothing blocks a new batch')
