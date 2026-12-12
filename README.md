@@ -70,6 +70,10 @@ first, then prepares a batch, writes its report, asks for the approval and sends
 blocks the account; it asks before it writes, and what it writes stays.
 On a configuration whose mode is `live`, `run` and `resolve` are refused with status 2.
 `settle` runs there, and so do `kill`, `cancel` and `clear` below, which only cancel.
+Fills older than a day are read from a Flex query, which the owner creates once;
+design section 4.10 lists the steps. Its query id and token go into `QT_FLEX_QUERY_ID`
+and `QT_FLEX_TOKEN`, in the environment or a git-ignored `.env`. Without them the
+commands run and say that the Flex report was not read.
 The configuration file, the ledger, the snapshots and the reports must be
 in folders that git ignores, such as `config/` and `reports/`; the run refuses any
 that git could commit. The keys of the file are listed in design section 4.7, and

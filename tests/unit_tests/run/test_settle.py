@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from quant_trading.broker.flex import FlexError, FlexReport, FlexTrade
 from quant_trading.broker.port import (
     AccountSummary,
     BrokerError,
@@ -20,11 +21,12 @@ from quant_trading.ledger.store import (
     NewOrder,
     OrderTerms,
     OrderType,
+    OrderUpdate,
     TimeInForce,
 )
 from quant_trading.orders.planning import Order, Side
-from quant_trading.orders.states import BatchState, OrderState
-from quant_trading.run.settle import Settled, settle
+from quant_trading.orders.states import BatchState, OrderState, Source
+from quant_trading.run.settle import FlexAccess, Settled, settle
 from tests.simulation.broker import SimulatedBroker, SimulatedIb, save
 
 if TYPE_CHECKING:
@@ -55,6 +57,47 @@ EXECUTION = BrokerExecution(
 )
 
 
+NEXT_DAY = OPENS + timedelta(days=1)
+PERIOD_DAYS = 7
+
+
+class Flex:
+    """A Flex source that answers with what a test gave it and counts the asking."""
+
+    def __init__(self) -> None:
+        """Start as an installation without a Flex query."""
+        self.answer: FlexReport | FlexError = FlexError('no Flex query is set up')
+        self.asked = 0
+
+    def report(self, account: str) -> FlexReport:
+        """Return the report or raise the failure."""
+        assert account == ACCOUNT
+        self.asked += 1
+        if isinstance(self.answer, FlexError):
+            raise self.answer
+        return self.answer
+
+
+def trade(execution: BrokerExecution = EXECUTION, /, **changes: object) -> FlexTrade:
+    """Return an execution as the Flex report shows it."""
+    shown = FlexTrade(
+        execution.execution_id,
+        execution.order_ref,
+        execution.contract_id,
+        execution.side,
+        execution.quantity,
+        execution.price,
+        execution.at,
+        execution.at.date(),
+    )
+    return dataclasses.replace(shown, **changes)
+
+
+def report(*trades: FlexTrade, generated: datetime = NEXT_DAY) -> FlexReport:
+    """Return a report of the week up to the fill session."""
+    return FlexReport(date(2026, 12, 1), date(2026, 12, 7), generated, trades)
+
+
 def done(status: str, filled: int, **changes: object) -> BrokerOrder:
     """Return the order as IB lists it once completed."""
     return dataclasses.replace(
@@ -72,6 +115,7 @@ class Desk:
         self.ledger = Ledger.create(folder / 'ledger.sqlite')
         self.path = folder / 'ib.json'
         self.settled = Settled((), (), (), (), ())
+        self.flex = Flex()
         self.ib = SimulatedIb(
             [ACCOUNT],
             AccountSummary('INDIVIDUAL', 'USD', Decimal(50000), Decimal(50000), None),
@@ -103,7 +147,8 @@ class Desk:
         save(self.ib, self.path)
         broker = SimulatedBroker(self.path, ACCOUNT)
         broker.connect()
-        self.settled = settle(self.ledger, ACCOUNT, broker, now)
+        flex = FlexAccess(self.flex, ACCOUNT, PERIOD_DAYS)
+        self.settled = settle(self.ledger, ACCOUNT, broker, (flex, now))
         return self.settled.needs_owner
 
     @property
@@ -393,3 +438,339 @@ def test_a_completed_order_without_a_client_id_does_not_contradict_the_ledger(
     assert desk.ledger.order(REF).client_id == (
         RESTING.client_id if acknowledged else None
     )
+
+
+def owing(desk: Desk) -> list[str]:
+    """Return the closed batches that still owe their comparison with Flex."""
+    return [batch.batch_id for batch in desk.ledger.batches_owing_flex(ACCOUNT)]
+
+
+def test_an_order_that_never_reached_ib_expires_once_flex_covers_its_session(
+    desk: Desk,
+):
+    """The report of the next day holds the session and no trade of the order."""
+    desk.flex.answer = report()
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.EXPIRED, 0)
+    assert desk.settled.clean
+    assert desk.settled.notes == ()
+    assert desk.settled.closed_batches == (BATCH,)
+    assert owing(desk) == []
+
+
+def test_a_fill_the_api_no_longer_shows_is_read_from_flex(desk: Desk):
+    """The order is settled from the report, and its batch has nothing left to compare."""
+    desk.flex.answer = report(trade())
+    desk.ib.positions = {SPY: QUANTITY}
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+    assert [fill.origin for fill in desk.ledger.fills(REF)] == ['flex']
+    assert desk.settled.clean
+    assert owing(desk) == []
+
+
+def test_flex_is_not_asked_on_the_session_day(desk: Desk):
+    """A report made on the session's day cannot hold all of its trades."""
+    desk.flex.answer = report(generated=AFTER)
+
+    desk.settle(AFTER)
+
+    assert desk.order == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert desk.flex.asked == 0
+
+
+def test_a_report_generated_on_the_session_day_does_not_cover_it(desk: Desk):
+    """Read a day later, a report that IB made on the session day still settles nothing."""
+    desk.flex.answer = report(generated=AFTER)
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.order == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert desk.settled.notes == ()
+
+
+def test_a_report_whose_period_lacks_the_session_does_not_cover_it(desk: Desk):
+    """The owner's query spans other days than the configuration says."""
+    desk.flex.answer = FlexReport(date(2026, 12, 8), date(2026, 12, 8), NEXT_DAY, ())
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.order == (OrderState.SUBMIT_UNKNOWN, 0)
+
+
+def test_a_report_that_cannot_be_read_settles_nothing_and_is_named(desk: Desk):
+    """A failed read is not a report without trades."""
+    desk.flex.answer = FlexError('the token has expired')
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert desk.settled.notes == (
+        'the Flex report was not read: the token has expired',
+    )
+    assert desk.flex.asked == 1
+
+
+def test_an_order_older_than_the_flex_period_goes_to_the_owner(desk: Desk):
+    """No report will ever cover its session, so nothing is asked."""
+    desk.flex.answer = report()
+
+    needs = desk.settle(OPENS + timedelta(days=PERIOD_DAYS + 1))
+
+    assert needs == (
+        f'{REF}: its fill session is older than the Flex period of 7 days',
+    )
+    assert desk.flex.asked == 0
+
+
+def test_the_last_day_of_the_flex_period_is_still_read(desk: Desk):
+    """The period counts back from the day of the run."""
+    late = OPENS + timedelta(days=PERIOD_DAYS)
+    desk.flex.answer = FlexReport(date(2026, 12, 7), date(2026, 12, 13), late, ())
+
+    assert desk.settle(late) == ()
+
+    assert desk.order == (OrderState.EXPIRED, 0)
+
+
+def test_a_flex_trade_without_a_reference_in_the_instrument_goes_to_the_owner(
+    desk: Desk,
+):
+    """It could be the order's fill, so the report cannot say the order did not fill."""
+    desk.flex.answer = report(trade(order_ref=''))
+
+    needs = desk.settle(NEXT_DAY)
+
+    assert needs == (
+        (
+            f'{REF}: the Flex report holds a trade in its instrument on its fill '
+            'session without an order reference'
+        ),
+    )
+    assert desk.order == (OrderState.PLANNED, 0)
+
+
+@pytest.mark.parametrize(
+    'changes', [{'contract_id': SPY + 1}, {'day': date(2026, 12, 4)}]
+)
+def test_a_flex_trade_without_a_reference_elsewhere_is_not_the_orders(
+    desk: Desk, changes: dict[str, object]
+):
+    """Another instrument or another session cannot hold this order's fill."""
+    desk.flex.answer = report(trade(order_ref='', **changes))
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.EXPIRED, 0)
+
+
+@pytest.mark.parametrize(
+    ('changes', 'found'),
+    [
+        ({'side': Side.SELL}, 'is on the other side'),
+        ({'contract_id': SPY + 1}, 'is in another contract'),
+    ],
+)
+def test_a_flex_trade_that_contradicts_the_order_goes_to_the_owner(
+    desk: Desk, changes: dict[str, object], found: str
+):
+    """The reference is the order's and the trade is not what was ordered."""
+    desk.flex.answer = report(trade(**changes))
+
+    needs = desk.settle(NEXT_DAY)
+
+    assert needs == (f'{REF}: execution {EXECUTION.execution_id} {found}',)
+
+
+def test_flex_adds_to_a_fill_the_api_gave_and_does_not_store_it_twice(desk: Desk):
+    """The API's record of an execution stands, also when Flex words it differently."""
+    first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
+    second = dataclasses.replace(
+        EXECUTION,
+        execution_id='0000e0d5.6596b4c2.01.01',
+        quantity=6,
+        cumulative_quantity=10,
+    )
+    desk.ib.open_orders = [RESTING]
+    desk.ib.executions = [first]
+    desk.settle(AFTER)
+    desk.ib.open_orders, desk.ib.executions = [], []
+    desk.ib.positions = {SPY: QUANTITY}
+    desk.flex.answer = report(
+        trade(first, at=first.at + timedelta(seconds=1)), trade(second)
+    )
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+    assert [fill.origin for fill in desk.ledger.fills(REF)] == ['api', 'flex']
+    assert desk.settled.clean
+    assert owing(desk) == []
+
+
+def closed_from_the_api(desk: Desk) -> None:
+    """Fill the order and close its batch on the session day, from the API."""
+    desk.ib.completed_orders = [done('Filled', QUANTITY)]
+    desk.ib.executions = [EXECUTION]
+    desk.ib.positions = {SPY: QUANTITY}
+    desk.settle(AFTER)
+    assert owing(desk) == [BATCH]
+    assert desk.flex.asked == 0
+
+
+def test_a_batch_closed_from_the_api_is_compared_with_flex_the_next_day(desk: Desk):
+    """The report shows the same execution at the same price."""
+    closed_from_the_api(desk)
+    desk.flex.answer = report(trade())
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.settled.clean
+    assert owing(desk) == []
+    assert desk.flex.asked == 1
+    desk.settle(NEXT_DAY)
+    assert desk.flex.asked == 1
+
+
+@pytest.mark.parametrize(
+    ('trades', 'found'),
+    [
+        (
+            [trade(price=Decimal('431.01'))],
+            (
+                f'order {REF}: execution 0000e0d5.6596b4c1.01 differs between the '
+                'ledger and the Flex report'
+            ),
+        ),
+        (
+            [],
+            (
+                f'order {REF}: execution 0000e0d5.6596b4c1.01 is in the ledger and '
+                'not in the Flex report'
+            ),
+        ),
+        (
+            [trade(), trade(execution_id='0000e0d5.6596b4c9.01.01')],
+            (
+                f'order {REF}: execution 0000e0d5.6596b4c9.01 is in the Flex report '
+                'and not in the ledger'
+            ),
+        ),
+        (
+            [trade(execution_id='0000e0d5.6596b4c1.01.02', price=Decimal('430.90'))],
+            (
+                f'order {REF}: execution 0000e0d5.6596b4c1.01 differs between the '
+                'ledger and the Flex report'
+            ),
+        ),
+        (
+            [trade(side=Side.SELL)],
+            f'order {REF}: the Flex report shows it in another contract or side',
+        ),
+    ],
+)
+def test_what_flex_shows_otherwise_is_a_reconciliation_difference(
+    desk: Desk, trades: list[FlexTrade], found: str
+):
+    """The account is blocked until the owner explains it, and the batch is not compared again."""
+    closed_from_the_api(desk)
+    desk.flex.answer = report(*trades)
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.settled.differences == (found,)
+    assert not desk.settled.clean
+    assert owing(desk) == []
+    desk.settle(NEXT_DAY)
+    assert desk.settled.differences == (found,)
+    assert desk.flex.asked == 1
+
+
+def test_a_closed_batch_keeps_owing_while_flex_cannot_be_read(desk: Desk):
+    """The owner is told, and nothing is marked."""
+    closed_from_the_api(desk)
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.settled.clean
+    assert desk.settled.notes == (
+        'the Flex report was not read: no Flex query is set up',
+    )
+    assert owing(desk) == [BATCH]
+
+
+def test_a_closed_batch_older_than_the_flex_period_is_not_asked_about(desk: Desk):
+    """No report will cover it; it keeps owing until the owner waives it."""
+    closed_from_the_api(desk)
+    desk.flex.answer = report(trade())
+
+    desk.settle(OPENS + timedelta(days=PERIOD_DAYS + 1))
+
+    assert owing(desk) == [BATCH]
+    assert desk.flex.asked == 0
+    assert desk.settled.notes == ()
+
+
+@pytest.mark.parametrize(
+    ('trades', 'differences'),
+    [
+        ([trade()], ()),
+        (
+            [],
+            (f'order {REF}: the ledger counts 10 filled and the Flex report 0',),
+        ),
+    ],
+)
+def test_shares_the_owner_recorded_are_compared_with_flex_by_quantity(
+    desk: Desk, trades: list[FlexTrade], differences: tuple[str, ...]
+):
+    """An owner resolution stores no fill, so there is no execution to match."""
+    desk.settle(AFTER)
+    desk.ledger.set_order_state(
+        REF,
+        OrderUpdate(OrderState.FILLED, QUANTITY, Source.OWNER, note='seen at IB'),
+        at=AFTER,
+    )
+    desk.ib.positions = {SPY: QUANTITY}
+    desk.settle(AFTER)
+    assert owing(desk) == [BATCH]
+    desk.flex.answer = report(*trades)
+
+    desk.settle(NEXT_DAY)
+
+    assert desk.settled.differences == differences
+    assert owing(desk) == []
+
+
+@pytest.mark.parametrize(
+    ('listed', 'said'),
+    [(done('Filled', 0), QUANTITY), (done('Cancelled', 4), 4)],
+)
+def test_flex_without_the_shares_ib_lists_does_not_settle_the_order(
+    desk: Desk, listed: BrokerOrder, said: int
+):
+    """IB's completed order says shares filled; a report without them is not believed."""
+    desk.ib.completed_orders = [listed]
+    desk.flex.answer = report()
+
+    needs = desk.settle(NEXT_DAY)
+
+    assert needs == (
+        f'{REF}: IB lists it with {said} filled and the Flex report adds up to 0',
+    )
+    assert desk.order == (OrderState.PLANNED, 0)
+
+
+def test_flex_settles_an_order_ib_still_lists_with_the_same_shares(desk: Desk):
+    """The completed order and the report agree; the API's executions are gone."""
+    desk.ib.completed_orders = [done('Filled', QUANTITY)]
+    desk.ib.positions = {SPY: QUANTITY}
+    desk.flex.answer = report(trade())
+
+    assert desk.settle(NEXT_DAY) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)

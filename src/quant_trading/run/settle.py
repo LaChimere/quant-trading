@@ -2,16 +2,20 @@
 
 Recovery brings every unfinished order in line with IB's records, the
 batches of ended runs are stopped, positions and cash are reconciled and the
-finished batches are closed. The Flex query is not read yet, so the only
-source that can cover a fill session is the API (design section 4.8).
+finished batches are closed. The API covers a fill session on its day; the
+Flex report covers it from the next day and is read only when an order or a
+closed batch needs it (design section 4.10).
 """
 
 from dataclasses import dataclass
-lazy from datetime import datetime
+from datetime import timedelta
+lazy from datetime import date, datetime
 
+from quant_trading.broker.flex import REPORT_ZONE, FlexError
 from quant_trading.common.records import Fill
 from quant_trading.ledger.reconcile import (
     cash_is_a_difference,
+    fill_differences,
     ledger_positions,
     position_differences,
 )
@@ -34,13 +38,19 @@ from quant_trading.orders.states import (
     Source,
 )
 from quant_trading.run.schedule import CalendarRangeError, exchange_sessions
+lazy from quant_trading.broker.flex import FlexReport, FlexSource, FlexTrade
 lazy from quant_trading.broker.port import Broker, BrokerExecution, BrokerOrder
+lazy from quant_trading.ledger.reconcile import FillDifference
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
+lazy from quant_trading.orders.planning import Side
 lazy from quant_trading.run.schedule import Session
 
 API = 'api'
 """The origin stored with a fill read from the API's executions."""
+FLEX = 'flex'
+"""The origin stored with a fill read from the Flex report."""
 NOTHING_TO_COMPARE = 'nothing to compare'
+COMPARED = 'compared'
 _CANCELLED = frozenset({'Cancelled', 'ApiCancelled'})
 _FILLED = 'Filled'
 
@@ -66,6 +76,8 @@ class Settled:
     differences: tuple[str, ...]
     """The account's open reconciliation differences, old and new."""
     closed_batches: tuple[str, ...]
+    notes: tuple[str, ...] = ()
+    """What the owner should know and that stops nothing."""
 
     @property
     def clean(self) -> bool:
@@ -75,6 +87,48 @@ class Settled:
 
 class _OwnerNeededError(Exception):
     """IB's records cannot settle one order."""
+
+
+class FlexAccess:
+    """The Flex report during one settling: read once, and only when needed.
+
+    A report that cannot be read is no report: what needs it waits, and the
+    reason is kept for the owner.
+    """
+
+    def __init__(self, source: FlexSource, account: str, period_days: int) -> None:
+        """Remember where the report comes from; nothing is read yet."""
+        self._source = source
+        self._account = account
+        self.period_days = period_days
+        self.problem = ''
+        self._asked = False
+        self._report: FlexReport | None = None
+
+    def report(self) -> FlexReport | None:
+        """Return the account's report, or None when it could not be read."""
+        if not self._asked:
+            self._asked = True
+            try:
+                self._report = self._source.report(self._account)
+            except FlexError as error:
+                self.problem = str(error)
+        return self._report
+
+    def may_cover(self, day: date, now: datetime) -> bool:
+        """Tell whether a report read now could cover a session at all.
+
+        Not before the day after the session, and not once the session is
+        older than the period the owner's query spans.
+        """
+        today = now.astimezone(REPORT_ZONE).date()
+        return today - timedelta(days=self.period_days) <= day < today
+
+    def notes(self) -> tuple[str, ...]:
+        """Say that the report was needed and not read, if that is so."""
+        if not self.problem:
+            return ()
+        return (f'the Flex report was not read: {self.problem}',)
 
 
 def read_records(broker: Broker) -> IbRecords:
@@ -147,18 +201,36 @@ def _listed(
     return mine
 
 
+def _store(ledger: Ledger, record: OrderRecord, fill: Fill, side: Side) -> None:
+    """Store one execution of an order, refusing another side or contract."""
+    if side != record.order.side:
+        message = f'execution {fill.execution_id} is on the other side'
+        raise _OwnerNeededError(message)
+    # A combo order would fill per leg (section 8.4); the MVP has none.
+    if fill.contract_id != record.order.contract_id:
+        message = f'execution {fill.execution_id} is in another contract'
+        raise _OwnerNeededError(message)
+    try:
+        ledger.record_fill(fill)
+    except LedgerError as error:
+        raise _OwnerNeededError(str(error)) from error
+
+
+def _merged(ledger: Ledger, record: OrderRecord) -> int:
+    """Return the merged quantity of an order's stored fills."""
+    try:
+        return merged_quantity(
+            ledger.fills(record.client_order_id), record.client_order_id
+        )
+    except FillConflictError as error:
+        raise _OwnerNeededError(str(error)) from error
+
+
 def _store_fills(ledger: Ledger, record: OrderRecord, records: IbRecords) -> int:
     """Store the API's executions of one order and return its merged quantity."""
     for execution in records.executions:
         if execution.order_ref != record.client_order_id:
             continue
-        if execution.side != record.order.side:
-            message = f'execution {execution.execution_id} is on the other side'
-            raise _OwnerNeededError(message)
-        # A combo order would fill per leg (section 8.4); the MVP has none.
-        if execution.contract_id != record.order.contract_id:
-            message = f'execution {execution.execution_id} is in another contract'
-            raise _OwnerNeededError(message)
         fill = Fill(
             execution.execution_id,
             record.client_order_id,
@@ -168,16 +240,92 @@ def _store_fills(ledger: Ledger, record: OrderRecord, records: IbRecords) -> int
             execution.at,
             API,
         )
-        try:
-            ledger.record_fill(fill)
-        except LedgerError as error:
-            raise _OwnerNeededError(str(error)) from error
-    try:
-        return merged_quantity(
-            ledger.fills(record.client_order_id), record.client_order_id
+        _store(ledger, record, fill, execution.side)
+    return _merged(ledger, record)
+
+
+def _flex_fill(trade: FlexTrade) -> Fill:
+    """Return a Flex trade as a fill of the order its reference names."""
+    return Fill(
+        trade.execution_id,
+        trade.order_ref,
+        trade.contract_id,
+        trade.quantity,
+        trade.price,
+        trade.at,
+        FLEX,
+    )
+
+
+def _from_flex(
+    ledger: Ledger, record: OrderRecord, session: Session, flex: FlexAccess
+) -> int | None:
+    """Store the Flex report's trades of one order; None if it does not cover.
+
+    An execution the ledger already holds is not stored again: the API's
+    record of it stands, and the comparison of a closed batch looks at the
+    two. A trade in the order's instrument on its session that names no
+    order could be the order's, so the report cannot settle it.
+    """
+    report = flex.report()
+    if report is None or not report.covers(session.day):
+        return None
+    if any(
+        not trade.order_ref
+        and trade.day == session.day
+        and trade.contract_id == record.order.contract_id
+        for trade in report.trades
+    ):
+        message = (
+            'the Flex report holds a trade in its instrument on its fill '
+            'session without an order reference'
         )
-    except FillConflictError as error:
-        raise _OwnerNeededError(str(error)) from error
+        raise _OwnerNeededError(message)
+    held = {fill.execution_id for fill in ledger.fills(record.client_order_id)}
+    for trade in report.trades:
+        if trade.order_ref == record.client_order_id and (
+            trade.execution_id not in held
+        ):
+            _store(ledger, record, _flex_fill(trade), trade.side)
+    return _merged(ledger, record)
+
+
+def _covered_later(
+    ledger: Ledger,
+    record: OrderRecord,
+    session: Session,
+    reading: tuple[FlexAccess, datetime],
+) -> int | None:
+    """Look to the Flex report for an ended order the API does not cover.
+
+    Returns the merged quantity when the report covers the fill session,
+    and None while a later report still may. A session older than the
+    report's period will never be covered, and the order goes to the owner.
+    """
+    flex, now = reading
+    if flex.may_cover(session.day, now):
+        return _from_flex(ledger, record, session, flex)
+    if session.day >= now.astimezone(REPORT_ZONE).date():
+        return None
+    message = (
+        f'its fill session is older than the Flex period of {flex.period_days} days'
+    )
+    raise _OwnerNeededError(message)
+
+
+def _require_agreement(done: BrokerOrder, merged: int, quantity: int) -> None:
+    """Send the order to the owner when Flex adds up to other shares than IB lists.
+
+    IB still lists the completed order, so its filled quantity is known. A
+    report that covers the session and shows other shares, or none, must not
+    settle the order: the trades may lack their Order Reference.
+    """
+    said = quantity if done.status == _FILLED else done.filled_quantity
+    if said is not None and said != merged:
+        message = (
+            f'IB lists it with {said} filled and the Flex report adds up to {merged}'
+        )
+        raise _OwnerNeededError(message)
 
 
 def _ids(
@@ -206,7 +354,10 @@ def _ids(
 
 
 def _evidence(
-    ledger: Ledger, record: OrderRecord, records: IbRecords, now: datetime
+    ledger: Ledger,
+    record: OrderRecord,
+    records: IbRecords,
+    reading: tuple[FlexAccess, datetime],
 ) -> tuple[IbEvidence, IbIds | None]:
     """Build what IB's records show about one unfinished order."""
     still_open = _listed(record, records.open_orders, completed=False)
@@ -217,6 +368,7 @@ def _evidence(
     if len(completed) > 1:
         message = 'IB lists it as completed more than once'
         raise _OwnerNeededError(message)
+    now = reading[1]
     session = _session(ledger, record)
     merged = _store_fills(ledger, record, records)
     done = completed[0] if completed else None
@@ -231,6 +383,11 @@ def _evidence(
         and done.filled_quantity == merged
         and (done.status != _FILLED or merged == record.order.quantity)
     )
+    if ended and not (still_open or covered):
+        later = _covered_later(ledger, record, session, reading)
+        if later is not None and done is not None:
+            _require_agreement(done, later, record.order.quantity)
+        covered, merged = later is not None, merged if later is None else later
     evidence = IbEvidence(
         listed_open=bool(still_open),
         # IB's completion time is not read yet, so only a cancel that this
@@ -246,10 +403,14 @@ def _evidence(
 
 
 def _recover(
-    ledger: Ledger, record: OrderRecord, records: IbRecords, now: datetime
+    ledger: Ledger,
+    record: OrderRecord,
+    records: IbRecords,
+    reading: tuple[FlexAccess, datetime],
 ) -> None:
     """Apply the recovery table to one order and record the result."""
-    evidence, ids = _evidence(ledger, record, records, now)
+    now = reading[1]
+    evidence, ids = _evidence(ledger, record, records, reading)
     facts = OrderFacts(
         quantity=record.order.quantity,
         recorded_fill_quantity=record.filled_quantity,
@@ -268,13 +429,16 @@ def _recover(
 
 
 def recover(
-    ledger: Ledger, account: str, records: IbRecords, now: datetime
+    ledger: Ledger,
+    account: str,
+    records: IbRecords,
+    reading: tuple[FlexAccess, datetime],
 ) -> tuple[list[str], list[str]]:
     """Recover every unfinished order; return those for the owner and those unfinished."""
     needs_owner: list[str] = []
     for record in ledger.unfinished_orders(account):
         try:
-            _recover(ledger, record, records, now)
+            _recover(ledger, record, records, reading)
         except _OwnerNeededError as error:
             needs_owner.append(f'{record.client_order_id}: {error}')
     named = {line.partition(':')[0] for line in needs_owner}
@@ -350,12 +514,97 @@ def close_batches(ledger: Ledger, account: str, now: datetime) -> list[str]:
     return closed
 
 
-def settle(ledger: Ledger, account: str, broker: Broker, now: datetime) -> Settled:
+def _described(order: str, difference: FillDifference) -> str:
+    """Say what one execution's difference between the ledger and Flex is."""
+    if difference.flex is None:
+        found = 'is in the ledger and not in the Flex report'
+    elif difference.ledger is None:
+        found = 'is in the Flex report and not in the ledger'
+    else:
+        found = 'differs between the ledger and the Flex report'
+    return f'order {order}: execution {difference.execution} {found}'
+
+
+def _flex_differences(
+    ledger: Ledger, order: OrderRecord, report: FlexReport
+) -> list[str]:
+    """Compare one order of a closed batch with the Flex report's trades.
+
+    Stored fills are compared execution by execution, in shares and price.
+    An order the owner settled has shares and no fill, so its quantity is
+    compared with what the report adds up to.
+    """
+    name = order.client_order_id
+    trades = [trade for trade in report.trades if trade.order_ref == name]
+    if any(
+        (trade.contract_id, trade.side) != (order.order.contract_id, order.order.side)
+        for trade in trades
+    ):
+        return [f'order {name}: the Flex report shows it in another contract or side']
+    theirs = [_flex_fill(trade) for trade in trades]
+    stored = ledger.fills(name)
+    try:
+        differences = fill_differences(stored, theirs) if stored else []
+        quantity = merged_quantity(theirs, name)
+    except FillConflictError as error:
+        return [f'order {name}: {error}']
+    lines = [_described(name, difference) for difference in differences]
+    if not lines and quantity != order.filled_quantity:
+        lines.append(
+            f'order {name}: the ledger counts {order.filled_quantity} filled and '
+            f'the Flex report {quantity}'
+        )
+    return lines
+
+
+def compare_with_flex(
+    ledger: Ledger, account: str, flex: FlexAccess, now: datetime
+) -> list[str]:
+    """Compare the closed batches that owe it with the Flex report.
+
+    A batch is compared once a report covers its fill session; until then
+    it keeps owing. What differs is opened as a reconciliation difference,
+    and the batch is marked either way, so it is compared once.
+    """
+    owing = [
+        batch
+        for batch in ledger.batches_owing_flex(account)
+        if flex.may_cover(batch.fill_session, now)
+    ]
+    report = flex.report() if owing else None
+    if report is None:
+        return []
+    found: list[str] = []
+    for batch in owing:
+        if not report.covers(batch.fill_session):
+            continue
+        lines = [
+            line
+            for order in ledger.orders(batch.batch_id)
+            for line in _flex_differences(ledger, order, report)
+        ]
+        for line in lines:
+            ledger.open_difference(account, line, at=now)
+        outcome = f'{len(lines)} differences' if lines else COMPARED
+        ledger.mark_flex_compared(batch.batch_id, outcome, at=now)
+        found += lines
+    return found
+
+
+def settle(
+    ledger: Ledger, account: str, broker: Broker, reading: tuple[FlexAccess, datetime]
+) -> Settled:
     """Run step a for one account, over an open connection, under the run lock."""
-    needs_owner, unfinished = recover(ledger, account, read_records(broker), now)
+    flex, now = reading
+    needs_owner, unfinished = recover(ledger, account, read_records(broker), reading)
     stopped = stop_ended_batches(ledger, account, now)
     if needs_owner or unfinished:
-        return Settled(tuple(needs_owner), tuple(unfinished), tuple(stopped), (), ())
+        return Settled(
+            tuple(needs_owner), tuple(unfinished), tuple(stopped), (), (), flex.notes()
+        )
     differences = reconcile(ledger, account, broker, now)
     closed = close_batches(ledger, account, now)
-    return Settled((), (), tuple(stopped), tuple(differences), tuple(closed))
+    differences += compare_with_flex(ledger, account, flex, now)
+    return Settled(
+        (), (), tuple(stopped), tuple(differences), tuple(closed), flex.notes()
+    )

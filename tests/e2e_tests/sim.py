@@ -27,6 +27,7 @@ IB_STATE = 'ib.json'
 CLOCK = 'clock.txt'
 YAHOO = 'yahoo.json'
 CONTROL = 'control.json'
+FLEX = 'flex.json'
 HANDED_OVER = 'handed_over.jsonl'
 CRASH_STATUS = 70
 PAUSED, RESUME = 'paused', 'resume'
