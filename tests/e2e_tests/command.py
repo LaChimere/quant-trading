@@ -22,6 +22,7 @@ from tests.e2e_tests.sim import (
     read_control,
 )
 from tests.simulation.broker import SimulatedBroker, SimulatedIb
+lazy from quant_trading.data.snapshots import Bar, Series
 lazy from quant_trading.run.config import Config
 
 
@@ -41,6 +42,17 @@ class EndingBroker(SimulatedBroker):
         if read == 'trading_hours' and 'lose_lock' in control:
             _lose_lock(Path(control['lose_lock']))
         return super()._state(read)
+
+    @override
+    def daily_bars(self, contract_id: int, series: Series, *, years: int) -> list[Bar]:
+        """Return the bars, or none at all when the control file says so.
+
+        The simulated IB refuses an empty series as the real one does, so this
+        is how a test reaches the run's own check of what a broker hands it.
+        """
+        if read_control(self._folder).get('empty_bars'):
+            return []
+        return super().daily_bars(contract_id, series, years=years)
 
 
 def _lose_lock(path: Path) -> None:

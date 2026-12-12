@@ -640,6 +640,7 @@ def test_a_submitter_that_fails_to_stop_does_not_unsend_the_batch(pair: Scene):
     assert ran.status == 0
     assert ran.last_line.endswith('the submitter did not stop cleanly (SubmitterError)')
     assert len(sent_orders(pair.sim)) == 2
+    pair.check_rules(settled=False)
 
 
 def test_shares_already_on_order_to_sell_are_not_sold_again(pair: Scene):
@@ -724,8 +725,7 @@ def test_an_interrupt_at_the_question_stops_the_batch(scene: Scene):
     ran = scene.answer(waiting, '')
 
     assert ran.status == 1
-    assert ran.last_line == f'stopped: batch {BATCH}: the run was interrupted'
-    assert 'Traceback' not in ran.output
+    assert ran.output == f'\nstopped: batch {BATCH}: the run was interrupted\n'
     assert batch_state(scene) is BatchState.STOPPED
 
 
@@ -740,5 +740,28 @@ def test_a_ledger_file_that_is_not_a_ledger_ends_with_one_line(scene: Scene):
     ran = scene.run()
 
     assert ran.status == 1
-    assert ran.last_line.startswith('stopped: the ledger cannot be opened')
+    assert ran.output == 'stopped: the ledger cannot be opened: LedgerError\n'
+
+
+def test_a_ledger_path_that_is_a_folder_ends_without_showing_the_path(scene: Scene):
+    """The ledger's own message names the file; the screen shows only the kind."""
+    (scene.folder / 'state' / 'ledger.sqlite').mkdir(parents=True)
+
+    ran = scene.run()
+
+    assert ran.status == 1
+    assert ran.output.startswith('stopped: the ledger cannot be opened: ')
+    assert ran.output.count('\n') == 1
+    assert str(scene.folder) not in ran.output
+
+
+def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):
+    """No bars is not a download: no snapshot, no batch, one line."""
+    scene.control(empty_bars=True)
+
+    ran = scene.run()
+
+    assert ran.status == 1
+    assert ran.last_line == f'stopped: IB returned an empty series for instrument {SPY}'
     assert 'Traceback' not in ran.output
+    assert not list((scene.folder / 'state' / 'snapshots').glob('*.parquet'))

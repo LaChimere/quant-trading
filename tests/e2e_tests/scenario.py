@@ -159,6 +159,9 @@ class Ran:
         return self.output.strip().splitlines()[-1]
 
 
+QUESTION_END = 'anything else rejects it: '
+
+
 class Scene:
     """One account's files: the simulated IB, the configuration and the ledger."""
 
@@ -266,8 +269,11 @@ class Scene:
         watchdog = threading.Timer(WAIT_SECONDS, process.kill)
         watchdog.start()
         try:
-            for line in process.stdout:
-                if line.startswith('the report of batch'):
+            # The question ends without a newline, so it is read by character.
+            shown = ''
+            while character := process.stdout.read(1):
+                shown += character
+                if shown.endswith(QUESTION_END):
                     return process
         finally:
             watchdog.cancel()

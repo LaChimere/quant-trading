@@ -63,11 +63,16 @@ class StreamConsole:
         print(line, file=self._stdout, flush=True)
 
     def ask(self, question: str) -> str:
-        """Show a question and return one line of answer; empty at the end of input."""
-        print(question, end='', file=self._stdout, flush=True)
-        answer = self._stdin.readline()
-        print(file=self._stdout, flush=True)
-        return answer
+        """Show a question and return one line of answer; empty at the end of input.
+
+        The line is ended also when the wait is interrupted, so that whatever
+        is shown next starts a line of its own.
+        """
+        try:
+            print(question, end='', file=self._stdout, flush=True)
+            return self._stdin.readline()
+        finally:
+            print(file=self._stdout, flush=True)
 
 
 def _manual_target(text: str) -> tuple[int, int]:
@@ -151,7 +156,9 @@ def _under_lock(
     try:
         ledger = _open_ledger(config.paths.ledger)
     except (ValueError, OSError, sqlite3.Error) as error:
-        return Ending(1, f'stopped: the ledger cannot be opened: {_failure(error)}')
+        # The ledger's own message names the file, and its path is not shown.
+        kind = _failure(error) if isinstance(error, OSError) else type(error).__name__
+        return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
     try:
         context = Context(config, ports, ledger, lock, console)
         if arguments.command == SETTLE:
