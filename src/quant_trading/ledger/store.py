@@ -15,7 +15,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Self
-lazy from collections.abc import Generator
+lazy from collections.abc import Generator, Sequence
 lazy from pathlib import Path
 
 from quant_trading.common.records import (
@@ -1267,19 +1267,16 @@ class Ledger:
 
     # Adjustment events and reconciliation differences.
 
-    def record_adjustment(self, adjustment: Adjustment) -> int:
-        """Store an adjustment event and return its number.
-
-        A share change needs its instrument, and an instrument needs a share
-        change. Every adjustment needs an evidence reference.
-        """
+    @staticmethod
+    def _adjustment_row(adjustment: Adjustment) -> tuple[object, ...]:
+        """Check an adjustment event and return its row."""
         if (adjustment.contract_id is None) != (adjustment.quantity is None):
             message = (
                 'an adjustment has both an instrument and a share change, or neither'
             )
             raise LedgerError(message)
         contract_id, quantity = adjustment.contract_id, adjustment.quantity
-        row = (
+        return (
             _text('account', adjustment.account),
             _moment('at', adjustment.at),
             AdjustmentSource(adjustment.source),
@@ -1293,13 +1290,49 @@ class Ledger:
             _text('evidence', adjustment.evidence),
             _note(adjustment.note),
         )
-        with self._transaction():
-            cursor = self._db.execute(
-                'INSERT INTO adjustment (account, at, source, kind, contract_id, quantity, '
-                'evidence, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                row,
-            )
+
+    def _insert_adjustment(self, row: tuple[object, ...]) -> int:
+        """Store one checked row inside the caller's transaction."""
+        cursor = self._db.execute(
+            'INSERT INTO adjustment (account, at, source, kind, contract_id, quantity, '
+            'evidence, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            row,
+        )
         return _count('adjustment_id', cursor.lastrowid, minimum=1)
+
+    def record_adjustment(self, adjustment: Adjustment) -> int:
+        """Store an adjustment event and return its number.
+
+        A share change needs its instrument, and an instrument needs a share
+        change. Every adjustment needs an evidence reference.
+        """
+        row = self._adjustment_row(adjustment)
+        with self._transaction():
+            return self._insert_adjustment(row)
+
+    def record_adjustments(
+        self, adjustments: Sequence[Adjustment], closes: Sequence[int], *, at: datetime
+    ) -> list[int]:
+        """Store adjustment events and close differences, all or nothing.
+
+        The events are of one account, and each difference named is an open
+        one of that account; it is closed with the first event, which the
+        others follow by number. Returns the events' numbers.
+        """
+        rows = [self._adjustment_row(adjustment) for adjustment in adjustments]
+        if not rows or len({row[0] for row in rows}) != 1:
+            message = 'adjustments recorded together are one or more of one account'
+            raise LedgerError(message)
+        moment = _moment('at', at)
+        numbers = [_count('difference_id', number, minimum=1) for number in closes]
+        if len(set(numbers)) != len(numbers):
+            message = 'a difference is named twice'
+            raise LedgerError(message)
+        with self._transaction():
+            recorded = [self._insert_adjustment(row) for row in rows]
+            for number in numbers:
+                self._close_difference(number, recorded[0], moment)
+        return recorded
 
     def adjustments(self, account: str) -> list[Adjustment]:
         """Return the account's adjustment events in the order they were recorded."""
@@ -1343,18 +1376,24 @@ class Ledger:
         _count('difference_id', difference_id, minimum=1)
         _count('adjustment_id', adjustment_id, minimum=1)
         with self._transaction():
-            changed = self._db.execute(
-                'UPDATE difference SET closed_at = ?, adjustment_id = ? '
-                'WHERE difference_id = ? AND closed_at IS NULL AND account = '
-                '(SELECT account FROM adjustment WHERE adjustment_id = ?)',
-                (moment, adjustment_id, difference_id, adjustment_id),
-            ).rowcount
-            if changed != 1:
-                message = (
-                    f'no open difference {difference_id} on the account of '
-                    f'adjustment {adjustment_id}'
-                )
-                raise LedgerError(message)
+            self._close_difference(difference_id, adjustment_id, moment)
+
+    def _close_difference(
+        self, difference_id: int, adjustment_id: int, moment: str
+    ) -> None:
+        """Close one difference inside the caller's transaction."""
+        changed = self._db.execute(
+            'UPDATE difference SET closed_at = ?, adjustment_id = ? '
+            'WHERE difference_id = ? AND closed_at IS NULL AND account = '
+            '(SELECT account FROM adjustment WHERE adjustment_id = ?)',
+            (moment, adjustment_id, difference_id, adjustment_id),
+        ).rowcount
+        if changed != 1:
+            message = (
+                f'no open difference {difference_id} on the account of '
+                f'adjustment {adjustment_id}'
+            )
+            raise LedgerError(message)
 
     def open_differences(self, account: str) -> list[Difference]:
         """Return the account's reconciliation differences that are still open."""

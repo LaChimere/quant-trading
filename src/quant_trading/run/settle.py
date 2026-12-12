@@ -66,6 +66,10 @@ _CANCELLED = frozenset({'Cancelled', 'ApiCancelled'})
 _FILLED = 'Filled'
 
 
+CASH_BELOW_ZERO = 'cash at IB is below zero'
+"""The difference that only cash at IB can clear (design section 4.1)."""
+
+
 @dataclass(frozen=True, slots=True)
 class IbRecords:
     """One reading of IB's order records for the account."""
@@ -557,7 +561,7 @@ def reconcile(ledger: Ledger, account: str, broker: Broker, now: datetime) -> li
         for difference in position_differences(held, broker.positions())
     ]
     if cash_is_a_difference(broker.account_summary().cash):
-        found.append('cash at IB is below zero')
+        found.append(CASH_BELOW_ZERO)
     for description in found:
         ledger.open_difference(account, description, at=now)
     return found
