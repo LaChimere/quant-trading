@@ -4,6 +4,10 @@ Run `python -m tests.paper_tests.reads all` with IB Gateway logged in to the
 paper account. It sends no order. It runs each read of
 `quant_trading.broker.ib.IbBroker`, the code the run will use, and reports
 whether the read worked and how many records came back, never the records.
+
+The command ends with status 0 also when `failed_reads` names a read, and
+this is meant: its result is the report, as with the other paper commands,
+and a status of 1 is kept for a command that could not go on at all.
 """
 
 import re
@@ -58,7 +62,8 @@ _REQUEST_SECONDS = 30
 def observe(broker: Broker, contract_id: int) -> dict[str, Fact]:
     """Run every read on a connected broker and count what came back.
 
-    A read that fails is named in `failed_reads` and the others still run,
+    The account summary comes first, and its failure ends the command. Any
+    other read that fails is named in `failed_reads` and the rest still run,
     so one run shows everything that does not work yet.
     """
     facts: dict[str, Fact] = {}
@@ -120,8 +125,9 @@ def observe(broker: Broker, contract_id: int) -> dict[str, Fact]:
             'trading_spans': len(listed.trading.spans),
         }
 
-    # The summary comes first: it holds the account type, which must not read as live.
-    read('account_summary', summary)
+    # The summary comes first and is not caught: without the account type nothing
+    # shows that the account is not a live one, so no other read is made.
+    facts.update(summary())
     read('positions', lambda: {'positions': len(broker.positions())})
     read('open_orders', open_orders)
     read('completed_orders', completed_orders)

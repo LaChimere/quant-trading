@@ -36,6 +36,7 @@ from quant_trading.broker.port import (
     BrokerError,
     BrokerExecution,
     BrokerOrder,
+    require_years,
 )
 from quant_trading.common.checks import MAX_CONTRACT_ID, MAX_SHARES
 from quant_trading.data.snapshots import Bar, Series
@@ -49,7 +50,6 @@ _WHAT_TO_SHOW: dict[Series, Literal['TRADES', 'ADJUSTED_LAST']] = {
     Series.TRADES: 'TRADES',
     Series.ADJUSTED_LAST: 'ADJUSTED_LAST',
 }
-_MAX_YEARS = 100
 _BAR_PRICES = 4
 
 
@@ -269,6 +269,7 @@ class IbBroker:
         self._connection = connection
         self._given = gateway
         self._ib: IB | None = None
+        self._seen_open: set[int] = set()
 
     def connect(self) -> None:
         """Connect without fetching anything, then check the managed accounts."""
@@ -306,6 +307,7 @@ class IbBroker:
     def disconnect(self) -> None:
         """Close the connection; does nothing when there is none."""
         ib, self._ib = self._ib, None
+        self._seen_open = set()
         if ib is not None:
             ib.disconnect()
 
@@ -352,20 +354,36 @@ class IbBroker:
     def open_orders(self) -> list[BrokerOrder]:
         """Ask IB for the raw open-order list of every client."""
         trades = self._ask('the open orders', lambda ib: ib.reqAllOpenOrders())
-        return [
+        orders = [
             order_from(trade, self._connection.account, completed=False)
             for trade in trades
         ]
+        self._seen_open.update(order.perm_id for order in orders)
+        return orders
 
     def completed_orders(self) -> list[BrokerOrder]:
-        """Ask IB for the completed orders it still lists, manual ones included."""
+        """Ask IB for the completed orders it still lists, manual ones included.
+
+        ib_async keeps one record per permanent id for the whole connection.
+        When an order it has seen open completes, it keeps that record and
+        copies only the final status onto it, so the quantities are those of
+        the open order (`wrapper.py`, `completedOrder`). Such an order is
+        refused here and has to be read on a new connection.
+        """
         trades = self._ask(
             'the completed orders', lambda ib: ib.reqCompletedOrders(apiOnly=False)
         )
-        return [
+        orders = [
             order_from(trade, self._connection.account, completed=True)
             for trade in trades
         ]
+        if any(order.perm_id in self._seen_open for order in orders):
+            message = (
+                'an order this connection read as open is now completed; its '
+                'quantities can only be read on a new connection'
+            )
+            raise BrokerError(message)
+        return orders
 
     def executions(self) -> list[BrokerExecution]:
         """Ask IB for the account's executions, every revision of each."""
@@ -390,9 +408,7 @@ class IbBroker:
 
     def daily_bars(self, contract_id: int, series: Series, *, years: int) -> list[Bar]:
         """Download one daily series of an instrument, from `years` back up to now."""
-        if type(years) is not int or not 1 <= years <= _MAX_YEARS:
-            message = f'years must be a whole number from 1 to {_MAX_YEARS}'
-            raise ValueError(message)
+        require_years(years)
         contract, _ = self._details(contract_id)
         rows = self._ask(
             f'the {series.value} bars',

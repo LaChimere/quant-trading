@@ -4,6 +4,7 @@ Nothing here connects anywhere. ib_async's own record types are built by
 hand, with invented values, in the shape ib_async 3.1 hands them over.
 """
 
+import inspect
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
@@ -37,7 +38,6 @@ from quant_trading.broker.ib import (
 )
 from quant_trading.broker.port import (
     AccountSummary,
-    Broker,
     BrokerError,
     BrokerExecution,
     BrokerOrder,
@@ -190,6 +190,8 @@ class FakeGateway:
 
     def _answer(self, name: str, *arguments: Any, **named: Any) -> Any:
         """Record a call and give its canned answer, raising it if it is an error."""
+        # A call that the real client would refuse must fail here too.
+        inspect.signature(getattr(IB, name)).bind(self, *arguments, **named)
         self.calls.append((name, arguments, named))
         answer = self.answers.get(name)
         if isinstance(answer, BaseException):
@@ -281,13 +283,6 @@ REQUESTS = {
     'daily_bars': 'reqHistoricalData',
     'trading_hours': 'reqContractDetails',
 }
-
-
-def test_the_ib_broker_is_a_broker():
-    """The IB broker is a broker."""
-    broker: Broker = IbBroker(CONNECTION)
-
-    assert isinstance(broker, IbBroker)
 
 
 # --- connecting ---
@@ -643,6 +638,40 @@ def test_no_open_order_is_an_empty_answer():
     assert broker.executions() == []
 
 
+def test_an_order_read_as_open_cannot_be_read_as_completed_on_the_same_connection():
+    """An order read as open cannot be read as completed on the same connection."""
+    # ib_async reuses the open order's record and would repeat its quantities.
+    broker, gateway = connected()
+    broker.open_orders()
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+    broker.disconnect()
+    gateway.calls.clear()
+    broker.connect()
+    assert [order.filled_quantity for order in broker.completed_orders()] == [3]
+
+
+def test_other_completed_orders_are_read_after_the_open_ones():
+    """Other completed orders are read after the open ones."""
+    broker, _ = connected(reqCompletedOrders=[completed_trade(permId=900002)])
+    broker.open_orders()
+
+    assert [order.perm_id for order in broker.completed_orders()] == [900002]
+    assert [order.perm_id for order in broker.completed_orders()] == [900002]
+
+
+def test_the_fake_gateway_refuses_a_call_the_real_client_would_refuse():
+    """The fake gateway refuses a call the real client would refuse."""
+    gateway = FakeGateway()
+
+    with pytest.raises(TypeError):
+        gateway._answer('reqCompletedOrders', api_only=False)
+    with pytest.raises(TypeError):
+        gateway._answer('reqHistoricalData', Contract(conId=SPY))
+
+
 # --- executions ---
 
 
@@ -787,7 +816,7 @@ def test_a_history_request_that_timed_out_inside_ib_async_is_not_an_empty_series
         broker.daily_bars(SPY, Series.TRADES, years=2)
 
 
-@pytest.mark.parametrize('years', [0, -1, 101, 1.5, True, '2'])
+@pytest.mark.parametrize('years', [0, -1, 101, 500, 1.5, True, '2'])
 def test_refuses_a_number_of_years_that_is_not_one(years: Any):
     """Refuses a number of years that is not one."""
     broker, gateway = connected()

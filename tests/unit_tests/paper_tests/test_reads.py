@@ -2,11 +2,11 @@
 
 from datetime import date
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import pytest
 
-from quant_trading.broker.port import AccountSummary, BrokerOrder
+from quant_trading.broker.port import AccountSummary, BrokerError, BrokerOrder
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.planning import Side
 from tests.paper_tests import reads
@@ -115,3 +115,31 @@ def test_an_account_type_that_reads_as_live_stops_the_command(tmp_path: Path):
     """An account type that reads as live stops the command."""
     with pytest.raises(PaperOnlyError, match='live'):
         observed(tmp_path / 'ib.json', state('LIVE INDIVIDUAL'))
+
+
+def test_a_failed_account_summary_ends_the_command_before_any_other_read(
+    tmp_path: Path,
+):
+    """A failed account summary ends the command before any other read."""
+    simulated = state()
+    simulated.failing = {'account_summary'}
+    path = tmp_path / 'ib.json'
+    save(simulated, path)
+    asked: list[str] = []
+
+    class Watched(SimulatedBroker):
+        """Note every read that is asked for after the summary."""
+
+        @override
+        def positions(self) -> dict[int, int]:
+            """Note the read."""
+            asked.append('positions')
+            return super().positions()
+
+    broker = Watched(path, ACCOUNT)
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='account_summary'):
+        reads.observe(broker, reads.SPY)
+
+    assert asked == []

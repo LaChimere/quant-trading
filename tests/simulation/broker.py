@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from quant_trading.broker.hours import HoursError, TradingHours, parse_hours
 from quant_trading.broker.port import (
@@ -22,10 +22,12 @@ from quant_trading.broker.port import (
     BrokerError,
     BrokerExecution,
     BrokerOrder,
+    require_years,
 )
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.planning import Side
 
+CONNECT = 'connect'
 READS = frozenset(
     {
         'account_summary',
@@ -64,7 +66,7 @@ class SimulatedIb:
     )
     hours: dict[int, HoursText] = field(default_factory=dict[int, HoursText])
     failing: set[str] = field(default_factory=set[str])
-    """The reads IB does not answer, by method name; `connect` is one of them."""
+    """The reads IB does not answer: names from `READS`, or `connect`."""
 
 
 def _plain(value: object) -> object:
@@ -77,60 +79,113 @@ def _plain(value: object) -> object:
     raise TypeError(message)
 
 
+class StateError(ValueError):
+    """A state file that does not hold what `save` writes."""
+
+
+def _count(kept: dict[str, Any], name: str) -> int:
+    """Return a stored whole number, refusing a fraction, a yes-or-no and text."""
+    value = kept[name]
+    if type(value) is not int:
+        message = f'{name} must be stored as a whole number, got {value!r}'
+        raise StateError(message)
+    return value
+
+
+def _text(kept: dict[str, Any], name: str) -> str:
+    """Return a stored text."""
+    value = kept[name]
+    if type(value) is not str:
+        message = f'{name} must be stored as text, got {value!r}'
+        raise StateError(message)
+    return value
+
+
+def _decimal(kept: dict[str, Any], name: str) -> Decimal:
+    """Return a stored decimal, which must be text: a JSON number would be a float."""
+    try:
+        value = Decimal(_text(kept, name))
+    except ArithmeticError:
+        value = Decimal('NaN')
+    if not value.is_finite():
+        message = f'{name} must be stored as a decimal in text, got {kept[name]!r}'
+        raise StateError(message)
+    return value
+
+
 def _order(kept: dict[str, Any]) -> BrokerOrder:
     """Rebuild an order from its stored form."""
+    filled = (
+        None if kept['filled_quantity'] is None else _count(kept, 'filled_quantity')
+    )
     return BrokerOrder(
-        order_ref=kept['order_ref'],
-        perm_id=kept['perm_id'],
-        order_id=kept['order_id'],
-        client_id=kept['client_id'],
-        contract_id=kept['contract_id'],
+        order_ref=_text(kept, 'order_ref'),
+        perm_id=_count(kept, 'perm_id'),
+        order_id=_count(kept, 'order_id'),
+        client_id=_count(kept, 'client_id'),
+        contract_id=_count(kept, 'contract_id'),
         side=Side(kept['side']),
-        quantity=kept['quantity'],
-        order_type=kept['order_type'],
-        time_in_force=kept['time_in_force'],
-        status=kept['status'],
-        filled_quantity=kept['filled_quantity'],
+        quantity=_count(kept, 'quantity'),
+        order_type=_text(kept, 'order_type'),
+        time_in_force=_text(kept, 'time_in_force'),
+        status=_text(kept, 'status'),
+        filled_quantity=filled,
     )
 
 
 def _execution(kept: dict[str, Any]) -> BrokerExecution:
     """Rebuild an execution from its stored form."""
+    at = datetime.fromisoformat(_text(kept, 'at'))
+    if at.utcoffset() is None:
+        message = f'at must be stored with a time zone, got {kept["at"]!r}'
+        raise StateError(message)
     return BrokerExecution(
-        execution_id=kept['execution_id'],
-        order_ref=kept['order_ref'],
-        perm_id=kept['perm_id'],
-        order_id=kept['order_id'],
-        client_id=kept['client_id'],
-        contract_id=kept['contract_id'],
+        execution_id=_text(kept, 'execution_id'),
+        order_ref=_text(kept, 'order_ref'),
+        perm_id=_count(kept, 'perm_id'),
+        order_id=_count(kept, 'order_id'),
+        client_id=_count(kept, 'client_id'),
+        contract_id=_count(kept, 'contract_id'),
         side=Side(kept['side']),
-        quantity=kept['quantity'],
-        cumulative_quantity=kept['cumulative_quantity'],
-        price=Decimal(kept['price']),
-        at=datetime.fromisoformat(kept['at']),
+        quantity=_count(kept, 'quantity'),
+        cumulative_quantity=_count(kept, 'cumulative_quantity'),
+        price=_decimal(kept, 'price'),
+        at=at,
     )
 
 
-def _bar(kept: dict[str, str]) -> Bar:
+def _bar(kept: dict[str, Any]) -> Bar:
     """Rebuild a bar from its stored form."""
     return Bar(
-        date.fromisoformat(kept['day']),
-        Decimal(kept['open']),
-        Decimal(kept['high']),
-        Decimal(kept['low']),
-        Decimal(kept['close']),
+        date.fromisoformat(_text(kept, 'day')),
+        _decimal(kept, 'open'),
+        _decimal(kept, 'high'),
+        _decimal(kept, 'low'),
+        _decimal(kept, 'close'),
     )
 
 
 def _summary(kept: dict[str, Any]) -> AccountSummary:
     """Rebuild the account's figures from their stored form."""
+    account_type = None if kept['account_type'] is None else _text(kept, 'account_type')
     return AccountSummary(
-        account_type=kept['account_type'],
-        currency=kept['currency'],
-        net_liquidation=Decimal(kept['net_liquidation']),
-        total_cash=Decimal(kept['total_cash']),
-        settled_cash=Decimal(kept['settled_cash']),
+        account_type=account_type,
+        currency=_text(kept, 'currency'),
+        net_liquidation=_decimal(kept, 'net_liquidation'),
+        total_cash=_decimal(kept, 'total_cash'),
+        settled_cash=_decimal(kept, 'settled_cash'),
     )
+
+
+def _failing(names: object) -> set[str]:
+    """Return the reads that fail, refusing a name that is no read."""
+    failing = set[str](cast('list[str]', names)) if isinstance(names, list) else None
+    if failing is None or not failing <= READS | {CONNECT}:
+        message = (
+            f'failing must list reads of {sorted(READS | {CONNECT})}, got {names!r}'
+        )
+        raise StateError(message)
+    return failing
 
 
 def save(state: SimulatedIb, path: Path) -> None:
@@ -147,7 +202,7 @@ def save(state: SimulatedIb, path: Path) -> None:
             for (contract_id, series), bars in state.bars.items()
         },
         'hours': {str(key): asdict(text) for key, text in state.hours.items()},
-        'failing': sorted(state.failing),
+        'failing': sorted(_failing(sorted(state.failing))),
     }
     text = json.dumps(kept, indent=2, default=_plain)
     handle, temporary = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
@@ -166,13 +221,15 @@ def load(path: Path) -> SimulatedIb:
     return SimulatedIb(
         managed_accounts=kept['managed_accounts'],
         summary=_summary(kept['summary']),
-        positions={int(key): shares for key, shares in kept['positions'].items()},
+        positions={
+            int(key): _count(kept['positions'], key) for key in kept['positions']
+        },
         open_orders=[_order(order) for order in kept['open_orders']],
         completed_orders=[_order(order) for order in kept['completed_orders']],
         executions=[_execution(execution) for execution in kept['executions']],
         bars=bars,
         hours={int(key): HoursText(**text) for key, text in kept['hours'].items()},
-        failing=set(kept['failing']),
+        failing=_failing(kept['failing']),
     )
 
 
@@ -187,7 +244,7 @@ class SimulatedBroker:
 
     def _state(self, read: str) -> SimulatedIb:
         """Load the state for one read, failing as the real broker fails."""
-        if read != 'connect' and not self._connected:
+        if read != CONNECT and not self._connected:
             message = f'not connected to IB; cannot read {read}'
             raise BrokerError(message)
         state = load(self._path)
@@ -201,7 +258,7 @@ class SimulatedBroker:
         if self._connected:
             message = 'already connected to IB'
             raise BrokerError(message)
-        managed = self._state('connect').managed_accounts
+        managed = self._state(CONNECT).managed_accounts
         if managed != [self._account]:
             message = (
                 f'IB manages {len(managed)} account(s) and they are not exactly '
@@ -236,11 +293,17 @@ class SimulatedBroker:
         return self._state('executions').executions
 
     def daily_bars(self, contract_id: int, series: Series, *, years: int) -> list[Bar]:
-        """Return the whole stored series; `years` is checked and not applied."""
-        if type(years) is not int or years < 1:
-            message = 'years must be a whole number from 1 up'
-            raise ValueError(message)
-        bars = self._state('daily_bars').bars.get((contract_id, series))
+        """Return the whole stored series; `years` is checked and not applied.
+
+        A contract is known when the state holds hours for it, as the real
+        broker asks for the contract's details before its bars.
+        """
+        require_years(years)
+        state = self._state('daily_bars')
+        if contract_id not in state.hours:
+            message = f'IB does not know contract {contract_id} as one contract'
+            raise BrokerError(message)
+        bars = state.bars.get((contract_id, series))
         if not bars:
             message = 'IB returned no bars'
             raise BrokerError(message)

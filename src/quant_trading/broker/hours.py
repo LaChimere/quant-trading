@@ -10,8 +10,9 @@ the run compares these hours with the calendar before it sends an order.
 
 import itertools
 import re
+import zoneinfo
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _CLOSED = re.compile(r'(?P<day>[0-9]{8}):CLOSED')
@@ -20,6 +21,7 @@ _SPAN = re.compile(
 )
 _MOMENT = '%Y%m%d%H%M'
 _DAY = '%Y%m%d'
+_NOT_A_PLACE = frozenset({'Factory', 'localtime', 'posixrules'})
 
 
 class HoursError(ValueError):
@@ -42,6 +44,7 @@ class Hours:
     spans: tuple[Span, ...]
     """In increasing order, without overlap."""
     closed_days: frozenset[date]
+    """No span starts on one of them; a span may end on one."""
 
     def spans_starting(self, day: date) -> tuple[Span, ...]:
         """Return the spans that start on a day, in the contract's time zone."""
@@ -50,7 +53,7 @@ class Hours:
     def span_covering(self, start: datetime, end: datetime) -> Span | None:
         """Return the span that holds the whole of `start` to `end`, if one does."""
         for span in self.spans:
-            if span.start <= start and end <= span.end:
+            if _utc(span.start) <= _utc(start) and _utc(end) <= _utc(span.end):
                 return span
         return None
 
@@ -91,7 +94,7 @@ class TradingHours:
         if opens.utcoffset() is None or closes.utcoffset() is None:
             message = 'a session needs its open and close with a time zone'
             raise ValueError(message)
-        if closes <= opens:
+        if _utc(closes) <= _utc(opens):
             message = 'a session must close after it opens'
             raise ValueError(message)
         if not self.liquid.reaches(day):
@@ -106,13 +109,54 @@ class TradingHours:
         return None
 
 
+def _utc(moment: datetime) -> datetime:
+    """Return a moment in UTC, so that two of them compare as moments.
+
+    Python compares two times of one zone by their wall clocks, which is
+    wrong across a change of the clocks.
+    """
+    return moment.astimezone(UTC)
+
+
 def _moment(day: str, time: str, zone: ZoneInfo, entry: str) -> datetime:
-    """Return a wall-clock time in the contract's zone, refusing one that is no time."""
+    """Return a wall-clock time in the contract's zone, refusing one that is no time.
+
+    A time the clocks skip in spring is refused: it names no moment. A time
+    that occurs twice in autumn is read as the first of the two.
+    """
     try:
-        return datetime.strptime(day + time, _MOMENT).replace(tzinfo=zone)
+        wall = datetime.strptime(day + time, _MOMENT)  # noqa: DTZ007 - zone added below
     except ValueError:
         message = f'hours entry {entry!r} holds a date or time that does not exist'
         raise HoursError(message) from None
+    moment = wall.replace(tzinfo=zone)
+    if _utc(moment).astimezone(zone).replace(tzinfo=None) != wall:
+        message = f'hours entry {entry!r} holds a time the clocks skip in that zone'
+        raise HoursError(message)
+    return moment
+
+
+def _day(day: str, entry: str) -> date:
+    """Return a closed day, refusing a date that does not exist."""
+    try:
+        return date.strptime(day, _DAY)
+    except ValueError:
+        message = f'hours entry {entry!r} holds a date or time that does not exist'
+        raise HoursError(message) from None
+
+
+def _span(part: str, entry: str, zone: ZoneInfo) -> Span:
+    """Read one span of an entry."""
+    match = _SPAN.fullmatch(part)
+    if match is None:
+        message = f'hours entry {entry!r} is neither a closed day nor a list of spans'
+        raise HoursError(message)
+    start = _moment(match['start_day'], match['start'], zone, entry)
+    end = _moment(match['end_day'], match['end'], zone, entry)
+    if _utc(end) <= _utc(start):
+        message = f'hours entry {entry!r} ends before it starts'
+        raise HoursError(message)
+    return Span(start, end)
 
 
 def _hours(text: str, zone: ZoneInfo) -> Hours:
@@ -120,33 +164,41 @@ def _hours(text: str, zone: ZoneInfo) -> Hours:
     spans: list[Span] = []
     closed: set[date] = set()
     for entry in text.split(';'):
-        if not entry:
-            continue
         if match := _CLOSED.fullmatch(entry):
-            closed.add(_moment(match['day'], '0000', zone, entry).date())
-            continue
-        for part in entry.split(','):
-            match = _SPAN.fullmatch(part)
-            if match is None:
-                message = (
-                    f'hours entry {entry!r} is neither a closed day nor a list of spans'
-                )
-                raise HoursError(message)
-            start = _moment(match['start_day'], match['start'], zone, entry)
-            end = _moment(match['end_day'], match['end'], zone, entry)
-            if end <= start:
-                message = f'hours entry {entry!r} ends before it starts'
-                raise HoursError(message)
-            spans.append(Span(start, end))
-    spans.sort(key=lambda span: span.start)
+            closed.add(_day(match['day'], entry))
+        elif entry:
+            spans.extend(_span(part, entry, zone) for part in entry.split(','))
+    spans.sort(key=lambda span: _utc(span.start))
     for earlier, later in itertools.pairwise(spans):
-        if later.start < earlier.end:
+        if _utc(later.start) < _utc(earlier.end):
             message = 'the hours hold two spans that overlap'
             raise HoursError(message)
+    # A span may end on a closed day: an overnight session runs into a holiday.
+    contradicted = closed & {span.start.date() for span in spans}
+    if contradicted:
+        message = f'the hours call {min(contradicted)} closed and start a span on it'
+        raise HoursError(message)
     if not spans and not closed:
         message = 'the hours list no day at all'
         raise HoursError(message)
     return Hours(tuple(spans), frozenset(closed))
+
+
+def _zone(time_zone: str) -> ZoneInfo:
+    """Return the zone IB names, refusing a name that is not a zone of the database.
+
+    The name must be spelled as the time zone database spells it. A file
+    system that ignores case would otherwise open `us/eastern`, and files
+    such as `posixrules`, `localtime` and `Factory` are not places.
+    """
+    if time_zone in _NOT_A_PLACE or time_zone not in zoneinfo.available_timezones():
+        message = f'IB names a time zone this machine does not know: {time_zone!r}'
+        raise HoursError(message)
+    try:
+        return ZoneInfo(time_zone)
+    except ZoneInfoNotFoundError, ValueError, OSError:
+        message = f'IB names a time zone this machine does not know: {time_zone!r}'
+        raise HoursError(message) from None
 
 
 def parse_hours(time_zone: str, liquid_hours: str, trading_hours: str) -> TradingHours:
@@ -156,11 +208,7 @@ def parse_hours(time_zone: str, liquid_hours: str, trading_hours: str) -> Tradin
     other. A day may be closed in one and open in the other: IB lists a
     Sunday evening session under Sunday in the trading hours.
     """
-    try:
-        zone = ZoneInfo(time_zone)
-    except ZoneInfoNotFoundError, ValueError, OSError:
-        message = f'IB names a time zone this machine does not know: {time_zone!r}'
-        raise HoursError(message) from None
+    zone = _zone(time_zone)
     return TradingHours(
         time_zone, _hours(liquid_hours, zone), _hours(trading_hours, zone)
     )

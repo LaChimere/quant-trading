@@ -144,7 +144,21 @@ def test_refuses_hours_of_another_shape(text: str):
         parse_hours('US/Eastern', LIQUID, text)
 
 
-@pytest.mark.parametrize('zone', ['', 'Mars/Olympus', '../etc/passwd', 'US/Eastern '])
+@pytest.mark.parametrize(
+    'zone',
+    [
+        '',
+        'Mars/Olympus',
+        '../etc/passwd',
+        'US/Eastern ',
+        'us/eastern',
+        'US/EASTERN',
+        'posixrules',
+        'localtime',
+        'Factory',
+        'posix/US/Eastern',
+    ],
+)
 def test_refuses_a_time_zone_it_does_not_know(zone: str):
     """Refuses a time zone it does not know."""
     with pytest.raises(HoursError, match='time zone'):
@@ -228,3 +242,77 @@ def test_a_session_that_is_not_one_is_refused():
         hours.session_mismatch(date(2026, 12, 14), naive, at(14, 16))
     with pytest.raises(ValueError, match='close after'):
         hours.session_mismatch(date(2026, 12, 14), at(14, 16), at(14, 9, 30))
+
+
+@pytest.mark.parametrize('zone', ['US/Eastern', 'America/New_York', 'UTC', 'Japan'])
+def test_reads_a_zone_spelled_as_the_database_spells_it(zone: str):
+    """Reads a zone spelled as the database spells it."""
+    assert parse_hours(zone, LIQUID, TRADING).time_zone == zone
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        '20261214:CLOSED;20261214:0930-20261214:1600',
+        '20261214:0930-20261214:1600;20261214:CLOSED',
+        '20261213:2100-20261214:2000;20261214:CLOSED;20261214:2100-20261215:2000',
+    ],
+)
+def test_refuses_a_day_that_is_closed_and_starts_a_span(text: str):
+    """Refuses a day that is closed and starts a span."""
+    with pytest.raises(HoursError, match='2026-12-14 closed'):
+        parse_hours('US/Eastern', text, LIQUID)
+    with pytest.raises(HoursError, match='2026-12-14 closed'):
+        parse_hours('US/Eastern', LIQUID, text)
+
+
+def test_a_span_may_end_on_a_closed_day():
+    """A span may end on a closed day."""
+    text = '20261224:2100-20261225:0350;20261225:CLOSED'
+
+    hours = parse_hours('US/Eastern', text, text)
+
+    assert hours.liquid.closed_days == {date(2026, 12, 25)}
+    assert hours.liquid.spans == (Span(at(24, 21), at(25, 3, 50)),)
+    assert hours.session_mismatch(date(2026, 12, 25), at(25, 2), at(25, 3)) == (
+        'IB lists 2026-12-25 as closed'
+    )
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        # The clocks in New York go from 02:00 to 03:00 on 8 March 2026.
+        '20260308:0230-20260308:0930',
+        '20260307:2100-20260308:0200',
+        '20260308:0259-20260308:0400',
+    ],
+)
+def test_refuses_a_time_the_clocks_skip(text: str):
+    """Refuses a time the clocks skip."""
+    with pytest.raises(HoursError, match='clocks skip'):
+        parse_hours('US/Eastern', text, LIQUID)
+
+
+def test_a_closed_day_needs_no_midnight():
+    """A closed day needs no midnight."""
+    # Havana's clocks went from 00:00 to 01:00 on 8 March 2026: that day has no midnight.
+    text = '20260308:CLOSED'
+
+    assert parse_hours('America/Havana', text, text).liquid.closed_days == {
+        date(2026, 3, 8)
+    }
+
+
+def test_spans_are_compared_as_moments_when_the_clocks_change():
+    """Spans are compared as moments when the clocks change."""
+    # New York repeats 01:00 to 02:00 on 1 November 2026. A time read from IB is
+    # the first of the two, so this span ends at 05:30 UTC.
+    text = '20261101:0000-20261101:0130;20261101:0930-20261101:1600'
+    liquid = parse_hours('US/Eastern', text, text).liquid
+    first_pass = datetime(2026, 11, 1, 1, 15, tzinfo=NEW_YORK)
+    second_pass = first_pass.replace(fold=1)
+    midnight = datetime(2026, 11, 1, 0, 0, tzinfo=NEW_YORK)
+
+    assert liquid.span_covering(midnight, first_pass) == liquid.spans[0]
+    assert liquid.span_covering(midnight, second_pass) is None

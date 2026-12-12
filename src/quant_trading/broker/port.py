@@ -1,9 +1,10 @@
 """The `Broker` port: everything the run reads from IB (design sections 3 and 4.8).
 
 The run reaches IB's records only through this interface, so that a test can
-hand it a simulated broker. Nothing here imports ib_async. Every record is
-already filtered to the one account the broker is bound to and carries no
-account id, so a record can be shown in a report or a log.
+hand it a simulated broker. Nothing here imports ib_async. Every record
+belongs to the one account the broker is bound to: a broker stops on a record
+of another account and does not drop it. No record carries an account id, so
+one can be shown in a report or a log.
 """
 
 from dataclasses import dataclass
@@ -15,6 +16,17 @@ lazy from decimal import Decimal
 lazy from quant_trading.broker.hours import TradingHours
 lazy from quant_trading.data.snapshots import Bar, Series
 lazy from quant_trading.orders.planning import Side
+
+MAX_YEARS = 100
+"""The longest history a broker is asked for."""
+
+
+def require_years(years: object) -> int:
+    """Return how many years of history to ask for, refusing what is not a count."""
+    if type(years) is not int or not 1 <= years <= MAX_YEARS:
+        message = f'years must be a whole number from 1 to {MAX_YEARS}'
+        raise ValueError(message)
+    return years
 
 
 class BrokerError(RuntimeError):
@@ -138,7 +150,13 @@ class Broker(Protocol):
         ...
 
     def completed_orders(self) -> list[BrokerOrder]:
-        """Return the completed orders IB still lists, placed by the API or by hand."""
+        """Return the completed orders IB still lists, placed by the API or by hand.
+
+        Raises `BrokerError` when one of them was returned by `open_orders`
+        on this connection: ib_async then repeats the quantities it read
+        while the order was open, so the order must be read on a new
+        connection.
+        """
         ...
 
     def executions(self) -> list[BrokerExecution]:

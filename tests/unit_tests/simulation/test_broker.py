@@ -1,14 +1,18 @@
 """The simulated IB behind the `Broker` port (design sections 4.8 and 11)."""
 
 import dataclasses
+import inspect
+import json
 import subprocess
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from quant_trading.broker.ib import IbBroker
 from quant_trading.broker.port import (
     AccountSummary,
     Broker,
@@ -23,14 +27,15 @@ from tests.simulation.broker import (
     HoursText,
     SimulatedBroker,
     SimulatedIb,
+    StateError,
     load,
     save,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[3]
 ACCOUNT = 'DU0000001'
 SPY = 756733
 SUMMARY = AccountSummary(
@@ -97,11 +102,15 @@ def connected(path: Path, state: SimulatedIb | None = None) -> SimulatedBroker:
     return broker
 
 
-def test_the_simulated_broker_is_a_broker(tmp_path: Path):
-    """The simulated broker is a broker."""
-    broker: Broker = SimulatedBroker(tmp_path / 'ib.json', ACCOUNT)
+def test_both_brokers_have_the_ports_reads_with_the_ports_signatures():
+    """Both brokers have the port's reads with the port's signatures."""
+    reads = {name for name in vars(Broker) if not name.startswith('_')}
 
-    assert isinstance(broker, SimulatedBroker)
+    assert reads == READS | {'connect', 'disconnect'}
+    for name in reads:
+        port = inspect.signature(getattr(Broker, name))
+        assert inspect.signature(getattr(SimulatedBroker, name)) == port, name
+        assert inspect.signature(getattr(IbBroker, name)) == port, name
 
 
 def test_the_state_reads_back_exactly(tmp_path: Path):
@@ -163,6 +172,7 @@ def test_the_state_outlives_the_process_that_wrote_it(tmp_path: Path):
         capture_output=True,
         text=True,
         check=True,
+        cwd=ROOT,
     )
 
     assert result.stdout.strip() == f'{{2: -4, {SPY}: 10}} 1'
@@ -242,12 +252,104 @@ def test_an_instrument_the_state_lacks_is_refused_as_ib_refuses_it(tmp_path: Pat
     """An instrument the state lacks is refused as IB refuses it."""
     broker = connected(tmp_path / 'ib.json')
 
-    with pytest.raises(BrokerError, match='no bars'):
+    with pytest.raises(BrokerError, match=f'contract {SPY + 1}'):
         broker.daily_bars(SPY + 1, Series.TRADES, years=2)
     with pytest.raises(BrokerError, match=f'contract {SPY + 1}'):
         broker.trading_hours(SPY + 1)
-    with pytest.raises(ValueError, match='years'):
-        broker.daily_bars(SPY, Series.TRADES, years=0)
+    for years in (0, 101, 500, True):
+        with pytest.raises(ValueError, match='years'):
+            broker.daily_bars(SPY, Series.TRADES, years=years)
+
+
+def test_a_known_instrument_without_a_series_returns_no_bars(tmp_path: Path):
+    """A known instrument without a series returns no bars."""
+    state = full_state()
+    del state.bars[SPY, Series.ADJUSTED_LAST]
+    broker = connected(tmp_path / 'ib.json', state)
+
+    with pytest.raises(BrokerError, match='no bars'):
+        broker.daily_bars(SPY, Series.ADJUSTED_LAST, years=2)
+
+
+@pytest.mark.parametrize('name', ['position', 'Positions', 'reqPositions', ''])
+def test_a_failing_read_must_be_named_as_a_read(tmp_path: Path, name: str):
+    """A failing read must be named as a read."""
+    path = tmp_path / 'ib.json'
+    state = full_state()
+    state.failing = {name}
+
+    with pytest.raises(StateError, match='failing'):
+        save(state, path)
+
+    save(full_state(), path)
+    kept = json.loads(path.read_text(encoding='utf-8'))
+    kept['failing'] = [name]
+    path.write_text(json.dumps(kept), encoding='utf-8')
+    with pytest.raises(StateError, match='failing'):
+        load(path)
+
+
+@pytest.mark.parametrize(
+    ('part', 'name', 'value'),
+    [
+        ('summary', 'net_liquidation', 100500.25),
+        ('summary', 'total_cash', 'NaN'),
+        ('summary', 'settled_cash', 'a lot'),
+        ('summary', 'currency', 840),
+        ('executions', 'price', 512.34),
+        ('executions', 'quantity', 3.0),
+        ('executions', 'quantity', '3'),
+        ('executions', 'cumulative_quantity', True),
+        ('executions', 'at', '2026-12-14T14:30:01'),
+        ('open_orders', 'quantity', 3.5),
+        ('open_orders', 'filled_quantity', '0'),
+        ('open_orders', 'perm_id', None),
+        ('completed_orders', 'status', None),
+    ],
+)
+def test_a_state_file_with_a_value_of_the_wrong_kind_is_refused(
+    tmp_path: Path, part: str, name: str, value: object
+):
+    """A state file with a value of the wrong kind is refused."""
+    path = tmp_path / 'ib.json'
+    save(full_state(), path)
+    kept = json.loads(path.read_text(encoding='utf-8'))
+    record = kept[part] if part == 'summary' else kept[part][0]
+    record[name] = value
+    path.write_text(json.dumps(kept), encoding='utf-8')
+
+    with pytest.raises(StateError, match=name):
+        load(path)
+
+
+@pytest.mark.parametrize(
+    ('part', 'key', 'value'),
+    [('positions', str(SPY), 10.0), ('positions', str(SPY), '10')],
+)
+def test_a_state_file_with_a_position_that_is_not_whole_is_refused(
+    tmp_path: Path, part: str, key: str, value: object
+):
+    """A state file with a position that is not whole is refused."""
+    path = tmp_path / 'ib.json'
+    save(full_state(), path)
+    kept = json.loads(path.read_text(encoding='utf-8'))
+    kept[part][key] = value
+    path.write_text(json.dumps(kept), encoding='utf-8')
+
+    with pytest.raises(StateError):
+        load(path)
+
+
+def test_a_bar_stored_as_a_number_is_refused(tmp_path: Path):
+    """A bar stored as a number is refused."""
+    path = tmp_path / 'ib.json'
+    save(full_state(), path)
+    kept = json.loads(path.read_text(encoding='utf-8'))
+    kept['bars'][f'{SPY}/trades'][0]['close'] = 510.0
+    path.write_text(json.dumps(kept), encoding='utf-8')
+
+    with pytest.raises(StateError, match='close'):
+        load(path)
 
 
 def test_hours_text_of_another_shape_is_a_broker_error(tmp_path: Path):
