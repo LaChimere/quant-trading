@@ -28,6 +28,11 @@ from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.planning import Side
 
 CONNECT = 'connect'
+START_NODE = 'start_node'
+STOP_NODE = 'stop_node'
+LIST_ORDERS = 'listed_orders'
+CANCEL = 'cancel'
+"""In `failing`: the simulated submitter's node does not start."""
 READS = frozenset(
     {
         'account_summary',
@@ -66,7 +71,16 @@ class SimulatedIb:
     )
     hours: dict[int, HoursText] = field(default_factory=dict[int, HoursText])
     failing: set[str] = field(default_factory=set[str])
-    """The reads IB does not answer: names from `READS`, or `connect`."""
+    """What does not work: reads from `READS`, `connect`, `start_node`, `stop_node`, or the
+    simulated canceller's `listed_orders` and `cancel`."""
+    submissions: dict[str, str] = field(default_factory=dict[str, str])
+    """Per client order id, what becomes of the order when the simulated
+    submitter sends it; an order that is not named is acknowledged."""
+    cancellations: dict[str, str] = field(default_factory=dict[str, str])
+    """Per client order id, what becomes of a cancel the simulated canceller
+    sends for it; an order that is not named is cancelled."""
+    cancels_received: list[str] = field(default_factory=list[str])
+    """The `orderRef` of every cancel the simulated IB was sent, in order."""
 
 
 def _plain(value: object) -> object:
@@ -182,12 +196,31 @@ def _summary(kept: dict[str, Any]) -> AccountSummary:
 def _failing(names: object) -> set[str]:
     """Return the reads that fail, refusing a name that is no read."""
     failing = set[str](cast('list[str]', names)) if isinstance(names, list) else None
-    if failing is None or not failing <= READS | {CONNECT}:
-        message = (
-            f'failing must list reads of {sorted(READS | {CONNECT})}, got {names!r}'
-        )
+    known = READS | {CONNECT, START_NODE, STOP_NODE, LIST_ORDERS, CANCEL}
+    if failing is None or not failing <= known:
+        message = f'failing must list names of {sorted(known)}, got {names!r}'
         raise StateError(message)
     return failing
+
+
+def _script(name: str, kept: object) -> dict[str, str]:
+    """Return scripted answers, which must be text by text."""
+    answers = cast('dict[object, object]', kept) if isinstance(kept, dict) else None
+    if answers is None or not all(
+        type(key) is str and type(answer) is str for key, answer in answers.items()
+    ):
+        message = f'{name} must map client order ids to answers, got {kept!r}'
+        raise StateError(message)
+    return cast('dict[str, str]', answers)
+
+
+def _references(kept: object) -> list[str]:
+    """Return the cancels received, which must be a list of texts."""
+    listed = cast('list[object]', kept) if isinstance(kept, list) else None
+    if listed is None or not all(type(entry) is str for entry in listed):
+        message = f'cancels_received must list order references, got {kept!r}'
+        raise StateError(message)
+    return cast('list[str]', listed)
 
 
 def save(state: SimulatedIb, path: Path) -> None:
@@ -205,6 +238,9 @@ def save(state: SimulatedIb, path: Path) -> None:
         },
         'hours': {str(key): asdict(text) for key, text in state.hours.items()},
         'failing': sorted(_failing(sorted(state.failing))),
+        'submissions': _script('submissions', state.submissions),
+        'cancellations': _script('cancellations', state.cancellations),
+        'cancels_received': _references(state.cancels_received),
     }
     text = json.dumps(kept, indent=2, default=_plain)
     handle, temporary = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
@@ -232,6 +268,9 @@ def load(path: Path) -> SimulatedIb:
         bars=bars,
         hours={int(key): HoursText(**text) for key, text in kept['hours'].items()},
         failing=_failing(kept['failing']),
+        submissions=_script('submissions', kept['submissions']),
+        cancellations=_script('cancellations', kept['cancellations']),
+        cancels_received=_references(kept['cancels_received']),
     )
 
 
