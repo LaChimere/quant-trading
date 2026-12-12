@@ -25,7 +25,12 @@ from quant_trading.ledger.store import (
     OrderUpdate,
     TimeInForce,
 )
-from quant_trading.orders.fills import FillConflictError, merged_quantity
+from quant_trading.orders.fills import (
+    FillConflictError,
+    merge_fills,
+    merged_quantity,
+    split_execution_id,
+)
 from quant_trading.orders.recovery import (
     IbEvidence,
     OrderFacts,
@@ -41,7 +46,7 @@ from quant_trading.run.schedule import CalendarRangeError, exchange_sessions
 lazy from quant_trading.broker.flex import FlexReport, FlexSource, FlexTrade
 lazy from quant_trading.broker.port import Broker, BrokerExecution, BrokerOrder
 lazy from quant_trading.ledger.reconcile import FillDifference
-lazy from quant_trading.ledger.store import Ledger, OrderRecord
+lazy from quant_trading.ledger.store import BatchRecord, Ledger, OrderRecord
 lazy from quant_trading.orders.planning import Side
 lazy from quant_trading.run.schedule import Session
 
@@ -51,6 +56,12 @@ FLEX = 'flex'
 """The origin stored with a fill read from the Flex report."""
 NOTHING_TO_COMPARE = 'nothing to compare'
 COMPARED = 'compared'
+AGREED = 'compared, and the API and Flex agree on'
+"""How the outcome begins when executions the API gave were found in Flex alike.
+
+A batch with this outcome is the proof that the owner's query shows the
+program's trades under their references (design section 4.10).
+"""
 _CANCELLED = frozenset({'Cancelled', 'ApiCancelled'})
 _FILLED = 'Filled'
 
@@ -102,6 +113,8 @@ class FlexAccess:
         self._account = account
         self.period_days = period_days
         self.problem = ''
+        self.remarks: list[str] = []
+        """What the report was not trusted with, for the owner."""
         self._asked = False
         self._report: FlexReport | None = None
 
@@ -125,10 +138,11 @@ class FlexAccess:
         return today - timedelta(days=self.period_days) <= day < today
 
     def notes(self) -> tuple[str, ...]:
-        """Say that the report was needed and not read, if that is so."""
-        if not self.problem:
-            return ()
-        return (f'the Flex report was not read: {self.problem}',)
+        """Say what the report was not trusted with, and that it was not read, if so."""
+        notes = list(self.remarks)
+        if self.problem:
+            notes.append(f'the Flex report was not read: {self.problem}')
+        return tuple(notes)
 
 
 def read_records(broker: Broker) -> IbRecords:
@@ -257,37 +271,89 @@ def _flex_fill(trade: FlexTrade) -> Fill:
     )
 
 
+UNPROVEN = (
+    'no earlier Flex report has agreed with the API on a fill of this account, '
+    'so this one may not show that shares did not fill'
+)
+
+
+def _unknown_reference(
+    ledger: Ledger, account: str, report: FlexReport, day: date, contract_id: int
+) -> bool:
+    """Tell whether the report holds a trade that could be an order's under another name.
+
+    That is a trade in the instrument on the session whose reference is no
+    order of the ledger: none at all, or an altered one.
+    """
+    known = {order.client_order_id for order in ledger.account_orders(account)}
+    return any(
+        trade.order_ref not in known
+        and trade.day == day
+        and trade.contract_id == contract_id
+        for trade in report.trades
+    )
+
+
+def flex_proof(ledger: Ledger, account: str) -> datetime | None:
+    """Return when a Flex report first agreed with the API on a fill of the account.
+
+    Until then nothing shows that the owner's query carries the program's
+    trades under their references, and a report without a trade proves
+    nothing.
+    """
+    moments = [
+        event.at
+        for batch in ledger.batches(account, BatchState.CLOSED)
+        for event in ledger.batch_events(batch.batch_id)
+        if event.note.startswith(f'flex: {AGREED}')
+    ]
+    return min(moments, default=None)
+
+
+def _require_known_references(
+    ledger: Ledger, record: OrderRecord, session: Session, report: FlexReport
+) -> None:
+    """Send the order to the owner when a trade of its session could be its own."""
+    account = ledger.batch(record.batch_id).account
+    if _unknown_reference(
+        ledger, account, report, session.day, record.order.contract_id
+    ):
+        message = (
+            'the Flex report holds a trade in its instrument on its fill '
+            'session under a reference that is no order of the ledger'
+        )
+        raise _OwnerNeededError(message)
+
+
 def _from_flex(
     ledger: Ledger, record: OrderRecord, session: Session, flex: FlexAccess
 ) -> int | None:
-    """Store the Flex report's trades of one order; None if it does not cover.
+    """Store the Flex report's trades of one order; None if it does not settle it.
 
     An execution the ledger already holds is not stored again: the API's
     record of it stands, and the comparison of a closed batch looks at the
-    two. A trade in the order's instrument on its session that names no
-    order could be the order's, so the report cannot settle it.
+    two. A report that shows all of the order's shares settles it at once.
+    One that shows fewer, or none, says that shares did not fill, and is
+    believed only once an earlier report has agreed with the API.
     """
     report = flex.report()
     if report is None or not report.covers(session.day):
         return None
-    if any(
-        not trade.order_ref
-        and trade.day == session.day
-        and trade.contract_id == record.order.contract_id
-        for trade in report.trades
-    ):
-        message = (
-            'the Flex report holds a trade in its instrument on its fill '
-            'session without an order reference'
-        )
-        raise _OwnerNeededError(message)
-    held = {fill.execution_id for fill in ledger.fills(record.client_order_id)}
+    _require_known_references(ledger, record, session, report)
+    name = record.client_order_id
+    held = {fill.execution_id for fill in ledger.fills(name)}
     for trade in report.trades:
-        if trade.order_ref == record.client_order_id and (
-            trade.execution_id not in held
-        ):
+        if trade.order_ref == name and trade.execution_id not in held:
             _store(ledger, record, _flex_fill(trade), trade.side)
-    return _merged(ledger, record)
+    merged = _merged(ledger, record)
+    account = ledger.batch(record.batch_id).account
+    if merged < record.order.quantity and flex_proof(ledger, account) is None:
+        flex.remarks.append(
+            f'the Flex report shows {name} with {merged} of '
+            f'{record.order.quantity} filled; {UNPROVEN}'
+        )
+        return None
+    return merged
 
 
 def _covered_later(
@@ -525,14 +591,28 @@ def _described(order: str, difference: FillDifference) -> str:
     return f'order {order}: execution {difference.execution} {found}'
 
 
+@dataclass(frozen=True, slots=True)
+class _Compared:
+    """What comparing one order with the Flex report found."""
+
+    lines: list[str]
+    """What differs."""
+    agreed: int = 0
+    """Executions the API gave that the report shows alike; zero when anything differs."""
+    short: bool = False
+    """The report shows fewer shares than the ledger counts, or lacks an execution."""
+
+
 def _flex_differences(
     ledger: Ledger, order: OrderRecord, report: FlexReport
-) -> list[str]:
+) -> _Compared:
     """Compare one order of a closed batch with the Flex report's trades.
 
-    Stored fills are compared execution by execution, in shares and price.
-    An order the owner settled has shares and no fill, so its quantity is
-    compared with what the report adds up to.
+    The fills the API gave are compared execution by execution, in shares
+    and price; a fill that was itself read from Flex is not compared with
+    Flex. Then the order's filled quantity is compared with what the report
+    adds up to, which is all there is for an order the owner settled
+    without a fill.
     """
     name = order.client_order_id
     trades = [trade for trade in report.trades if trade.order_ref == name]
@@ -540,21 +620,97 @@ def _flex_differences(
         (trade.contract_id, trade.side) != (order.order.contract_id, order.order.side)
         for trade in trades
     ):
-        return [f'order {name}: the Flex report shows it in another contract or side']
+        return _Compared(
+            [f'order {name}: the Flex report shows it in another contract or side']
+        )
     theirs = [_flex_fill(trade) for trade in trades]
     stored = ledger.fills(name)
+    from_api = [fill for fill in stored if fill.origin == API]
     try:
-        differences = fill_differences(stored, theirs) if stored else []
+        read_from_flex = {
+            split_execution_id(fill.execution_id).execution
+            for fill in stored
+            if fill.origin != API
+        }
+        shown = [
+            fill
+            for fill in theirs
+            if split_execution_id(fill.execution_id).execution not in read_from_flex
+        ]
+        differences = fill_differences(from_api, shown) if from_api else []
         quantity = merged_quantity(theirs, name)
+        agreed = len(merge_fills(from_api))
     except FillConflictError as error:
-        return [f'order {name}: {error}']
+        return _Compared([f'order {name}: {error}'])
     lines = [_described(name, difference) for difference in differences]
     if not lines and quantity != order.filled_quantity:
         lines.append(
             f'order {name}: the ledger counts {order.filled_quantity} filled and '
             f'the Flex report {quantity}'
         )
-    return lines
+    short = quantity < order.filled_quantity or any(
+        difference.flex is None for difference in differences
+    )
+    return _Compared(lines, 0 if lines else agreed, short)
+
+
+def _withheld(
+    ledger: Ledger, batch: BatchRecord, report: FlexReport, found: list[_Compared]
+) -> str:
+    """Say why a batch is not judged by this report, or return an empty text.
+
+    The report is not believed where recovery would not believe it: when it
+    holds a trade that could be one of the batch's under another reference,
+    and when it shows fewer shares than the ledger before any report has
+    agreed with the API. Such a batch keeps owing its comparison.
+    """
+    if any(
+        _unknown_reference(
+            ledger, batch.account, report, batch.fill_session, order.order.contract_id
+        )
+        for order in ledger.orders(batch.batch_id)
+    ):
+        return (
+            'it holds a trade in an instrument of the batch on its fill session '
+            'under a reference that is no order of the ledger'
+        )
+    if any(one.short for one in found) and flex_proof(ledger, batch.account) is None:
+        return f'it shows fewer shares than the ledger counts, and {UNPROVEN}'
+    return ''
+
+
+def _compare_batch(
+    ledger: Ledger, batch: BatchRecord, report: FlexReport, now: datetime
+) -> tuple[list[str], str]:
+    """Compare one covered batch, open what differs and mark the batch.
+
+    Returns the differences, and a remark when the batch was left owing
+    instead. A difference that is already open is not opened again, so a
+    run that ended between opening and marking leaves nothing twice.
+    """
+    found = [
+        _flex_differences(ledger, order, report)
+        for order in ledger.orders(batch.batch_id)
+    ]
+    reason = _withheld(ledger, batch, report, found)
+    if reason:
+        return [], (
+            f'batch {batch.batch_id} was not compared with the Flex report: {reason}'
+        )
+    lines = [line for one in found for line in one.lines]
+    agreed = sum(one.agreed for one in found)
+    known = {
+        difference.description for difference in ledger.open_differences(batch.account)
+    }
+    for line in lines:
+        if line not in known:
+            ledger.open_difference(batch.account, line, at=now)
+    if lines:
+        outcome = f'{len(lines)} differences'
+    else:
+        outcome = f'{AGREED} {agreed} executions' if agreed else COMPARED
+    ledger.mark_flex_compared(batch.batch_id, outcome, at=now)
+    return lines, ''
 
 
 def compare_with_flex(
@@ -574,21 +730,15 @@ def compare_with_flex(
     report = flex.report() if owing else None
     if report is None:
         return []
-    found: list[str] = []
+    differences: list[str] = []
     for batch in owing:
         if not report.covers(batch.fill_session):
             continue
-        lines = [
-            line
-            for order in ledger.orders(batch.batch_id)
-            for line in _flex_differences(ledger, order, report)
-        ]
-        for line in lines:
-            ledger.open_difference(account, line, at=now)
-        outcome = f'{len(lines)} differences' if lines else COMPARED
-        ledger.mark_flex_compared(batch.batch_id, outcome, at=now)
-        found += lines
-    return found
+        lines, remark = _compare_batch(ledger, batch, report, now)
+        differences += lines
+        if remark:
+            flex.remarks.append(remark)
+    return differences
 
 
 def settle(

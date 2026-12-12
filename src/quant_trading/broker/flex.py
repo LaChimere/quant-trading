@@ -14,11 +14,11 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from http.client import HTTPException
 from typing import Protocol, override
-from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 lazy from collections.abc import Callable, Iterable, Mapping
@@ -26,35 +26,50 @@ lazy from pathlib import Path
 
 from quant_trading.orders.planning import Side
 
-SEND_URL = (
-    'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/SendRequest'
-)
+_SERVICE = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
+SEND_URL = f'{_SERVICE}/SendRequest'
+STATEMENT_URL = f'{_SERVICE}/GetStatement'
+"""The two addresses of IB's guide. The address in IB's first answer is not used."""
 IB_HOST = 'interactivebrokers.com'
 TOKEN_NAME = 'QT_FLEX_TOKEN'  # noqa: S105 - the name of the variable, not a token
 QUERY_NAME = 'QT_FLEX_QUERY_ID'
 REPORT_ZONE = ZoneInfo('America/New_York')
 """The zone the report's times are read in; IB's reports use Eastern time (inferred)."""
 REQUEST_SECONDS = 15.0
+"""How long one wait for the service may take, and one whole answer twice that."""
 WAITS = (2.0, 3.0, 5.0, 8.0, 12.0)
 """Seconds before each try to fetch the statement; IB allows 10 requests a minute."""
 MAX_BYTES = 20_000_000
 MAX_SECRET = 128
 EXECUTION = 'EXECUTION'
+TRADE_CONFIRMATION = 'TCF'
+"""The `type` of a Trade Confirmation Flex query's report; an Activity query's is `AF`."""
+STOCK = 'STK'
 
 _NOT_READY = frozenset({'1001', '1004', '1009', '1019', '1021'})
 _MEANING = {
     '1003': 'the statement is not available',
+    '1005': "the statement's data is not ready yet",
+    '1006': "the statement's data is not ready yet",
+    '1007': "the statement's data is not ready yet",
+    '1008': "the statement's data is not ready yet",
+    '1010': 'the query is of a kind IB no longer supports',
+    '1011': 'the service account is inactive',
+    '1016': 'the account is not valid',
+    '1017': 'the reference is not valid',
+    '1020': 'the request could not be validated',
     '1012': 'the token has expired',
     '1013': 'the token is restricted to another IP address',
     '1014': 'the query id is not valid',
     '1015': 'the token is not valid',
     '1018': 'too many requests were made with this token',
 }
-_SIDES = {'BUY': Side.BUY, 'SELL': Side.SELL}
-_MOMENT = re.compile(
-    r'(\d{4})-?(\d{2})-?(\d{2})[; ,T](\d{2}):?(\d{2}):?(\d{2})(?: (?:EST|EDT))?'
-)
-_DAY = re.compile(r'(\d{4})-?(\d{2})-?(\d{2})')
+_SIDES = {'BUY': (Side.BUY, 1), 'SELL': (Side.SELL, -1)}
+_MOMENT = re.compile(r'(\d{4})(\d{2})(\d{2});(\d{2})(\d{2})(\d{2})', re.ASCII)
+_DAY = re.compile(r'(\d{4})(\d{2})(\d{2})', re.ASCII)
+_DECIMAL = re.compile(r'-?\d+(\.\d+)?', re.ASCII)
+_OTHER_ROWS = ('Trade', 'Order', 'SymbolSummary')
+"""Rows of other sections and levels; a report with any is not the query the program needs."""
 
 
 class FlexError(RuntimeError):
@@ -147,39 +162,49 @@ def _field(row: ET.Element, name: str) -> str:
 
 
 def _number(row: ET.Element, name: str) -> Decimal:
-    """Read a finite number of a row."""
-    try:
-        number = Decimal(_field(row, name))
-    except InvalidOperation:
-        number = Decimal('NaN')
-    if not number.is_finite():
+    """Read a plain decimal number of a row: digits, a point, a sign and nothing else."""
+    text = _field(row, name)
+    if not _DECIMAL.fullmatch(text):
         message = f'the Flex report has a {name} that is not a number'
         raise FlexError(message)
-    return number
+    return Decimal(text)
 
 
 def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     """Read one row of the report; None for a row that is not an execution."""
     if _field(row, 'levelOfDetail').upper() != EXECUTION:
         return None
-    if row.get('accountId', account).strip() != account:
+    if _field(row, 'accountId') != account:
         message = 'the Flex report holds a trade of another account'
         raise FlexError(message)
-    side = _SIDES.get(_field(row, 'buySell').upper())
+    if _field(row, 'assetCategory') != STOCK:
+        message = 'the Flex report holds a trade that is not in a stock or an ETF'
+        raise FlexError(message)
+    side, sign = _SIDES.get(_field(row, 'buySell').upper(), (None, 0))
     if side is None:
         # A cancelled or corrected trade may carry another text here.
         message = 'the Flex report has a trade whose side the program does not know'
         raise FlexError(message)
-    quantity = abs(_number(row, 'quantity'))
+    quantity = _number(row, 'quantity') * sign
     contract = _number(row, 'conid')
     price = _number(row, 'price')
     whole = quantity == quantity.to_integral_value() and quantity > 0
     if not (whole and contract == contract.to_integral_value() and contract > 0):
-        message = 'the Flex report has a trade without whole shares or a contract id'
+        # IB shows a buy's shares above zero and a sell's below (inferred).
+        message = (
+            "the Flex report has a trade without whole shares of its side's sign "
+            'or without a contract id'
+        )
         raise FlexError(message)
     execution_id = _field(row, 'execID')
     if not execution_id or price <= 0:
         message = 'the Flex report has a trade without an execution id or a price'
+        raise FlexError(message)
+    at = _moment(_field(row, 'dateTime'), 'trade time')
+    day = _day(_field(row, 'tradeDate'), 'trade date')
+    if at.date() != day:
+        # A trade of an overnight session would differ; the program sends none.
+        message = 'the Flex report has a trade whose time is not on its trade date'
         raise FlexError(message)
     return FlexTrade(
         execution_id=execution_id,
@@ -188,34 +213,46 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         side=side,
         quantity=int(quantity),
         price=price,
-        at=_moment(_field(row, 'dateTime'), 'trade time'),
-        day=_day(_field(row, 'tradeDate'), 'trade date'),
+        at=at,
+        day=day,
     )
 
 
 def _parse(data: bytes) -> ET.Element:
-    """Parse one answer of the service, refusing what could expand or reach out."""
-    if len(data) > MAX_BYTES or b'<!DOCTYPE' in data or b'<!ENTITY' in data:
-        message = 'the Flex service sent an answer the program refuses to parse'
-        raise FlexError(message)
+    """Parse one answer of the service, refusing what could expand or reach out.
+
+    The answer must be UTF-8. It is parsed as text, so an encoding it
+    declares for itself cannot hide a document type from the check.
+    """
+    refused = FlexError('the Flex service sent an answer the program refuses to parse')
+    if len(data) > MAX_BYTES or b'\x00' in data:
+        raise refused
     try:
-        # No document type is in the data, so it declares no entity.
-        return ET.fromstring(data)  # noqa: S314
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise refused from None
+    if '<!DOCTYPE' in text or '<!ENTITY' in text:
+        raise refused
+    try:
+        # No document type is in the text, so it declares no entity.
+        return ET.fromstring(text)  # noqa: S314
     except ET.ParseError:
         message = 'the Flex service sent an answer that is not XML'
         raise FlexError(message) from None
 
 
-def parse_report(data: bytes, account: str) -> FlexReport:
-    """Read the account's statement out of a Flex report.
+def _statement(root: ET.Element, account: str) -> ET.Element:
+    """Return the account's statement of a Trade Confirmation report.
 
-    Only rows at the execution level are trades; order and summary rows
-    repeat them. A report without a statement for the account, with two of
-    them, or with a row that cannot be read is refused whole.
+    A report of another kind of query, or of a query without the Trade
+    Confirmation section, holds no row the program reads and would pass
+    for a report without trades; so would one with order rows only.
     """
-    root = _parse(data)
     if root.tag != 'FlexQueryResponse':
         message = 'the Flex service sent something that is not a report'
+        raise FlexError(message)
+    if root.get('type', '').strip() != TRADE_CONFIRMATION:
+        message = 'the Flex report is not that of a Trade Confirmation Flex query'
         raise FlexError(message)
     statements = [
         statement
@@ -226,37 +263,106 @@ def parse_report(data: bytes, account: str) -> FlexReport:
         message = 'the Flex report does not hold one statement for the account'
         raise FlexError(message)
     statement = statements[0]
+    if len(statement.findall('TradeConfirms')) != 1 or any(
+        True for name in _OTHER_ROWS for _ in statement.iter(name)
+    ):
+        message = (
+            'the Flex report does not hold the one section of trade '
+            'confirmations the program reads'
+        )
+        raise FlexError(message)
+    return statement
+
+
+def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
+    """Read the statement's executions, each once and inside the period."""
+    rows = list(statement.iter('TradeConfirm'))
+    read = [_trade(row, account) for row in rows]
+    trades = tuple(trade for trade in read if trade is not None)
+    if rows and not trades:
+        message = (
+            'the Flex report holds rows and none at the execution level; the '
+            'query must include executions (design section 4.10)'
+        )
+        raise FlexError(message)
+    if len({trade.execution_id for trade in trades}) != len(trades):
+        message = 'the Flex report holds an execution id twice'
+        raise FlexError(message)
+    return trades
+
+
+def parse_report(data: bytes, account: str) -> FlexReport:
+    """Read the account's statement out of a Flex report.
+
+    Only rows at the execution level are trades; order rows repeat them. A
+    report that is not one Trade Confirmation statement of the account, or
+    that has a row the program cannot read, is refused whole.
+    """
+    statement = _statement(_parse(data), account)
     first = _day(_field(statement, 'fromDate'), 'first day')
     last = _day(_field(statement, 'toDate'), 'last day')
     if first > last:
         message = 'the Flex report ends before it begins'
         raise FlexError(message)
-    trades = [_trade(row, account) for row in statement.iter('TradeConfirm')]
+    trades = _trades(statement, account)
+    if not all(first <= trade.day <= last for trade in trades):
+        message = 'the Flex report holds a trade outside its period'
+        raise FlexError(message)
     return FlexReport(
         first=first,
         last=last,
         generated=_moment(_field(statement, 'whenGenerated'), 'generation time'),
-        trades=tuple(trade for trade in trades if trade is not None),
+        trades=trades,
     )
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Follow no redirect: the token goes to the address asked and no other."""
+
+    @override
+    def redirect_request(self, *arguments: object, **named: object) -> None:
+        del arguments, named
+
+
+def _read(request: Request) -> bytes:
+    """Read one whole answer, within a bound on the time it may take."""
+    ends = time.monotonic() + 2 * REQUEST_SECONDS
+    parts: list[bytes] = []
+    size = 0
+    with build_opener(_NoRedirect).open(request, timeout=REQUEST_SECONDS) as answer:
+        while size <= MAX_BYTES:
+            part = answer.read1(65536)
+            if not part:
+                break
+            parts.append(part)
+            size += len(part)
+            if time.monotonic() > ends:
+                raise TimeoutError
+    return b''.join(parts)
 
 
 def fetch_from_ib(url: str) -> bytes:
     """Fetch one address of IB's Flex Web Service over HTTPS.
 
-    The second address comes from IB's first answer. The token goes to no
-    host but IB's, whatever that answer says.
+    The token goes to no host but IB's, and a redirect is not followed.
     """
-    parts = urlsplit(url)
-    host = parts.hostname or ''
-    if parts.scheme != 'https' or not (host == IB_HOST or host.endswith(f'.{IB_HOST}')):
-        message = 'the Flex service named an address that is not IB over HTTPS'
-        raise FlexError(message)
-    # IB refuses a request without a User-Agent; any value does.
-    request = Request(url, headers={'User-Agent': 'python-urllib'})  # noqa: S310 - HTTPS to IB only, checked above
     try:
-        with urlopen(request, timeout=REQUEST_SECONDS) as answer:  # noqa: S310 - as above
-            return answer.read(MAX_BYTES + 1)
-    except (URLError, TimeoutError, OSError) as error:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+    except ValueError:
+        parts, host = None, ''
+    if (
+        parts is None
+        or parts.scheme != 'https'
+        or not (host == IB_HOST or host.endswith(f'.{IB_HOST}'))
+    ):
+        message = 'the address of the Flex service is not IB over HTTPS'
+        raise FlexError(message)
+    try:
+        # IB refuses a request without a User-Agent; any value does.
+        request = Request(url, headers={'User-Agent': 'python-urllib'})  # noqa: S310 - HTTPS to IB only, checked above
+        return _read(request)
+    except (OSError, HTTPException, ValueError) as error:
         # The error's own text can hold the address, and the address the token.
         message = f'the Flex service could not be reached: {type(error).__name__}'
         raise FlexError(message) from None
@@ -304,20 +410,20 @@ class FlexWebService:
     def report(self, account: str) -> FlexReport:
         """Ask IB to generate the report and read the account's statement.
 
-        IB answers the first request with a reference and an address; the
-        statement is ready there a little later, so the second request is
-        tried a few times, with longer waits, and then given up.
+        IB answers the first request with a reference; the statement is
+        ready a little later, so the second request is tried a few times,
+        with longer waits, and then given up.
         """
         asked = _parse(self._fetch(self._address(SEND_URL, self._query_id)))
         if _text(asked, 'Status') != 'Success':
             raise _refusal(asked)
-        reference, base = _text(asked, 'ReferenceCode'), _text(asked, 'Url')
-        if not (reference and base):
+        reference = _text(asked, 'ReferenceCode')
+        if not (reference.isascii() and reference.isalnum()):
             message = 'the Flex service gave no reference for the report'
             raise FlexError(message)
         for wait in WAITS:
             self._sleep(wait)
-            data = self._fetch(self._address(base, reference))
+            data = self._fetch(self._address(STATEMENT_URL, reference))
             root = _parse(data)
             if root.tag == 'FlexQueryResponse':
                 return parse_report(data, account)

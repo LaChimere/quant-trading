@@ -3,10 +3,13 @@
 Every account id, token and report here is invented (design section 4.10).
 """
 
+import io
 from datetime import date, datetime
 from decimal import Decimal
+from http.client import HTTPMessage, IncompleteRead, InvalidURL
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler, Request
 
 import pytest
 
@@ -15,6 +18,7 @@ from quant_trading.broker.flex import (
     QUERY_NAME,
     REPORT_ZONE,
     SEND_URL,
+    STATEMENT_URL,
     TOKEN_NAME,
     WAITS,
     FlexError,
@@ -34,9 +38,10 @@ ACCOUNT = 'DU0000001'
 TOKEN = 'inventedtoken0123456789'  # noqa: S105 - invented
 QUERY = '1234567'
 REF = 'qt-paper-20261204-1-1'
-STATEMENT_URL = 'https://gdcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement'
+ELSEWHERE = 'https://gdcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement'
 ROW = {
     'accountId': ACCOUNT,
+    'assetCategory': 'STK',
     'conid': '756733',
     'buySell': 'BUY',
     'quantity': '10',
@@ -73,10 +78,10 @@ def statement(
     )
 
 
-def response(*statements: str) -> bytes:
+def response(*statements: str, kind: str = 'TCF') -> bytes:
     """Return a whole report."""
     return (
-        '<FlexQueryResponse queryName="invented" type="TCF"><FlexStatements '
+        f'<FlexQueryResponse queryName="invented" type="{kind}"><FlexStatements '
         f'count="{len(statements)}">{"".join(statements)}</FlexStatements>'
         '</FlexQueryResponse>'
     ).encode()
@@ -126,16 +131,6 @@ def test_a_trade_without_an_order_reference_is_kept_as_such():
 
 
 @pytest.mark.parametrize(
-    'text', ['2026-12-07;09:30:01', '20261207 093001', '20261207;093001 EST']
-)
-def test_other_date_and_time_formats_of_the_query_are_read(text: str):
-    """The owner picks the formats when creating the query."""
-    (trade,) = read(row(dateTime=text)).trades
-
-    assert trade.at == datetime(2026, 12, 7, 9, 30, 1, tzinfo=REPORT_ZONE)
-
-
-@pytest.mark.parametrize(
     ('generated', 'day', 'covers'),
     [
         ('20261208;000001', date(2026, 12, 7), True),
@@ -161,15 +156,36 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
         ({'execID': ''}, 'without an execution id or a price'),
         ({'price': '0'}, 'without an execution id or a price'),
         ({'price': 'NaN'}, 'a price that is not a number'),
-        ({'quantity': '2.5'}, 'without whole shares or a contract id'),
-        ({'quantity': '0'}, 'without whole shares or a contract id'),
-        ({'conid': '0'}, 'without whole shares or a contract id'),
+        ({'price': '1e2'}, 'a price that is not a number'),
+        ({'price': '4_31'}, 'a price that is not a number'),
+        ({'price': '431.25 USD'}, 'a price that is not a number'),
+        ({'quantity': '2.5'}, 'without whole shares'),
+        ({'quantity': '0'}, 'without whole shares'),
+        ({'quantity': '-10'}, "without whole shares of its side's sign"),
+        ({'buySell': 'SELL'}, "without whole shares of its side's sign"),
+        ({'conid': '0'}, 'without a contract id'),
         ({'conid': 'SPY'}, 'a conid that is not a number'),
         ({'buySell': 'BUY (Ca.)'}, 'whose side the program does not know'),
         ({'dateTime': '07/12/2026 09:30'}, 'a trade time the program cannot read'),
         ({'dateTime': '20261307;093001'}, 'a trade time the program cannot read'),
+        ({'dateTime': '2026-12-07;09:30:01'}, 'a trade time the program cannot read'),
+        ({'dateTime': '2026-1207;09:3001'}, 'a trade time the program cannot read'),
+        ({'dateTime': '20261207 093001'}, 'a trade time the program cannot read'),
+        ({'dateTime': '20261207;093001 EST'}, 'a trade time the program cannot read'),
+        ({'dateTime': '20261206;200001'}, 'whose time is not on its trade date'),
         ({'tradeDate': 'MULTI'}, 'a trade date the program cannot read'),
+        (
+            {'tradeDate': '20261208', 'dateTime': '20261208;093001'},
+            'outside its period',
+        ),
+        (
+            {'tradeDate': '20261130', 'dateTime': '20261130;093001'},
+            'outside its period',
+        ),
         ({'accountId': 'DU0000002'}, 'a trade of another account'),
+        ({'accountId': None}, 'lacks the field accountId'),
+        ({'assetCategory': 'OPT'}, 'not in a stock or an ETF'),
+        ({'assetCategory': None}, 'lacks the field assetCategory'),
     ],
 )
 def test_a_row_that_cannot_be_read_refuses_the_whole_report(
@@ -197,6 +213,45 @@ def test_a_row_that_cannot_be_read_refuses_the_whole_report(
         (b'<html>busy</html>', 'not a report'),
         (b'not xml', 'not XML'),
         (b'<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>', 'refuses to parse'),
+        (
+            '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>'.encode('utf-16'),
+            'refuses to parse',
+        ),
+        (
+            '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>'.encode('utf-16-le'),
+            'refuses to parse',
+        ),
+        (
+            (
+                b'<?xml version="1.0" encoding="utf-7"?>'
+                b'+ADwAIQ-DOCTYPE a +AFsAPAAh-ENTITY b +ACI-c+ACIAPgBdAD4APA-a+AD4AJg-b;+ADw-/a+AD4-'
+            ),
+            'not XML|not a report',
+        ),
+        (response(statement(row()), kind='AF'), 'not that of a Trade Confirmation'),
+        (response(statement(row()), kind=''), 'not that of a Trade Confirmation'),
+        (
+            response(statement().replace('TradeConfirms', 'Trades')),
+            'the one section of trade confirmations',
+        ),
+        (
+            response(
+                statement().replace(
+                    '<TradeConfirms>',
+                    '<Trades><Trade conid="1" /></Trades><TradeConfirms>',
+                )
+            ),
+            'the one section of trade confirmations',
+        ),
+        (
+            response(statement(row().replace('TradeConfirm ', 'Order '))),
+            'the one section of trade confirmations',
+        ),
+        (
+            response(statement(row(levelOfDetail='ORDER'))),
+            'none at the execution level',
+        ),
+        (response(statement(row(), row())), 'an execution id twice'),
     ],
 )
 def test_a_report_that_is_not_the_accounts_is_refused(data: bytes, said: str):
@@ -214,7 +269,7 @@ def answer(status: str, **fields: str) -> bytes:
     ).encode()
 
 
-ACCEPTED = answer('Success', ReferenceCode='987654321', Url=STATEMENT_URL)
+ACCEPTED = answer('Success', ReferenceCode='987654321', Url=f'{ELSEWHERE}?x=1')
 
 
 class Service:
@@ -237,7 +292,10 @@ class Service:
 
 
 def test_the_report_is_asked_for_and_then_fetched_with_the_reference():
-    """Two requests: the query id first, then IB's reference at IB's address."""
+    """Two requests: the query id, then IB's reference, each at the guide's address.
+
+    The address in IB's first answer is not used, whatever it holds.
+    """
     service = Service(ACCEPTED, response(statement(row())))
 
     report = service.source().report(ACCOUNT)
@@ -287,7 +345,8 @@ def test_a_statement_that_never_gets_ready_is_given_up():
             [answer('Fail', ErrorCode=TOKEN, ErrorMessage='?')],
             'refused with code unknown',
         ),
-        ([answer('Success', ReferenceCode='987654321')], 'gave no reference'),
+        ([answer('Success', Url=ELSEWHERE)], 'gave no reference'),
+        ([answer('Success', ReferenceCode='9 8;t=1')], 'gave no reference'),
         (
             [ACCEPTED, answer('Fail', ErrorCode='1018', ErrorMessage='slow down')],
             'refused with code 1018: too many requests',
@@ -315,6 +374,29 @@ def test_the_client_does_not_show_its_secrets():
     assert QUERY not in shown
 
 
+class Opener:
+    """What stands in for the network: it answers, fails, or must not be reached."""
+
+    def __init__(self, outcome: bytes | BaseException | None) -> None:
+        """Take the answer's bytes, the error to raise, or None for no request at all."""
+        self.outcome = outcome
+        self.handlers: tuple[object, ...] = ()
+
+    def build(self, *handlers: object) -> Opener:
+        """Stand in for `build_opener`."""
+        self.handlers = handlers
+        return self
+
+    def open(self, request: object, timeout: float) -> io.BytesIO:
+        """Stand in for the opener's `open`."""
+        del request, timeout
+        if self.outcome is None:
+            pytest.fail('a request was made')
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return io.BytesIO(self.outcome)
+
+
 @pytest.mark.parametrize(
     'url',
     [
@@ -323,41 +405,101 @@ def test_the_client_does_not_show_its_secrets():
         'https://example.org/interactivebrokers.com',
         'file:///etc/hosts',
         'https://notinteractivebrokers.com/x',
+        'https://[interactivebrokers.com/x',
     ],
 )
 def test_the_token_goes_to_no_address_but_ibs_over_https(
     url: str, monkeypatch: pytest.MonkeyPatch
 ):
-    """The second address comes from an answer, so it is checked before any request."""
+    """The address is checked before any request, also one that is no address."""
+    monkeypatch.setattr(flex, 'build_opener', Opener(None).build)
 
-    def opened(*arguments: object, **named: object) -> None:
-        del arguments, named
-        pytest.fail('a request was made')
-
-    monkeypatch.setattr(flex, 'urlopen', opened)
-
-    with pytest.raises(FlexError, match='not IB over HTTPS'):
+    with pytest.raises(FlexError, match='not IB over HTTPS') as refused:
         fetch_from_ib(f'{url}?t={TOKEN}')
 
+    assert TOKEN not in str(refused.value)
 
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        OSError(f'cannot open {SEND_URL}?t={TOKEN}'),
+        IncompleteRead(b'', 10),
+        InvalidURL(f"URL can't contain control characters. '/x?t={TOKEN} '"),
+        ValueError(f'unknown url type: {TOKEN}'),
+        TimeoutError(),
+    ],
+)
 def test_a_failed_request_shows_the_kind_of_failure_and_no_address(
-    monkeypatch: pytest.MonkeyPatch,
+    error: Exception, monkeypatch: pytest.MonkeyPatch
 ):
     """The address holds the token, and an error's own text may hold the address."""
-
-    def opened(*arguments: object, **named: object) -> None:
-        del arguments, named
-        message = f'cannot open {SEND_URL}?t={TOKEN}'
-        raise OSError(message)
-
-    monkeypatch.setattr(flex, 'urlopen', opened)
+    monkeypatch.setattr(flex, 'build_opener', Opener(error).build)
 
     with pytest.raises(FlexError) as refused:
         fetch_from_ib(f'{SEND_URL}?t={TOKEN}')
 
-    assert str(refused.value) == 'the Flex service could not be reached: OSError'
+    assert str(refused.value) == (
+        f'the Flex service could not be reached: {type(error).__name__}'
+    )
     assert refused.value.__cause__ is None
     assert refused.value.__suppress_context__
+
+
+def test_an_address_with_a_space_is_not_requested_and_not_shown():
+    """`http.client` would name the whole path, token included, in its error."""
+    with pytest.raises(FlexError) as refused:
+        fetch_from_ib(f'{SEND_URL}?t={TOKEN} x')
+
+    assert TOKEN not in str(refused.value)
+    assert refused.value.__suppress_context__
+
+
+def test_an_answer_is_read_whole_and_no_redirect_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The opener is built with the handler that follows no redirect."""
+    opener = Opener(b'<a/>')
+    monkeypatch.setattr(flex, 'build_opener', opener.build)
+
+    assert fetch_from_ib(f'{SEND_URL}?t={TOKEN}') == b'<a/>'
+
+    (handler,) = opener.handlers
+    assert isinstance(handler, type)
+    assert issubclass(handler, HTTPRedirectHandler)
+    request = Request(SEND_URL)  # noqa: S310 - never opened
+    followed = handler().redirect_request(
+        request, io.BytesIO(), 302, 'Found', HTTPMessage(), ELSEWHERE
+    )
+    assert followed is None
+
+
+def test_an_answer_that_drips_is_given_up(monkeypatch: pytest.MonkeyPatch):
+    """Each read is bounded by the socket; the whole answer is bounded by the clock."""
+
+    class Drip:
+        def __enter__(self) -> Drip:
+            return self
+
+        def __exit__(self, *raised: object) -> None:
+            del raised
+
+        def read1(self, size: int) -> bytes:
+            del size
+            return b'x'
+
+    def dripping(request: object, timeout: float) -> Drip:
+        del request, timeout
+        return Drip()
+
+    ticks = iter(range(0, 10_000, 7))
+    opener = Opener(b'')
+    monkeypatch.setattr(opener, 'open', dripping)
+    monkeypatch.setattr(flex, 'build_opener', opener.build)
+    monkeypatch.setattr(flex.time, 'monotonic', lambda: float(next(ticks)))
+
+    with pytest.raises(FlexError, match='could not be reached: TimeoutError'):
+        fetch_from_ib(f'{SEND_URL}?t={TOKEN}')
 
 
 def reason(source: object) -> str:
