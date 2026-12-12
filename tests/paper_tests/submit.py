@@ -74,7 +74,7 @@ TERMS = {
 QUESTIONS = {
     'limit': 'Send a limit order to buy 1 SPY at 1.00 through the node, then cancel it?',
     'moo': 'Send a market-on-open order to buy 1 SPY through the node, then cancel it?',
-    'cancel': 'Cancel the orders this command left listed?',
+    'cancel': 'Cancel every open order placed under client id {client_id}, {count} now?',
 }
 ROUND_FIELDS = frozenset(
     {
@@ -437,7 +437,15 @@ def _prepare(stage: str, now: datetime) -> Settings:
     # before the node or the canceller connects under the same client id.
     with gateway.paper_gateway(settings):
         pass
-    gateway.confirm(settings, QUESTIONS[stage])
+    question = QUESTIONS[stage]
+    if stage == 'cancel':
+        # The stage cancels whatever rests under its client id, so the question
+        # says which id that is and how many orders it holds.
+        count = sum(
+            order.client_id == settings.client_id for order in _listed(_tools(settings))
+        )
+        question = question.format(client_id=settings.client_id, count=count)
+    gateway.confirm(settings, question)
     return settings
 
 

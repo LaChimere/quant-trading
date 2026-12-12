@@ -524,7 +524,7 @@ def test_the_cancel_stage_runs_from_the_command_line(
 
     events = run_command(tmp_path, monkeypatch, world, 'yes', stage='cancel')
 
-    assert events[2] == f'asked: {submit.QUESTIONS["cancel"]}'
+    assert 'asked: Cancel every open order placed under client id 18, 0 now?' in events
     (written,) = (tmp_path / 'out').iterdir()
     report = json.loads(written.read_text(encoding='utf-8'))
     assert (report['stage'], report['found'], report['cancel_sent']) == ('cancel', 0, 0)
