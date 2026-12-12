@@ -50,8 +50,10 @@ class AccountFigure(StrEnum):
 class AccountSummary:
     """The account's figures in its base currency, as IB reports them now.
 
-    The net value is IB's `NetLiquidation` and the cash its `TotalCashValue`
-    (design section 4.8). `SettledCash` is read for the report only.
+    The net value is taken as IB's `NetLiquidation` and the cash as its
+    `TotalCashValue`. That is a recommended default the owner has not
+    confirmed (design section 4.8, reading 9), kept in the two properties
+    below so that it changes in one place.
     """
 
     account_type: str | None
@@ -152,10 +154,11 @@ class Broker(Protocol):
     def completed_orders(self) -> list[BrokerOrder]:
         """Return the completed orders IB still lists, placed by the API or by hand.
 
-        Raises `BrokerError` when one of them was returned by `open_orders`
-        on this connection: ib_async then repeats the quantities it read
-        while the order was open, so the order must be read on a new
-        connection.
+        A broker raises `BrokerError` when it cannot vouch for an order's
+        quantities. The ib_async broker does so for a completed order that
+        its connection already knew as open, and for one without a permanent
+        id: ib_async then repeats what it read while the order was open, and
+        the order must be read on a new connection.
         """
         ...
 

@@ -184,6 +184,8 @@ class FakeGateway:
             'reqHistoricalData': [bar_row()],
         } | answers
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.kept: list[Trade] = list(answers.get('trades', []))
+        """The trades ib_async holds for the connection, as its `trades()` gives them."""
         self.connected = False
         self.RequestTimeout = 0.0
         self.RaiseRequestErrors = False
@@ -211,6 +213,7 @@ class FakeGateway:
         """Record the disconnection."""
         self._answer('disconnect')
         self.connected = False
+        self.kept.clear()
 
     def isConnected(self) -> bool:  # noqa: N802 - ib_async's name
         """Answer `isConnected` from the canned answers."""
@@ -236,13 +239,35 @@ class FakeGateway:
         """Answer `reqPositions` from the canned answers."""
         return self._answer('reqPositions')
 
+    def trades(self) -> list[Trade]:
+        """Return every trade the connection holds."""
+        return list(self.kept)
+
     def reqAllOpenOrders(self) -> Any:  # noqa: N802 - ib_async's name
-        """Answer `reqAllOpenOrders` from the canned answers."""
-        return self._answer('reqAllOpenOrders')
+        """Answer `reqAllOpenOrders`, keeping each trade as ib_async does on arrival."""
+        trades = self._answer('reqAllOpenOrders')
+        self.kept.extend(trade for trade in trades if trade not in self.kept)
+        return trades
 
     def reqCompletedOrders(self, **named: Any) -> Any:  # noqa: N802 - ib_async's name
-        """Answer `reqCompletedOrders` from the canned answers."""
-        return self._answer('reqCompletedOrders', **named)
+        """Answer `reqCompletedOrders` as ib_async 3.1 does.
+
+        For an order it already holds a trade of, by permanent id, ib_async
+        returns that trade with only its status brought up to date
+        (`wrapper.py`, `completedOrder`). Any other order gets a new trade,
+        which it keeps.
+        """
+        answer: list[Trade] = []
+        for trade in self._answer('reqCompletedOrders', **named):
+            held = next(
+                (k for k in self.kept if k.order.permId == trade.order.permId), None
+            )
+            if held is None:
+                self.kept.append(trade)
+            else:
+                held.orderStatus.status = trade.orderStatus.status
+            answer.append(trade if held is None else held)
+        return answer
 
     def reqExecutions(self, execution_filter: Any) -> Any:  # noqa: N802 - ib_async's name
         """Answer `reqExecutions` from the canned answers."""
@@ -640,26 +665,100 @@ def test_no_open_order_is_an_empty_answer():
 
 def test_an_order_read_as_open_cannot_be_read_as_completed_on_the_same_connection():
     """An order read as open cannot be read as completed on the same connection."""
-    # ib_async reuses the open order's record and would repeat its quantities.
-    broker, gateway = connected()
+    resting = open_trade()
+    broker, gateway = connected(reqAllOpenOrders=[resting])
     broker.open_orders()
 
     with pytest.raises(BrokerError, match='new connection'):
         broker.completed_orders()
 
+    # What ib_async handed over: the open order's own record, with a new status only.
+    assert gateway.kept == [resting]
+    assert (resting.orderStatus.status, resting.order.totalQuantity) == ('Filled', 3)
+    assert resting.order.filledQuantity is None
     broker.disconnect()
-    gateway.calls.clear()
     broker.connect()
     assert [order.filled_quantity for order in broker.completed_orders()] == [3]
 
 
-def test_other_completed_orders_are_read_after_the_open_ones():
-    """Other completed orders are read after the open ones."""
-    broker, _ = connected(reqCompletedOrders=[completed_trade(permId=900002)])
+def test_an_open_order_list_that_failed_still_marks_its_orders_as_known():
+    """An open order list that failed still marks its orders as known."""
+    # One row cannot be read, so open_orders raises; ib_async kept both trades.
+    broker, _ = connected(reqAllOpenOrders=[open_trade(), open_trade(account=OTHER)])
+    with pytest.raises(BrokerError, match='open order'):
+        broker.open_orders()
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+
+def test_an_open_order_request_that_timed_out_still_marks_its_orders_as_known():
+    """An open order request that timed out still marks its orders as known."""
+    # The rows arrived and ib_async kept them; the end of the list never came.
+    broker, _ = connected(trades=[open_trade()], reqAllOpenOrders=TimeoutError())
+    with pytest.raises(BrokerError, match='in time'):
+        broker.open_orders()
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+
+def test_an_order_ib_announced_unasked_cannot_be_read_as_completed():
+    """An order IB announced unasked cannot be read as completed."""
+    # No open-order request was made: the trade came in through an order event.
+    broker, _ = connected(trades=[open_trade()])
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+
+def test_a_completed_order_without_a_permanent_id_is_refused():
+    """A completed order without a permanent id is refused."""
+    broker, _ = connected(
+        reqAllOpenOrders=[], reqCompletedOrders=[completed_trade(permId=0)]
+    )
+
+    with pytest.raises(BrokerError, match='without a permanent id'):
+        broker.completed_orders()
+
+
+def test_completed_orders_can_be_read_again_and_after_other_open_ones():
+    """Completed orders can be read again and after other open ones."""
+    broker, gateway = connected(reqCompletedOrders=[completed_trade(permId=900002)])
     broker.open_orders()
 
     assert [order.perm_id for order in broker.completed_orders()] == [900002]
     assert [order.perm_id for order in broker.completed_orders()] == [900002]
+    assert [order.filled_quantity for order in broker.completed_orders()] == [3]
+    assert len(gateway.kept) == 2
+
+
+def test_a_completed_read_that_failed_is_not_trusted_the_next_time():
+    """A completed read that failed is not trusted the next time."""
+    # The first answer held a row the program cannot read. ib_async kept its
+    # trades, and nothing shows that they did not come from an open order.
+    broker, gateway = connected(
+        reqCompletedOrders=[completed_trade(permId=900002, action='SSHORT')]
+    )
+    with pytest.raises(BrokerError, match='completed order'):
+        broker.completed_orders()
+    gateway.answers['reqCompletedOrders'] = [completed_trade(permId=900002)]
+
+    with pytest.raises(BrokerError, match='new connection'):
+        broker.completed_orders()
+
+
+def test_client_id_zero_is_refused_before_connecting():
+    """Client id zero is refused before connecting."""
+    gateway = FakeGateway()
+    broker = IbBroker(
+        Connection('127.0.0.1', 4002, 0, ACCOUNT, 10, 30), gateway=cast('IB', gateway)
+    )
+
+    with pytest.raises(BrokerError, match='client id'):
+        broker.connect()
+
+    assert gateway.calls == []
 
 
 def test_the_fake_gateway_refuses_a_call_the_real_client_would_refuse():

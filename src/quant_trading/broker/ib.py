@@ -106,6 +106,11 @@ def _own(what: str, account: str, expected: str) -> None:
         raise BrokerError(message)
 
 
+def _perm_id(trade: Trade) -> int:
+    """Return the permanent id ib_async files a trade under; zero if IB gave none."""
+    return trade.order.permId or trade.orderStatus.permId
+
+
 def summary_from(values: Iterable[AccountValue], account: str) -> AccountSummary:
     """Build the account's figures from IB's account-summary rows."""
     rows = [value for value in values if value.account == account]
@@ -269,15 +274,19 @@ class IbBroker:
         self._connection = connection
         self._given = gateway
         self._ib: IB | None = None
-        self._seen_open: set[int] = set()
+        self._read_completed: set[int] = set()
 
     def connect(self) -> None:
         """Connect without fetching anything, then check the managed accounts."""
         if self._ib is not None:
             message = 'already connected to IB'
             raise BrokerError(message)
-        quiet_ib_logging()
         settings = self._connection
+        if settings.client_id == 0:
+            # ib_async asks IB to send client 0 every order placed by hand, unasked.
+            message = 'the client id must not be 0'
+            raise BrokerError(message)
+        quiet_ib_logging()
         ib = IB() if self._given is None else self._given
         ib.RequestTimeout = settings.request_seconds
         ib.RaiseRequestErrors = True
@@ -307,7 +316,7 @@ class IbBroker:
     def disconnect(self) -> None:
         """Close the connection; does nothing when there is none."""
         ib, self._ib = self._ib, None
-        self._seen_open = set()
+        self._read_completed = set()
         if ib is not None:
             ib.disconnect()
 
@@ -354,35 +363,46 @@ class IbBroker:
     def open_orders(self) -> list[BrokerOrder]:
         """Ask IB for the raw open-order list of every client."""
         trades = self._ask('the open orders', lambda ib: ib.reqAllOpenOrders())
-        orders = [
+        return [
             order_from(trade, self._connection.account, completed=False)
             for trade in trades
         ]
-        self._seen_open.update(order.perm_id for order in orders)
-        return orders
 
     def completed_orders(self) -> list[BrokerOrder]:
         """Ask IB for the completed orders it still lists, manual ones included.
 
         ib_async keeps one record per permanent id for the whole connection.
-        When an order it has seen open completes, it keeps that record and
-        copies only the final status onto it, so the quantities are those of
-        the open order (`wrapper.py`, `completedOrder`). Such an order is
-        refused here and has to be read on a new connection.
+        When an order it already holds a record of completes, it keeps that
+        record and copies only the final status onto it, so the quantities
+        are those of the open order (`wrapper.py`, `completedOrder`). It
+        holds a record as soon as IB mentions an open order: in the answer to
+        an open-order request, also one that then failed, and in an order
+        event IB sends unasked. So every order ib_async knows before the
+        request is refused in its answer, unless an earlier answer of this
+        same read returned it; a completed order does not change any more.
+        An order without a permanent id is refused too, because ib_async
+        files all of those under one record.
         """
-        trades = self._ask(
-            'the completed orders', lambda ib: ib.reqCompletedOrders(apiOnly=False)
-        )
+
+        def request(ib: IB) -> tuple[set[int], list[Trade]]:
+            known = {_perm_id(trade) for trade in ib.trades()}
+            return known, ib.reqCompletedOrders(apiOnly=False)
+
+        known, trades = self._ask('the completed orders', request)
+        stale = known - self._read_completed
+        perm_ids = {_perm_id(trade) for trade in trades}
+        if 0 in perm_ids or perm_ids & stale:
+            message = (
+                'IB lists a completed order that this connection already knew as '
+                'open, or one without a permanent id; its quantities can only '
+                'be read on a new connection'
+            )
+            raise BrokerError(message)
         orders = [
             order_from(trade, self._connection.account, completed=True)
             for trade in trades
         ]
-        if any(order.perm_id in self._seen_open for order in orders):
-            message = (
-                'an order this connection read as open is now completed; its '
-                'quantities can only be read on a new connection'
-            )
-            raise BrokerError(message)
+        self._read_completed |= perm_ids
         return orders
 
     def executions(self) -> list[BrokerExecution]:
