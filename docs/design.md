@@ -379,7 +379,7 @@ Decided later:
 
 ## 9. Tests on the owner's account
 
-These need a brokerage login, so the owner runs them.
+These need a brokerage login, which only the owner does. On the paper account the agent runs them once the owner has logged in (owner, 2026-12-12); anything on the live account the owner runs.
 
 | Test | Affects | Before |
 |---|---|---|
@@ -405,7 +405,7 @@ These need a brokerage login, so the owner runs them.
 
 This is the design for `tests/paper_tests/`, written before they are built. The owner decided on 2026-12-11 that these scripts live in the repository and write their output to a git-ignored directory; AGENTS.md adds that they are never run in CI, carry no account information and read ids and keys only from the environment or git-ignored local configuration. The rest below is not confirmed by the owner. It was reviewed once before being written down (c, design review of 2026-12-11).
 
-- **Who runs them.** The owner, logged in to the paper account's IB Gateway. The agent never connects.
+- **Who runs them.** The owner logs IB Gateway in to the paper account; the agent never types the password. The agent then runs the commands, order stages included, and answers an order stage's question only when it is the expected one (owner, 2026-12-12). The owner said this after first deciding to run them personally (2026-12-11).
 - **Scripts, not pytest tests (owner, 2026-12-11).** Each paper test is a command, `python -m tests.paper_tests.<name> <stage>`, that runs one named stage and exits. pytest never collects them, so CI cannot run them and no switch has to stay unset; they are still under the quality gate. A test that passes by leaving an order resting, and procedures that need the owner between steps, fit a command better than a test function.
 - **Connection.** Host, port, client id and account id come from `QT_IB_HOST`, `QT_IB_PORT`, `QT_IB_CLIENT_ID` and `QT_IB_ACCOUNT`; the Flex token and query id from `QT_FLEX_TOKEN` and `QT_FLEX_QUERY_ID`. They are read from the environment or a git-ignored `.env`, never from the command line, which the shell would remember. Nothing has a default except the host. A script refuses to run when `CI` is set.
 - **Paper only.** Before any other request a script checks all of the following, and stops on the first that fails:

@@ -35,7 +35,7 @@ src/quant_trading/
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
-├── paper_tests/        # commands the owner runs against the paper account
+├── paper_tests/        # commands run against the paper account
 └── repo_tests/         # checks of the repository itself
 ```
 
@@ -50,9 +50,10 @@ GitHub Actions runs the gate and the tests on every pull request
 
 ## Paper tests
 
-These are commands the owner runs with IB Gateway logged in to the **paper** account
-(design section 9.1). pytest and CI never run them, and none of the three below sends
-an order. Before running them:
+These are commands run against the **paper** account (design section 9.1). The owner
+logs IB Gateway in; the owner or the agent then runs them, and the steps below are
+written for whoever does. pytest and CI never run them, and none of the three below
+sends an order. Before running them:
 
 1. In IB Gateway's API settings, turn on **Read-Only API**. That setting, not these
    commands, is what refuses an order.
