@@ -38,6 +38,7 @@ FIELDS = frozenset(
         'account_type',
         'currency',
         'figures_read',
+        'settled_cash_reported',
         'positions',
         'open_orders',
         'open_orders_without_filled_quantity',
@@ -84,6 +85,7 @@ def observe(broker: Broker, contract_id: int) -> dict[str, Fact]:
             'account_type': figures.account_type,
             'currency': figures.currency,
             'figures_read': True,
+            'settled_cash_reported': figures.settled_cash is not None,
         }
 
     def open_orders() -> dict[str, Fact]:

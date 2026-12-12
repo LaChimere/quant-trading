@@ -173,7 +173,9 @@ def _summary(kept: dict[str, Any]) -> AccountSummary:
         currency=_text(kept, 'currency'),
         net_liquidation=_decimal(kept, 'net_liquidation'),
         total_cash=_decimal(kept, 'total_cash'),
-        settled_cash=_decimal(kept, 'settled_cash'),
+        settled_cash=(
+            None if kept['settled_cash'] is None else _decimal(kept, 'settled_cash')
+        ),
     )
 
 

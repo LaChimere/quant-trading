@@ -53,16 +53,17 @@ class AccountSummary:
     The net value is taken as IB's `NetLiquidation` and the cash as its
     `TotalCashValue`. That is a recommended default the owner has not
     confirmed (design section 4.8, reading 9), kept in the two properties
-    below so that it changes in one place.
+    below so that it changes in one place. Nothing uses the settled cash yet.
     """
 
     account_type: str | None
     """IB's account type, such as INDIVIDUAL; None if IB reports none."""
     currency: str
-    """The one currency all three figures are in."""
+    """The one currency every figure is in."""
     net_liquidation: Decimal
     total_cash: Decimal
-    settled_cash: Decimal
+    settled_cash: Decimal | None
+    """None when IB sends no such row, as for the paper account of 2026-12-12."""
 
     @property
     def net_value(self) -> Decimal:

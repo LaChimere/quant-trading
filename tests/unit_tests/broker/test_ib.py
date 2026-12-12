@@ -463,6 +463,60 @@ def test_the_summary_ignores_rows_of_another_account():
     assert summary_from(rows, ACCOUNT).net_liquidation == Decimal('100500.25')
 
 
+def test_a_summary_without_settled_cash_is_read():
+    """A summary without settled cash is read."""
+    # The paper account of 2026-12-12 sent 21 tags, and SettledCash was not one.
+    rows = [row for row in SUMMARY if row.tag != 'SettledCash']
+
+    summary = summary_from(rows, ACCOUNT)
+
+    assert summary.settled_cash is None
+    assert (summary.net_value, summary.cash, summary.currency) == (
+        Decimal('100500.25'),
+        Decimal('50250.75'),
+        'USD',
+    )
+
+
+@pytest.mark.parametrize(
+    'extra',
+    [
+        [value('SettledCash', '1')],
+        [value('SettledCash', '1', 'EUR')],
+    ],
+)
+def test_settled_cash_that_is_there_twice_is_refused(extra: list[Any]):
+    """Settled cash that is there twice is refused."""
+    with pytest.raises(BrokerError, match='SettledCash'):
+        summary_from([*SUMMARY, *extra], ACCOUNT)
+
+
+@pytest.mark.parametrize('text', ['', 'NaN', 'Infinity', 'soon'])
+def test_settled_cash_that_is_no_number_is_refused(text: str):
+    """Settled cash that is no number is refused."""
+    rows = [row for row in SUMMARY if row.tag != 'SettledCash']
+
+    with pytest.raises(BrokerError, match='SettledCash'):
+        summary_from([*rows, value('SettledCash', text)], ACCOUNT)
+
+
+def test_settled_cash_in_another_currency_is_refused():
+    """Settled cash in another currency is refused."""
+    rows = [row for row in SUMMARY if row.tag != 'SettledCash']
+
+    with pytest.raises(BrokerError, match='currency'):
+        summary_from([*rows, value('SettledCash', '1', 'EUR')], ACCOUNT)
+
+
+@pytest.mark.parametrize('tag', ['NetLiquidation', 'TotalCashValue'])
+def test_the_net_value_and_the_cash_are_still_required(tag: str):
+    """The net value and the cash are still required."""
+    rows = [row for row in SUMMARY if row.tag != tag]
+
+    with pytest.raises(BrokerError, match=tag):
+        summary_from(rows, ACCOUNT)
+
+
 def test_an_account_type_is_optional():
     """An account type is optional."""
     assert summary_from(SUMMARY[1:], ACCOUNT).account_type is None

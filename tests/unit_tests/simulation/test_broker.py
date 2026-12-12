@@ -142,6 +142,17 @@ def test_every_read_returns_what_the_state_holds(tmp_path: Path):
     assert len(hours.trading.spans) == 1
 
 
+def test_a_summary_without_settled_cash_reads_back(tmp_path: Path):
+    """A summary without settled cash reads back."""
+    state = full_state()
+    state.summary = dataclasses.replace(SUMMARY, settled_cash=None)
+
+    broker = connected(tmp_path / 'ib.json', state)
+
+    assert broker.account_summary().settled_cash is None
+    assert load(tmp_path / 'ib.json') == state
+
+
 def test_a_change_to_the_file_shows_in_the_next_read(tmp_path: Path):
     """A change to the file shows in the next read."""
     path = tmp_path / 'ib.json'

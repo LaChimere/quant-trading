@@ -106,13 +106,23 @@ def _own(what: str, account: str, expected: str) -> None:
         raise BrokerError(message)
 
 
+_OPTIONAL_FIGURES = frozenset({AccountFigure.SETTLED_CASH})
+
+
 def summary_from(values: Iterable[AccountValue], account: str) -> AccountSummary:
-    """Build the account's figures from IB's account-summary rows."""
+    """Build the account's figures from IB's account-summary rows.
+
+    The net value and the cash must each be there once. IB may leave the
+    settled cash out, as it did for a paper account; when it sends a row
+    for it, that row must be usable like the others.
+    """
     rows = [value for value in values if value.account == account]
     figures: dict[AccountFigure, Decimal] = {}
     currencies: set[str] = set()
     for figure in AccountFigure:
         found = [row for row in rows if row.tag == figure.value]
+        if not found and figure in _OPTIONAL_FIGURES:
+            continue
         amount = found[0].decimalValue if len(found) == 1 else None
         if amount is None or not amount.is_finite():
             message = f'IB reports no single usable {figure.value} for the account'
@@ -128,7 +138,7 @@ def summary_from(values: Iterable[AccountValue], account: str) -> AccountSummary
         currency=currencies.pop(),
         net_liquidation=figures[AccountFigure.NET_LIQUIDATION],
         total_cash=figures[AccountFigure.TOTAL_CASH],
-        settled_cash=figures[AccountFigure.SETTLED_CASH],
+        settled_cash=figures.get(AccountFigure.SETTLED_CASH),
     )
 
 

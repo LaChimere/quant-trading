@@ -65,6 +65,7 @@ def test_counts_what_every_read_returns_and_reports_no_record(tmp_path: Path):
         'account_type': 'INDIVIDUAL',
         'currency': 'USD',
         'figures_read': True,
+        'settled_cash_reported': True,
         'positions': 1,
         'open_orders': 1,
         'open_orders_without_filled_quantity': 1,
@@ -143,3 +144,16 @@ def test_a_failed_account_summary_ends_the_command_before_any_other_read(
         reads.observe(broker, reads.SPY)
 
     assert asked == []
+
+
+def test_says_when_ib_reports_no_settled_cash(tmp_path: Path):
+    """Says when IB reports no settled cash."""
+    simulated = state()
+    simulated.summary = AccountSummary(
+        'INDIVIDUAL', 'USD', Decimal(1000), Decimal(900), None
+    )
+
+    facts = observed(tmp_path / 'ib.json', simulated)
+
+    assert facts['settled_cash_reported'] is False
+    assert facts['failed_reads'] == ''
