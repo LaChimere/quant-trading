@@ -1,0 +1,755 @@
+"""One rebalance: steps a to g of design sections 4, 4.2, 4.3 and 4.7.
+
+The run takes what earlier runs left to a settled state, finds the rebalance,
+checks and stores the prices, plans the orders, asks the owner, recomputes
+and sends. It reaches the outside only through the ports it is handed.
+"""
+
+import subprocess
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC
+from decimal import Decimal
+from typing import Protocol
+lazy from datetime import date, datetime
+lazy from pathlib import Path
+
+lazy import polars as pl
+
+from quant_trading.broker.hours import HoursError
+from quant_trading.broker.port import BrokerError
+from quant_trading.common.records import Target
+from quant_trading.data.checks import (
+    CheckOutcome,
+    Download,
+    Evidence,
+    Verdict,
+    check_download,
+)
+from quant_trading.data.snapshots import (
+    Series,
+    closes,
+    frame,
+    read_snapshot,
+    snapshots,
+    write_snapshot,
+)
+from quant_trading.ledger.store import (
+    Confirmation,
+    LedgerError,
+    NewBatch,
+    NewOrder,
+    OrderTerms,
+    OrderType,
+    OrderUpdate,
+    SnapshotUse,
+    TimeInForce,
+    batch_id,
+)
+from quant_trading.orders.planning import PlanningStopError, Side, plan_orders
+from quant_trading.orders.states import BatchState, OrderState, Source
+from quant_trading.run.lock import RunLockLostError
+from quant_trading.run.report import (
+    Account,
+    BatchReport,
+    append_section,
+    batch_report,
+    eastern,
+    run_report,
+    write_report,
+)
+from quant_trading.run.schedule import (
+    Frequency,
+    current_rebalance,
+    exchange_sessions,
+)
+from quant_trading.run.settle import settle
+from quant_trading.strategy.signals import moving_average_signal
+from quant_trading.strategy.targets import (
+    Weight,
+    net_targets,
+    sizing_capital,
+    target_shares,
+)
+from quant_trading.submit.port import NodeStart, Outcome, SubmitResult, SubmitterError
+lazy from quant_trading.broker.port import Broker, BrokerOrder
+lazy from quant_trading.data.snapshots import Bar
+lazy from quant_trading.ledger.store import Ledger, OrderRecord
+lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
+lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.lock import RunLock
+lazy from quant_trading.run.ports import Clock, YahooSource
+lazy from quant_trading.run.schedule import RebalanceWindow
+lazy from quant_trading.run.settle import Settled
+lazy from quant_trading.strategy.signals import MovingAverageSignal
+lazy from quant_trading.submit.port import Submitter
+
+MANUAL_STRATEGY = 'manual'
+"""The strategy id of a target the owner set by hand (O7)."""
+_SENT_STATES = frozenset({BatchState.SENT, BatchState.CLOSED})
+_STAMP = '%Y%m%dT%H%M%SZ'
+
+
+class Console(Protocol):
+    """How the run talks to the owner: lines out, answers in."""
+
+    def say(self, line: str) -> None:
+        """Show one line."""
+        ...
+
+    def ask(self, question: str) -> str:
+        """Show a question and return the answer; empty at the end of input."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Ports:
+    """The four ports of a run (design section 4.7)."""
+
+    broker: Broker
+    submitter: Submitter
+    yahoo: YahooSource
+    clock: Clock
+
+
+@dataclass(frozen=True, slots=True)
+class Ending:
+    """How a run ended: its exit status and the one line it shows."""
+
+    status: int
+    line: str
+
+
+@dataclass(frozen=True, slots=True)
+class Context:
+    """What every step of one run shares."""
+
+    config: Config
+    ports: Ports
+    ledger: Ledger
+    lock: RunLock
+    console: Console
+
+    @property
+    def account(self) -> str:
+        """Return the account the run is bound to."""
+        return self.config.account
+
+    def now(self) -> datetime:
+        """Return the time, in UTC."""
+        moment = self.ports.clock.now()
+        if moment.utcoffset() is None:
+            message = 'the clock gave a time without a time zone'
+            raise ValueError(message)
+        return moment.astimezone(UTC)
+
+
+class RunStopError(ValueError):
+    """The run stops here; the message says why, for the one line it shows."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Downloaded:
+    """One instrument's download, checked and not yet stored."""
+
+    contract_id: int
+    bars: dict[Series, list[Bar]]
+    download: Download
+    at: datetime
+    outcome: CheckOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    """A stored batch with what steps e to g need of it."""
+
+    batch_id: str
+    window: RebalanceWindow
+    plan: OrderPlan
+    report: Path
+    manual: bool
+
+
+def _say_settled(console: Console, settled: Settled) -> None:
+    """Show what step a did, one line per fact."""
+    for batch in settled.stopped_batches:
+        console.say(f'stopped batch {batch}: its run ended before sending')
+    for batch in settled.closed_batches:
+        console.say(f'closed batch {batch}')
+    for line in settled.needs_owner:
+        console.say(f'needs the owner: {line}')
+    for line in settled.unfinished:
+        console.say(f'unfinished: {line}')
+    for line in settled.differences:
+        console.say(f'open difference: {line}')
+
+
+def _settled_ending(settled: Settled) -> Ending | None:
+    """Return how a run ends on what step a left, or None when the account is free."""
+    if settled.needs_owner:
+        return Ending(1, 'stopped: an order needs an owner resolution')
+    if settled.unfinished:
+        return Ending(
+            1,
+            "stopped: an order is not final yet; it rests at IB or waits for IB's record",
+        )
+    if settled.differences:
+        return Ending(1, 'stopped: a reconciliation difference is open')
+    return None
+
+
+def settle_only(context: Context) -> Ending:
+    """Run step a alone: the `settle` command."""
+    context.ports.broker.connect()
+    try:
+        settled = settle(
+            context.ledger, context.account, context.ports.broker, context.now()
+        )
+    finally:
+        context.ports.broker.disconnect()
+    _say_settled(context.console, settled)
+    return _settled_ending(settled) or Ending(0, 'settled: nothing is left open')
+
+
+def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Ending:
+    """Return the rebalance to prepare, or how the run ends without one."""
+    config = context.config
+    frequency = Frequency.DAILY if manual else config.strategy.frequency
+    window = current_rebalance(
+        context.now(), frequency=frequency, cutoff_lead=config.timing.cutoff_lead
+    )
+    day = window.evaluation.day
+    if window.cutoff_passed:
+        return Ending(
+            0,
+            f'settled: the cutoff of {eastern(window.cutoff)} for the evaluation '
+            f'day {day} has passed, so no batch is prepared',
+        )
+    sent = [
+        batch.batch_id
+        for batch in context.ledger.batches_on(context.account, day)
+        if batch.state in _SENT_STATES
+    ]
+    if sent:
+        return Ending(
+            0,
+            f'settled: batch {sent[-1]} was already sent for the evaluation day {day}',
+        )
+    return window
+
+
+def _download_one(
+    context: Context, contract_id: int, evaluation_day: date
+) -> _Downloaded:
+    """Download both series of one instrument and check them."""
+    config, broker = context.config, context.ports.broker
+    bars = {
+        series: broker.daily_bars(contract_id, series, years=config.history_years)
+        for series in (Series.TRADES, Series.ADJUSTED_LAST)
+    }
+    at = context.now()
+    if not all(bars.values()):
+        message = f'IB returned an empty series for instrument {contract_id}'
+        raise RunStopError(message)
+    new = Download(frame(bars[Series.TRADES]), frame(bars[Series.ADJUSTED_LAST]))
+    stored = {
+        series: snapshots(config.paths.snapshots, contract_id, series)
+        for series in bars
+    }
+    previous = None
+    if all(stored.values()):
+        previous = Download(
+            read_snapshot(stored[Series.TRADES][-1].path),
+            read_snapshot(stored[Series.ADJUSTED_LAST][-1].path),
+        )
+    first = min(series_bars[0].day for series_bars in bars.values())
+    sessions = (
+        [session.day for session in exchange_sessions(first, evaluation_day)]
+        if first <= evaluation_day
+        else []
+    )
+    yahoo = context.ports.yahoo.history(
+        config.instrument(contract_id).yahoo_symbol, first, evaluation_day
+    )
+    outcome = check_download(
+        Evidence(new, previous, yahoo, sessions, evaluation_day), config.check_limits
+    )
+    return _Downloaded(contract_id, bars, new, at, outcome)
+
+
+def _confirm(context: Context, downloads: list[_Downloaded]) -> list[str]:
+    """Ask the owner each question of the data checks; a no stops the run."""
+    confirmed: list[str] = []
+    for downloaded in downloads:
+        for finding in downloaded.outcome.needs_owner:
+            question = f'contract {downloaded.contract_id}: {finding.message}'
+            answer = context.console.ask(f'{question}. Type yes to confirm: ')
+            agreed = answer.strip() == 'yes'
+            context.ledger.record_confirmation(
+                Confirmation(
+                    context.account,
+                    context.now(),
+                    finding.rule,
+                    finding.series,
+                    finding.day,
+                    question,
+                    agreed,
+                )
+            )
+            if not agreed:
+                message = 'a question of the data checks was not confirmed'
+                raise RunStopError(message)
+            confirmed.append(question)
+    return confirmed
+
+
+def _check_and_store(
+    context: Context, evaluation_day: date
+) -> tuple[list[_Downloaded], list[SnapshotUse], list[str]]:
+    """Step b: download, check, ask, and only then store the snapshots."""
+    config = context.config
+    downloads = [
+        _download_one(context, instrument.contract_id, evaluation_day)
+        for instrument in config.instruments
+    ]
+    if any(item.outcome.verdict is Verdict.STOP for item in downloads):
+        path = config.paths.reports / f'run-{context.now().strftime(_STAMP)}.md'
+        checks = {item.contract_id: item.outcome for item in downloads}
+        write_report(path, run_report(evaluation_day, checks))
+        message = f'a data check failed; the findings are in {path}'
+        raise RunStopError(message)
+    confirmed = _confirm(context, downloads)
+    used = [
+        SnapshotUse(
+            item.contract_id,
+            series,
+            write_snapshot(
+                config.paths.snapshots,
+                contract_id=item.contract_id,
+                series=series,
+                bars=bars,
+                downloaded_at=item.at,
+            ).name,
+        )
+        for item in downloads
+        for series, bars in item.bars.items()
+    ]
+    return downloads, used, confirmed
+
+
+def _last_close(series: pl.DataFrame) -> Decimal:
+    """Return the latest close of a series."""
+    return closes(series)[-1][1]
+
+
+def _working(orders: list[BrokerOrder]) -> tuple[dict[int, int], dict[int, int]]:
+    """Return the shares still working at IB, buys and sells, per contract id."""
+    buys: Counter[int] = Counter()
+    sells: Counter[int] = Counter()
+    for order in orders:
+        remaining = order.quantity - (order.filled_quantity or 0)
+        if remaining > 0:
+            (buys if order.side is Side.BUY else sells)[order.contract_id] += remaining
+    return dict(buys), dict(sells)
+
+
+@dataclass(frozen=True, slots=True)
+class _AccountRead:
+    """One reading of the account: step c's, or step f's second one."""
+
+    account: Account
+    working_buys: dict[int, int]
+    working_sells: dict[int, int]
+
+
+def _read_account(broker: Broker) -> _AccountRead:
+    """Read positions, open orders, cash and net value."""
+    positions = broker.positions()
+    buys, sells = _working(broker.open_orders())
+    summary = broker.account_summary()
+    account = Account(positions, summary.cash, summary.net_value, summary.currency)
+    return _AccountRead(account, buys, sells)
+
+
+def _plan(
+    context: Context, read: _AccountRead, targets: list[Target], *, manual: bool
+) -> OrderPlan:
+    """Apply the order formula and the pre-trade checks to one reading."""
+    return plan_orders(
+        targets=net_targets(targets),
+        positions=read.account.positions,
+        working_buys=read.working_buys,
+        working_sells=read.working_sells,
+        prices={target.contract_id: target.price for target in targets},
+        cash=read.account.cash,
+        limits=context.config.limits,
+        manual=manual,
+    )
+
+
+def _targets(
+    context: Context,
+    prices: dict[int, Decimal],
+    capital: Decimal,
+    signal: MovingAverageSignal,
+    manual: dict[int, int] | None,
+) -> list[Target]:
+    """Return each strategy's target, or the owner's in its place (O7)."""
+    config = context.config
+    if manual is not None:
+        return [
+            Target(MANUAL_STRATEGY, contract_id, shares, prices[contract_id])
+            for contract_id, shares in sorted(manual.items())
+        ]
+    strategy = config.strategy
+    weight = Weight(
+        strategy.strategy_id, strategy.contract_id, Decimal(1 if signal.above else 0)
+    )
+    return target_shares(
+        [weight],
+        prices,
+        capital=capital,
+        cash_buffer_rate=config.limits.cash_buffer_rate,
+    )
+
+
+def _terms(config: Config) -> OrderTerms:
+    """Return the order terms the strategy's configuration names."""
+    return OrderTerms(
+        OrderType(config.strategy.order_type),
+        TimeInForce(config.strategy.time_in_force),
+    )
+
+
+def _prepare(
+    context: Context, window: RebalanceWindow, manual: dict[int, int] | None
+) -> _Prepared:
+    """Run steps b to d: store the batch as prepared and write its report."""
+    config, ledger = context.config, context.ledger
+    day = window.evaluation.day
+    downloads, used, confirmed = _check_and_store(context, day)
+    by_contract = {item.contract_id: item for item in downloads}
+    prices = {
+        contract_id: _last_close(item.download.trades)
+        for contract_id, item in by_contract.items()
+    }
+    signal = moving_average_signal(
+        closes(by_contract[config.strategy.contract_id].download.adjusted),
+        evaluation_day=day,
+        window=config.strategy.window,
+    )
+    read = _read_account(context.ports.broker)
+    account = read.account
+    capital = sizing_capital(
+        configured_cap=config.capital_cap, net_value=account.net_value
+    )
+    targets = _targets(context, prices, capital, signal, manual)
+    plan = _plan(context, read, targets, manual=manual is not None)
+    new_id = batch_id(config.label, day, ledger.next_batch_number(context.account, day))
+    terms = _terms(config)
+    orders = tuple(
+        NewOrder(f'{new_id}-{number}', planned.order, terms)
+        for number, planned in enumerate(plan.orders, start=1)
+    )
+    ledger.create_batch(
+        NewBatch(
+            batch_id=new_id,
+            account=context.account,
+            manual=manual is not None,
+            evaluation_day=day,
+            fill_session=window.fill.day,
+            cutoff=window.cutoff,
+            capital=capital,
+            config_version=config.version,
+            config_hash=config.file_hash,
+            snapshots=tuple(used),
+            targets=tuple(targets),
+            orders=orders,
+            note='manual target' if manual is not None else '',
+        ),
+        at=context.now(),
+    )
+    path = config.paths.reports / f'{new_id}.md'
+    write_report(
+        path,
+        batch_report(
+            BatchReport(
+                batch_id=new_id,
+                mode=config.mode,
+                manual=manual is not None,
+                window=window,
+                account=account,
+                signal=signal,
+                capital=capital,
+                targets=targets,
+                plan=plan,
+                client_order_ids=[order.client_order_id for order in orders],
+                checks={item.contract_id: item.outcome for item in downloads},
+                confirmed=confirmed,
+                config_version=config.version,
+                config_hash=config.file_hash,
+            )
+        ),
+    )
+    return _Prepared(new_id, window, plan, path, manual is not None)
+
+
+def _approve(context: Context, prepared: _Prepared) -> bool:
+    """Step e: ask the owner and record the decision with its time."""
+    console, name = context.console, prepared.batch_id
+    console.say(f'the report of batch {name} is at {prepared.report}')
+    answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')
+    approved = answer.strip() == name
+    now = context.now()
+    state = BatchState.APPROVED if approved else BatchState.REJECTED
+    context.ledger.set_batch_state(name, state, at=now)
+    append_section(prepared.report, 'Decision', [f'{state} at {eastern(now)}'])
+    return approved
+
+
+def _key(planned: PlannedOrder) -> tuple[int, Side, int]:
+    """Return what the recompute compares of an order."""
+    return planned.order.contract_id, planned.order.side, planned.order.quantity
+
+
+def _recompute(context: Context, prepared: _Prepared) -> OrderPlan:
+    """Step f: plan again from the stored targets and refuse any difference."""
+    ledger, name = context.ledger, prepared.batch_id
+    read = _read_account(context.ports.broker)
+    plan = _plan(context, read, ledger.targets(name), manual=prepared.manual)
+    terms = _terms(context.config)
+    stored = [
+        (record.order.contract_id, record.order.side, record.order.quantity)
+        for record in ledger.orders(name)
+    ]
+    if stored != [_key(planned) for planned in plan.orders] or any(
+        record.terms != terms for record in ledger.orders(name)
+    ):
+        message = 'the orders recomputed before sending differ from the approved ones'
+        raise RunStopError(message)
+    if sorted(map(_key, plan.blocked)) != sorted(map(_key, prepared.plan.blocked)):
+        message = 'the blocked orders recomputed before sending differ from the report'
+        raise RunStopError(message)
+    fill = prepared.window.fill
+    for contract_id in sorted({planned.order.contract_id for planned in plan.orders}):
+        hours = context.ports.broker.trading_hours(contract_id)
+        mismatch = hours.session_mismatch(fill.day, fill.opens, fill.closes)
+        if mismatch is not None:
+            message = (
+                f'the fill session disagrees with IB for {contract_id}: {mismatch}'
+            )
+            raise RunStopError(message)
+    context.lock.confirm()
+    return plan
+
+
+def _node_start(context: Context, prepared: _Prepared, plan: OrderPlan) -> NodeStart:
+    """Return what the submitter is started with for this batch."""
+    config, ledger = context.config, context.ledger
+    account = context.account
+    exits = [planned.value for planned in plan.orders if planned.full_exit]
+    return NodeStart(
+        batch_id=prepared.batch_id,
+        cutoff=prepared.window.cutoff,
+        prices={planned.order.contract_id: planned.price for planned in plan.orders},
+        max_notional_per_order=max([config.limits.per_order_cap, *exits]),
+        kill_switch_is_set=lambda: ledger.kill_switch_is_set(account),
+        acknowledgment_timeout=config.timing.acknowledgment_timeout,
+    )
+
+
+_RECORDED_AS = {
+    Outcome.ACKNOWLEDGED: OrderState.SUBMITTED,
+    Outcome.DENIED: OrderState.DENIED,
+    Outcome.UNKNOWN: OrderState.SUBMIT_UNKNOWN,
+}
+
+
+def _record(context: Context, client_order_id: str, result: SubmitResult) -> None:
+    """Write one submit's outcome to the ledger as it arrives.
+
+    An order that was not sent stays planned (section 4.3). An outcome this
+    code does not know is recorded as `submit_unknown`, like the port's own
+    unknown: the order may be at IB.
+    """
+    if result.outcome is Outcome.NOT_SENT:
+        return
+    state = _RECORDED_AS.get(result.outcome, OrderState.SUBMIT_UNKNOWN)
+    update = OrderUpdate(
+        state, 0, Source.SUBMITTING_RUN, note=result.note, ids=result.ids
+    )
+    context.ledger.set_order_state(client_order_id, update, at=context.now())
+
+
+def _submit_one(context: Context, record: OrderRecord) -> Outcome:
+    """Send one order and write its outcome to the ledger.
+
+    Whatever goes wrong between handing the order over and recording the
+    answer, the order may be at IB, so it is recorded as `submit_unknown`
+    and recovery settles it. That holds for every error a submitter raises,
+    its `SubmitterError` and the port's `ValueError` for an order it will
+    not take included: the run cannot tell from the error whether the order
+    left.
+    """
+    try:
+        result = context.ports.submitter.submit(record)
+        _record(context, record.client_order_id, result)
+    except Exception as error:  # noqa: BLE001 - any failure here leaves the order's fate unknown
+        note = f'the submit failed: {type(error).__name__}'
+        unknown = SubmitResult(Outcome.UNKNOWN, None, note)
+        _record(context, record.client_order_id, unknown)
+        return Outcome.UNKNOWN
+    return result.outcome
+
+
+def _send(context: Context, prepared: _Prepared) -> Ending:
+    """Send the planned orders, sells first, until one is not acknowledged.
+
+    The run asks the cutoff and the kill switch before each order and ends
+    with what it found. The submitter asks both again, with the same clock,
+    right before the order leaves, and answers `not_sent`.
+    """
+    ledger = context.ledger
+    name = prepared.batch_id
+    cutoff = ledger.batch(name).cutoff
+    records = ledger.orders(name)
+    sent = 0
+    for record in records:
+        if context.now() >= cutoff:
+            return Ending(
+                1, f'stopped: the cutoff passed after {sent} orders of {name}'
+            )
+        if ledger.kill_switch_is_set(context.account):
+            return Ending(1, f'stopped: the kill switch was set after {sent} orders')
+        outcome = _submit_one(context, record)
+        if outcome is not Outcome.ACKNOWLEDGED:
+            return Ending(
+                1,
+                f'stopped: order {record.client_order_id} was {outcome}; '
+                f'{sent} of {len(records)} orders were acknowledged',
+            )
+        sent += 1
+    return Ending(0, f'sent: batch {name}, {sent} orders acknowledged')
+
+
+def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
+    """Step g: start the submitter, mark the orders planned, send, stop."""
+    ledger, submitter = context.ledger, context.ports.submitter
+    name, timing = prepared.batch_id, context.config.timing
+    # Every step uses one client id, one connection at a time (section 4.5).
+    context.ports.broker.disconnect()
+    try:
+        _start(submitter, _node_start(context, prepared, plan))
+        now = context.now()
+        if now >= prepared.window.cutoff - timing.send_margin:
+            ledger.set_batch_state(
+                name, BatchState.SKIPPED, at=now, note='the cutoff was too near'
+            )
+            ending = Ending(
+                1, f'skipped: batch {name} was not sent before its cutoff (O6)'
+            )
+        else:
+            ledger.plan_orders(name, at=now)
+            ending = _send(context, prepared)
+    except BaseException:
+        _stop_quietly(submitter)
+        raise
+    # What was sent stays sent: a submitter that fails to stop changes no status.
+    failure = _stop_quietly(submitter)
+    if failure:
+        return Ending(ending.status, f'{ending.line}; {failure}')
+    return ending
+
+
+def _start(submitter: Submitter, start: NodeStart) -> None:
+    """Start the submitter; a start it refuses stops the batch like one that fails."""
+    try:
+        submitter.start(start)
+    except ValueError as error:
+        message = f'the submitter refused the batch: {error}'
+        raise RunStopError(message) from error
+
+
+def _stop_quietly(submitter: Submitter) -> str:
+    """Stop the submitter and return what went wrong, if anything did."""
+    try:
+        submitter.stop()
+    except Exception as error:  # noqa: BLE001 - a failed stop must not hide how the sending ended
+        return f'the submitter did not stop cleanly ({type(error).__name__})'
+    return ''
+
+
+def _stop_batch(context: Context, prepared: _Prepared, reason: str) -> Ending:
+    """Stop a batch whose orders were not planned, and say why."""
+    ledger, name = context.ledger, prepared.batch_id
+    if ledger.batch(name).state in {BatchState.PREPARED, BatchState.APPROVED}:
+        ledger.set_batch_state(name, BatchState.STOPPED, at=context.now(), note=reason)
+        append_section(prepared.report, 'Stopped', [reason])
+        return Ending(1, f'stopped: batch {name}: {reason}')
+    return Ending(1, f'stopped: batch {name} is {ledger.batch(name).state}: {reason}')
+
+
+_STOPS = (
+    RunStopError,
+    BrokerError,
+    HoursError,
+    LedgerError,
+    PlanningStopError,
+    RunLockLostError,
+    SubmitterError,
+    subprocess.TimeoutExpired,
+)
+
+
+def _decide_and_send(context: Context, prepared: _Prepared) -> Ending:
+    """Run steps e to g for a batch that has orders."""
+    name = prepared.batch_id
+    try:
+        if not _approve(context, prepared):
+            return Ending(1, f'rejected: batch {name}')
+        plan = _recompute(context, prepared)
+        return _submit(context, prepared, plan)
+    except subprocess.TimeoutExpired:
+        return _stop_batch(context, prepared, 'a check did not answer in time')
+    except _STOPS as error:
+        return _stop_batch(context, prepared, str(error))
+    except KeyboardInterrupt:
+        return _stop_batch(context, prepared, 'the run was interrupted')
+
+
+def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
+    """Run steps a to g over an open connection."""
+    ledger = context.ledger
+    settled = settle(ledger, context.account, context.ports.broker, context.now())
+    _say_settled(context.console, settled)
+    ending = _settled_ending(settled)
+    if ending is not None:
+        return ending
+    if ledger.kill_switch_is_set(context.account):
+        return Ending(1, 'stopped: the kill switch is set')
+    window = _find_rebalance(context, manual=manual is not None)
+    if isinstance(window, Ending):
+        return window
+    prepared = _prepare(context, window, manual)
+    if ledger.batch(prepared.batch_id).state is BatchState.NO_ORDERS:
+        return Ending(
+            0,
+            f'nothing to do: batch {prepared.batch_id} has no order to send; '
+            f'its report is at {prepared.report}',
+        )
+    return _decide_and_send(context, prepared)
+
+
+def rebalance(context: Context, manual: dict[int, int] | None = None) -> Ending:
+    """Run one rebalance: the `run` command.
+
+    `manual` replaces the rule's target with the owner's, per contract id
+    (O7). The caller holds the account's run lock and has opened the ledger.
+    """
+    for contract_id in manual or {}:
+        context.config.instrument(contract_id)
+    context.ports.broker.connect()
+    try:
+        return _rebalance(context, manual)
+    finally:
+        context.ports.broker.disconnect()

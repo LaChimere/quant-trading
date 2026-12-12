@@ -1,0 +1,229 @@
+"""The command line of the run: `run` and `settle` (design section 4.7).
+
+`main` takes the function that builds the ports, so that
+`quant_trading.__main__` hands over the real ones and a test's own command
+hands over simulated ones. Nothing here chooses between them.
+"""
+
+import argparse
+import os
+import sqlite3
+import subprocess
+from typing import Protocol
+lazy from collections.abc import Sequence
+lazy from pathlib import Path
+lazy from typing import TextIO
+
+from quant_trading.broker.port import BrokerError
+from quant_trading.common.checks import MAX_SHARES
+from quant_trading.ledger.store import Ledger
+from quant_trading.run.config import (
+    ConfigError,
+    check_paths_are_private,
+    load_config,
+)
+from quant_trading.run.lock import (
+    RunLock,
+    RunLockHeldError,
+    RunLockLostError,
+    lock_path,
+)
+from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
+lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.rebalance import Ports
+
+RUN = 'run'
+SETTLE = 'settle'
+USAGE = 2
+_OWNER_ONLY = 0o077
+"""The exit status for wrong usage or configuration."""
+
+
+class PortsNotBuiltError(RuntimeError):
+    """A command needs a port that does not exist yet; the message says which."""
+
+
+class PortsFactory(Protocol):
+    """Build the four ports for one command under one configuration."""
+
+    def __call__(self, config: Config, command: str) -> Ports:
+        """Return the ports, or raise `PortsNotBuiltError`."""
+        ...
+
+
+class StreamConsole:
+    """The owner's terminal: lines to one stream, answers from another."""
+
+    def __init__(self, stdin: TextIO, stdout: TextIO) -> None:
+        self._stdin = stdin
+        self._stdout = stdout
+
+    def say(self, line: str) -> None:
+        """Show one line."""
+        print(line, file=self._stdout, flush=True)
+
+    def ask(self, question: str) -> str:
+        """Show a question and return one line of answer; empty at the end of input.
+
+        The line is ended also when the wait is interrupted, so that whatever
+        is shown next starts a line of its own.
+        """
+        try:
+            print(question, end='', file=self._stdout, flush=True)
+            return self._stdin.readline()
+        finally:
+            print(file=self._stdout, flush=True)
+
+
+def _manual_target(text: str) -> tuple[int, int]:
+    """Read one `<contract id>=<shares>` argument."""
+    contract, separator, shares = text.partition('=')
+    if not (separator and contract.isascii() and contract.isdigit()):
+        message = f'{text!r} is not <contract id>=<shares>'
+        raise argparse.ArgumentTypeError(message)
+    if not (shares.isascii() and shares.isdigit()) or int(shares) > MAX_SHARES:
+        message = f'{text!r} does not name a whole number of shares'
+        raise argparse.ArgumentTypeError(message)
+    return int(contract), int(shares)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='python -m quant_trading')
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name, summary in (
+        (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
+        (SETTLE, 'only settle what earlier runs left'),
+    ):
+        command = commands.add_parser(name, help=summary)
+        command.add_argument('--config', required=True, type=Path)
+        if name == RUN:
+            command.add_argument(
+                '--manual-target',
+                action='append',
+                type=_manual_target,
+                metavar='<contract id>=<shares>',
+                help="replace the rule's target with the owner's (O7)",
+            )
+    return parser
+
+
+def _manual(pairs: list[tuple[int, int]] | None) -> dict[int, int] | None:
+    """Return the manual targets per contract id, refusing one named twice."""
+    if pairs is None:
+        return None
+    manual = dict(pairs)
+    if len(manual) != len(pairs):
+        message = '--manual-target names one contract id twice'
+        raise ConfigError(message)
+    return manual
+
+
+def _open_ledger(path: Path) -> Ledger:
+    """Open the ledger file, creating it the first time."""
+    if path.exists():
+        return Ledger.open(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return Ledger.create(path)
+
+
+def _failure(error: Exception) -> str:
+    """Describe a failure in one line that holds no path, and so no account id."""
+    if isinstance(error, OSError):
+        return f'{type(error).__name__}: {error.strerror or "no detail"}'
+    if isinstance(error, sqlite3.Error | subprocess.TimeoutExpired):
+        return type(error).__name__
+    return str(error)
+
+
+_FAILURES = (
+    BrokerError,
+    RunLockLostError,
+    ValueError,
+    OSError,
+    sqlite3.Error,
+    subprocess.TimeoutExpired,
+)
+
+
+def _under_lock(
+    config: Config,
+    ports: Ports,
+    console: StreamConsole,
+    lock: RunLock,
+    arguments: argparse.Namespace,
+) -> Ending:
+    """Open the ledger and run the command; the caller holds the run lock."""
+    try:
+        ledger = _open_ledger(config.paths.ledger)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        # The ledger's own message names the file, and its path is not shown.
+        kind = _failure(error) if isinstance(error, OSError) else type(error).__name__
+        return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
+    try:
+        context = Context(config, ports, ledger, lock, console)
+        if arguments.command == SETTLE:
+            return settle_only(context)
+        return rebalance(context, _manual(arguments.manual_target))
+    except ConfigError as error:
+        return Ending(USAGE, f'usage: {error}')
+    except _FAILURES as error:
+        return Ending(1, f'stopped: {_failure(error)}')
+    finally:
+        ledger.close()
+
+
+def _command(
+    arguments: argparse.Namespace, build_ports: PortsFactory, console: StreamConsole
+) -> Ending:
+    """Load the configuration, take the run lock and run the command."""
+    try:
+        config = load_config(arguments.config)
+        check_paths_are_private(arguments.config, config)
+        ports = build_ports(config, arguments.command)
+    except (ConfigError, PortsNotBuiltError) as error:
+        return Ending(USAGE, f'usage: {error}')
+    try:
+        for folder in (
+            config.paths.locks,
+            config.paths.snapshots,
+            config.paths.reports,
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+        lock = RunLock.acquire(lock_path(config.paths.locks, config.account))
+    except RunLockHeldError as error:
+        holder = 'another process' if error.pid is None else f'process {error.pid}'
+        return Ending(1, f"stopped: {holder} holds the account's run lock")
+    except OSError as error:
+        return Ending(
+            1,
+            "stopped: a folder of the configuration or the run lock's file cannot "
+            f'be used: {_failure(error)}',
+        )
+    try:
+        return _under_lock(config, ports, console, lock, arguments)
+    finally:
+        lock.release()
+
+
+def main(
+    argv: Sequence[str], build_ports: PortsFactory, *, stdin: TextIO, stdout: TextIO
+) -> int:
+    """Run one command and return its exit status.
+
+    0 for sent, for nothing to do and for a run that only settled; 1 for
+    stopped by a check, a failure, a rejection, an order still resting or the
+    kill switch; 2 for wrong usage or configuration. The last line shown says
+    how the run ended.
+    """
+    arguments = _parser().parse_args(list(argv))
+    console = StreamConsole(stdin, stdout)
+    # The ledger, the reports and the snapshots hold cash and positions.
+    os.umask(_OWNER_ONLY)
+    try:
+        ending = _command(arguments, build_ports, console)
+    except KeyboardInterrupt:
+        ending = Ending(1, 'stopped: interrupted; the next run settles what was left')
+    except Exception as error:  # noqa: BLE001 - every ending has one line and a status
+        ending = Ending(1, f'stopped: {type(error).__name__}')
+    console.say(ending.line)
+    return ending.status
