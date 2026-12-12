@@ -35,16 +35,36 @@ def program(*arguments: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_run_is_refused_until_its_ports_are_built(tmp_path: Path):
-    """No submitter and no yfinance reader exist yet, and nothing is touched."""
-    config = tmp_path / 'paper.toml'
-    config.write_text(CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW))
+def test_run_on_a_live_account_is_refused_and_touches_nothing(tmp_path: Path):
+    """The controls before a first live run are not in place (design section 6)."""
+    text = CONFIG.format(account='U7654321', spy=SPY, window=WINDOW)
+    config = tmp_path / 'live.toml'
+    config.write_text(text.replace('mode = "paper"', 'mode = "live"'))
 
     ran = program('run', '--config', str(config))
 
     assert ran.returncode == 2
-    assert ran.stdout.startswith('usage: the run command waits for the yfinance reader')
+    assert ran.stdout.startswith('usage: run is not enabled for a live account')
+    assert ran.stdout.count('\n') == 1
     assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize('command', ['run', 'settle'])
+def test_a_paper_command_without_a_gateway_ends_with_one_line(
+    tmp_path: Path, command: str
+):
+    """Both commands have their real ports; with nothing listening they stop at IB."""
+    text = CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW)
+    config = tmp_path / 'paper.toml'
+    # Port 9 is the discard service, which nothing listens on here.
+    config.write_text(text.replace('port = 4002', 'port = 9'))
+
+    ran = program(command, '--config', str(config))
+
+    assert ran.returncode == 1
+    assert ran.stdout.startswith('stopped: ')
+    assert ran.stdout.count('\n') == 1
+    assert ran.stderr == ''
 
 
 def test_settle_builds_its_ports_without_loading_nautilus(tmp_path: Path):
