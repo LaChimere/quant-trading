@@ -2,6 +2,7 @@
 
 import io
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ import pytest
 from quant_trading.ledger.store import Ledger
 from quant_trading.run import kill_cli
 from quant_trading.run.cli import PortsFactory, PortsNotBuiltError, main
+from quant_trading.run.config import load_kill_config
 from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from tests.e2e_tests.scenario import ACCOUNT, CONFIG, SPY, WINDOW
@@ -23,7 +25,7 @@ from tests.simulation.canceller import SimulatedCanceller
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from quant_trading.run.config import Config
+    from quant_trading.run.config import Config, KillConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 NOW = datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
@@ -103,7 +105,7 @@ class Screen:
         self.command: tuple[str, ...] = ('settle',)
         self.opened: list[int] = []
 
-    def kill_ports(self, config: Config) -> KillPorts:
+    def kill_ports(self, config: KillConfig) -> KillPorts:
         """Hand over a canceller that fails as soon as it is used."""
 
         def open_canceller(client_id: int) -> SimulatedCanceller:
@@ -238,9 +240,9 @@ def test_the_real_kill_ports_build_a_canceller_per_client_id(config: Path):
     code = (
         'import sys\n'
         'import quant_trading.__main__ as program\n'
-        'from quant_trading.run.config import load_config\n'
+        'from quant_trading.run.config import load_kill_config\n'
         'from pathlib import Path\n'
-        'ports = program._kill_ports(load_config(Path(sys.argv[1])))\n'
+        'ports = program._kill_ports(load_kill_config(Path(sys.argv[1])))\n'
         'canceller = ports.open_canceller(23)\n'
         'print(type(canceller).__name__, ports.now().tzinfo)\n'
         "print(sorted(name for name in sys.modules if 'nautilus' in name))\n"
@@ -263,10 +265,8 @@ def test_the_real_kill_ports_build_a_canceller_per_client_id(config: Path):
 
 
 def test_the_waits_of_the_kill_switch_follow_the_acknowledgment_timeout(config: Path):
-    """Two lists are that far apart, and the tool gives up after four of them."""
-    from quant_trading.run.config import load_config
-
-    timing = kill_cli.timing(load_config(config))
+    """Two lists are that far apart; the tool gives up after two of them and 20 s more."""
+    timing = kill_cli.timing(load_kill_config(config))
 
     assert (timing.quiet_seconds, timing.limit_seconds) == (10, 40)
     assert (timing.term_seconds, timing.lock_seconds, timing.poll_seconds) == (5, 10, 1)
@@ -315,7 +315,7 @@ def test_an_interrupted_kill_says_what_may_be_left(config: Path):
     screen = Screen()
     screen.command = ('kill',)
 
-    def interrupted(config: Config) -> KillPorts:
+    def interrupted(config: KillConfig) -> KillPorts:
         del config
         raise KeyboardInterrupt
 
@@ -350,3 +350,64 @@ def test_the_kill_switchs_commands_are_never_refused_for_a_live_account(
     assert ran.stdout == (
         'stopped: there is no ledger, so no order of the program is known\n'
     )
+
+
+def test_clear_refuses_a_reason_that_says_nothing(tmp_path: Path):
+    """The reason is kept with the clearing, so it must be one."""
+    ran = program('clear', '--config', str(tmp_path / 'x.toml'), '--reason', '  ')
+
+    assert ran.returncode == 2
+    assert 'the reason must not be empty' in ran.stderr
+
+
+def test_kill_acts_before_git_is_asked_and_only_warns_when_git_is_missing(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The flag is set although the path check cannot be made; clear would refuse."""
+    path = config.parent / 'state' / 'ledger.sqlite'
+    path.parent.mkdir()
+    Ledger.create(path).close()
+    monkeypatch.setenv('PATH', str(config.parent / 'empty'))
+    screen = Screen()
+    screen.command = ('kill',)
+
+    assert screen.run(config, simulated) == 1
+
+    lines = screen.shown.splitlines()
+    assert lines[0] == 'the kill switch is set'
+    assert lines[-2].startswith('warning: git is not on the PATH')
+    assert lines[-1].startswith('stopped: the kill switch is set, but')
+    ledger = Ledger.open(path)
+    assert ledger.kill_switch_is_set(ACCOUNT) is True
+    ledger.close()
+
+    strict = Screen()
+    strict.command = ('clear', '--reason', 'checked')
+    assert strict.run(config, simulated) == 2
+    assert strict.shown.startswith('usage: git is not on the PATH')
+
+
+def test_a_kill_that_fails_late_says_where_the_flag_stands(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Whatever breaks, the last line names the flag and that IB's list is not known."""
+    path = config.parent / 'state' / 'ledger.sqlite'
+    path.parent.mkdir()
+    Ledger.create(path).close()
+
+    def broken(*arguments: object) -> None:
+        del arguments
+        message = f'disk I/O error on {path}'
+        raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr(kill_cli.kill, 'kill', broken)
+    screen = Screen()
+    screen.command = ('kill',)
+
+    assert screen.run(config, simulated) == 1
+    assert screen.shown.splitlines()[0] == (
+        'stopped: the kill switch failed (OperationalError); the kill switch is '
+        'NOT set; what IB lists is not known; cancel by hand as the manual '
+        'fallback says'
+    )
+    assert str(config.parent) not in screen.shown

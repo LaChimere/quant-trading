@@ -102,6 +102,14 @@ def _manual_target(text: str) -> tuple[int, int]:
     return int(contract), int(shares)
 
 
+def _reason(text: str) -> str:
+    """Read the reason for a clearing, which must say something."""
+    if not text.strip():
+        message = 'the reason must not be empty'
+        raise argparse.ArgumentTypeError(message)
+    return text
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -133,6 +141,7 @@ def _parser() -> argparse.ArgumentParser:
                 '--reason',
                 required=name == kill_cli.CLEAR,
                 default='',
+                type=_reason if name == kill_cli.CLEAR else str,
                 help='kept in the ledger with the kill switch',
             )
     return parser
@@ -210,14 +219,13 @@ def _command(
     console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
+    if arguments.command in kill_cli.COMMANDS:
+        # These read the configuration and take the run lock themselves:
+        # `kill` ends the run that holds the lock, and waits for nothing.
+        return Ending(*kill_cli.command(arguments, build_kill_ports, console))
     try:
         config = load_config(arguments.config)
         check_paths_are_private(arguments.config, config)
-        if arguments.command in kill_cli.COMMANDS:
-            # These take the run lock themselves: `kill` ends the run that holds it.
-            return Ending(
-                *kill_cli.command(arguments, config, build_kill_ports, console)
-            )
         ports = build_ports(config, arguments.command)
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')

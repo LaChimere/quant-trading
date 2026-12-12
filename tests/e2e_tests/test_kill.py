@@ -83,6 +83,10 @@ def test_the_drill_sets_the_flag_cancels_and_lets_a_run_go_on_after_clearing(
         0,
         'kill switch set: no program order is working',
     )
+    assert killed.output.splitlines()[:2] == [
+        'the kill switch is set',
+        'look 1: IB lists 1 program orders; 1 cancels sent so far',
+    ]
     assert f'cancel sent: {ORDER}' in killed.output
     assert open_refs(resting) == []
     assert switch_is_set(resting) is True
@@ -94,6 +98,11 @@ def test_the_drill_sets_the_flag_cancels_and_lets_a_run_go_on_after_clearing(
     cleared = resting.run('clear', '--reason', 'drill over')
     assert (cleared.status, cleared.last_line) == (0, 'kill switch cleared')
     assert switch_is_set(resting) is False
+    again = resting.run('clear', '--reason', 'once more')
+    assert (again.status, again.last_line) == (
+        0,
+        'the kill switch was not set; nothing was changed',
+    )
     assert resting.run('settle').status == 0
     assert state_of(resting, ORDER) is OrderState.CANCELLED
 
@@ -101,7 +110,11 @@ def test_the_drill_sets_the_flag_cancels_and_lets_a_run_go_on_after_clearing(
 def test_kill_ends_a_run_between_two_orders_and_says_what_is_not_settled(
     tmp_path: Path,
 ):
-    """The run is ended by a signal; its unsent order keeps the kill unconfirmed."""
+    """The run is ended by a signal; its unsent order keeps the kill unconfirmed.
+
+    The run waits between two orders, after the first was acknowledged. A
+    run ended while one order is on its way to IB is not played here.
+    """
     pair = quick(Scene(tmp_path, second_instrument=True))
     pair.set_closes(rising(TUESDAY))
     pair.set_clock(eastern(TUESDAY, '17:00'))
@@ -114,7 +127,8 @@ def test_kill_ends_a_run_between_two_orders_and_says_what_is_not_settled(
 
     assert paused.wait(timeout=30) == -signal.SIGTERM
     assert killed.status == 1
-    assert killed.last_line.startswith('stopped: the kill switch is set, but')
+    # IB lists nothing, so the next step is a run that settles, not a manual cancel.
+    assert killed.last_line.endswith('are not settled; run settle, then clear')
     assert f'cancel sent: {SELL}' in killed.output
     assert f'not settled in the ledger: {BUY}' in killed.output
     assert open_refs(pair) == []
@@ -136,7 +150,7 @@ def test_an_order_ib_no_longer_takes_back_is_reported_as_still_listed(resting: S
 
     assert killed.status == 1
     assert f'still listed at IB: {ORDER}' in killed.output
-    assert 'use the manual fallback' in killed.last_line
+    assert killed.last_line.endswith('cancel by hand as the manual fallback says')
     assert open_refs(resting) == [ORDER]
 
     kept = resting.run('clear', '--reason', 'hoping')
@@ -155,10 +169,17 @@ def test_cancel_takes_one_order_back_without_setting_the_flag(resting: Scene):
 
     assert (cancelled.status, cancelled.last_line) == (
         0,
-        f'cancelled: IB no longer lists order {ORDER}',
+        f'cancel sent: IB no longer lists order {ORDER}',
     )
     assert open_refs(resting) == []
     assert switch_is_set(resting) is False
+
+    again = resting.run('cancel', '--order', ORDER)
+    assert again.status == 0
+    assert again.last_line == (
+        f'not listed: IB does not list order {ORDER}, so no cancel was sent; '
+        'it may have filled or been cancelled already'
+    )
 
 
 def test_without_a_ledger_the_commands_do_nothing(tmp_path: Path):
@@ -183,4 +204,38 @@ def test_a_gateway_that_does_not_answer_leaves_the_kill_unconfirmed(resting: Sce
     assert killed.status == 1
     assert 'still listed at IB: not known' in killed.output
     assert 'problem: client id 17: ' in killed.output
+    assert switch_is_set(resting) is True
+
+
+def test_kill_cancels_although_the_run_lock_cannot_be_used(resting: Scene):
+    """The flag is set first, and a lock folder that is no folder stops no cancel."""
+    locks = resting.folder / 'state' / 'locks'
+    locks.rename(resting.folder / 'state' / 'locks-moved')
+    locks.write_text('in the way', encoding='utf-8')
+
+    killed = resting.run('kill')
+
+    assert killed.status == 1
+    assert 'the run lock could not be used: NotADirectoryError' in killed.output
+    assert f'cancel sent: {ORDER}' in killed.output
+    assert open_refs(resting) == []
+    assert switch_is_set(resting) is True
+
+
+def test_a_mistake_elsewhere_in_the_configuration_does_not_stop_kill_or_cancel(
+    resting: Scene,
+):
+    """They read the account, the Gateway, the paths and one timeout; clear reads all."""
+    text = resting.config.read_text(encoding='utf-8')
+    resting.config.write_text(
+        text.replace('period_days = 30', 'period_days = 0\nsurprise = 1'),
+        encoding='utf-8',
+    )
+
+    killed = resting.run('kill')
+    cleared = resting.run('clear', '--reason', 'checked')
+
+    assert (killed.status, open_refs(resting)) == (0, [])
+    assert cleared.status == 2
+    assert cleared.last_line.startswith('usage: ')
     assert switch_is_set(resting) is True

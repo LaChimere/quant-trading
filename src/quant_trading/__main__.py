@@ -20,7 +20,7 @@ from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
 lazy from quant_trading.data.checks import Yahoo
-lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.config import Config, KillConfig
 lazy from quant_trading.submit.nautilus import (
     NautilusSubmitter,
     NodeSettings,
@@ -50,7 +50,7 @@ class _NoYahoo:
         return None
 
 
-def _connection(config: Config, client_id: int) -> Connection:
+def _connection(config: Config | KillConfig, client_id: int) -> Connection:
     """Return the settings of a connection to the configured Gateway."""
     gateway = config.gateway
     quiet_ib_logging()
@@ -64,7 +64,7 @@ def _connection(config: Config, client_id: int) -> Connection:
     )
 
 
-def _kill_ports(config: Config) -> KillPorts:
+def _kill_ports(config: KillConfig) -> KillPorts:
     """Build what the kill switch's commands work with (section 4.4)."""
     return KillPorts(
         open_canceller=lambda client_id: IbCanceller(_connection(config, client_id)),

@@ -85,6 +85,15 @@ design's manual fallback says. `cancel` takes back one order without setting the
 `clear` clears the flag only when IB lists no program order and the ledger has none
 left to settle.
 
+`kill` shows a line as soon as the flag is set and one for each look at IB's list; the
+cancels go out at the first look, and the time after that only confirms them. It can
+take two acknowledgment timeouts and 20 seconds more.
+
+A known dead end: when `kill` ends a run between two orders, the order that was not
+sent stays unsettled. `settle` then holds it as `submit_unknown`, which only the Flex
+report can settle, and that is not built yet. Until it is, `clear` is refused for
+that account.
+
 ## Paper tests
 
 These are commands run against the **paper** account (design section 9.1). The owner

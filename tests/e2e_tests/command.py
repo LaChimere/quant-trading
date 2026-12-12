@@ -25,7 +25,7 @@ from tests.e2e_tests.sim import (
 from tests.simulation.broker import SimulatedBroker, SimulatedIb
 from tests.simulation.canceller import SimulatedCanceller
 lazy from quant_trading.data.snapshots import Bar, Series
-lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.config import Config, KillConfig
 
 
 class EndingBroker(SimulatedBroker):
@@ -83,7 +83,7 @@ def run(argv: list[str]) -> int:
             FileClock(folder),
         )
 
-    def kill_ports(config: Config) -> KillPorts:
+    def kill_ports(config: KillConfig) -> KillPorts:
         return KillPorts(
             open_canceller=lambda client_id: SimulatedCanceller(
                 folder / IB_STATE, config.account, client_id=client_id
