@@ -193,7 +193,7 @@ def test_a_fill_flex_shows_under_an_altered_reference_goes_to_the_owner(
     assert ran.status == 1
     assert (
         f'needs the owner: {order}: the Flex report holds a trade in its instrument '
-        'on its fill session under a reference that is no order of the ledger'
+        "on its fill session under a reference that is none of the ledger's orders for them"
     ) in ran.output
     assert order_state(scene, order)[0] is not OrderState.EXPIRED
     assert (resolved.status, resolved.last_line) == (0, FREE)

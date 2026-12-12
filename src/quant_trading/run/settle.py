@@ -282,10 +282,16 @@ def _unknown_reference(
 ) -> bool:
     """Tell whether the report holds a trade that could be an order's under another name.
 
-    That is a trade in the instrument on the session whose reference is no
-    order of the ledger: none at all, or an altered one.
+    That is a trade in the instrument on the session whose reference is not
+    that of an order the ledger holds for this instrument and this session:
+    none at all, an altered one, or that of some other order.
     """
-    known = {order.client_order_id for order in ledger.account_orders(account)}
+    known = {
+        order.client_order_id
+        for order in ledger.account_orders(account)
+        if order.order.contract_id == contract_id
+        and ledger.batch(order.batch_id).fill_session == day
+    }
     return any(
         trade.order_ref not in known
         and trade.day == day
@@ -320,7 +326,7 @@ def _require_known_references(
     ):
         message = (
             'the Flex report holds a trade in its instrument on its fill '
-            'session under a reference that is no order of the ledger'
+            "session under a reference that is none of the ledger's orders for them"
         )
         raise _OwnerNeededError(message)
 
@@ -672,7 +678,7 @@ def _withheld(
     ):
         return (
             'it holds a trade in an instrument of the batch on its fill session '
-            'under a reference that is no order of the ledger'
+            "under a reference that is none of the ledger's orders for them"
         )
     if any(one.short for one in found) and flex_proof(ledger, batch.account) is None:
         return f'it shows fewer shares than the ledger counts, and {UNPROVEN}'
@@ -722,11 +728,20 @@ def compare_with_flex(
     it keeps owing. What differs is opened as a reconciliation difference,
     and the batch is marked either way, so it is compared once.
     """
-    owing = [
-        batch
-        for batch in ledger.batches_owing_flex(account)
-        if flex.may_cover(batch.fill_session, now)
+    every = ledger.batches_owing_flex(account)
+    owing = [batch for batch in every if flex.may_cover(batch.fill_session, now)]
+    today = now.astimezone(REPORT_ZONE).date()
+    late = [
+        batch.batch_id
+        for batch in every
+        if batch.fill_session < today and batch not in owing
     ]
+    if late:
+        # No report will cover them, and nothing waives the comparison yet.
+        flex.remarks.append(
+            f'{len(late)} closed batches are older than the Flex period and were '
+            f'never compared with a Flex report, the oldest {late[0]}'
+        )
     report = flex.report() if owing else None
     if report is None:
         return []

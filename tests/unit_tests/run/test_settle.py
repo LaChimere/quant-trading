@@ -587,11 +587,17 @@ def test_the_last_day_of_the_flex_period_is_still_read(proven: Desk):
     assert proven.order == (OrderState.EXPIRED, 0)
 
 
-@pytest.mark.parametrize('reference', ['', REF[:-2], f'{REF}0', REF.upper()])
+@pytest.mark.parametrize(
+    'reference', ['', REF[:-2], f'{REF}0', REF.upper(), f'{PRIOR}-1']
+)
 def test_a_flex_trade_under_an_unknown_reference_in_the_instrument_goes_to_the_owner(
     proven: Desk, reference: str
 ):
-    """It could be the order's fill, so the report cannot say the order did not fill."""
+    """It could be the order's fill, so the report cannot say the order did not fill.
+
+    Last week's order is in the ledger and in the same instrument, and its
+    reference on a trade of this session is as unknown as any other.
+    """
     proven.flex.answer = report(trade(order_ref=reference))
 
     needs = proven.settle(NEXT_DAY)
@@ -599,20 +605,11 @@ def test_a_flex_trade_under_an_unknown_reference_in_the_instrument_goes_to_the_o
     assert needs == (
         (
             f'{REF}: the Flex report holds a trade in its instrument on its fill '
-            'session under a reference that is no order of the ledger'
+            "session under a reference that is none of the ledger's orders for them"
         ),
     )
     assert proven.order == (OrderState.PLANNED, 0)
     assert [fill.origin for fill in proven.ledger.fills(REF)] == []
-
-
-def test_a_flex_trade_of_another_order_of_the_ledger_is_not_this_orders(proven: Desk):
-    """Last week's order was in the same instrument; its reference is known."""
-    proven.flex.answer = report(trade(order_ref=f'{PRIOR}-1'))
-
-    assert proven.settle(NEXT_DAY) == ()
-
-    assert proven.order == (OrderState.EXPIRED, 0)
 
 
 def test_absence_in_flex_settles_nothing_before_the_query_is_proven(desk: Desk):
@@ -813,7 +810,13 @@ def test_a_closed_batch_older_than_the_flex_period_is_not_asked_about(desk: Desk
 
     assert owing(desk) == [BATCH]
     assert desk.flex.asked == 0
-    assert desk.settled.notes == ()
+    assert desk.settled.notes == (
+        (
+            '1 closed batches are older than the Flex period and were never compared '
+            f'with a Flex report, the oldest {BATCH}'
+        ),
+    )
+    assert desk.settled.clean
 
 
 @pytest.mark.parametrize(
@@ -961,7 +964,7 @@ def test_a_batch_is_not_compared_with_a_report_that_may_misname_its_trades(
         (
             f'batch {BATCH} was not compared with the Flex report: it holds a trade in '
             'an instrument of the batch on its fill session under a reference that is '
-            'no order of the ledger'
+            "none of the ledger's orders for them"
         ),
     )
     assert owing(proven) == [BATCH]
