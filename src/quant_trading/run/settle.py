@@ -99,6 +99,33 @@ def _session(ledger: Ledger, record: OrderRecord) -> Session:
     return sessions[0]
 
 
+def _ended(record: OrderRecord, session: Session, now: datetime) -> bool:
+    """Tell whether an order can no longer fill: its time in force has ended."""
+    opening = record.terms.time_in_force is TimeInForce.OPENING_AUCTION
+    return now >= (session.opens if opening else session.closes)
+
+
+def can_still_fill(
+    ledger: Ledger, record: OrderRecord, records: IbRecords, now: datetime
+) -> str:
+    """Say why an order may still fill at IB, or return an empty text.
+
+    It may while IB lists an order under its reference as open, and while
+    its time in force has not ended: an order IB does not list yet may be
+    on its way there. An order whose fill session the calendar does not
+    know cannot be judged by time and counts as ended.
+    """
+    if any(order.order_ref == record.client_order_id for order in records.open_orders):
+        return 'IB lists it as open'
+    try:
+        session = _session(ledger, record)
+    except _OwnerNeededError:
+        return ''
+    if not _ended(record, session, now):
+        return 'its time in force has not ended'
+    return ''
+
+
 def _listed(
     record: OrderRecord, orders: tuple[BrokerOrder, ...], *, completed: bool
 ) -> list[BrokerOrder]:
@@ -193,8 +220,7 @@ def _evidence(
     session = _session(ledger, record)
     merged = _store_fills(ledger, record, records)
     done = completed[0] if completed else None
-    opening = record.terms.time_in_force is TimeInForce.OPENING_AUCTION
-    ended = now >= (session.opens if opening else session.closes)
+    ended = _ended(record, session, now)
     # The API covers the session while IB lists the completed order and the
     # merged fills add up to the filled quantity IB reports for it. An order
     # IB calls filled must also have all its shares in the merge: IB is said
