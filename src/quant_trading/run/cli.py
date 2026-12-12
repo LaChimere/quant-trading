@@ -63,7 +63,7 @@ class PortsNotBuiltError(RuntimeError):
 
 
 class PortsFactory(Protocol):
-    """Build the four ports for one command under one configuration."""
+    """Build the ports for one command under one configuration."""
 
     def __call__(self, config: Config, command: str) -> Ports:
         """Return the ports, or raise `PortsNotBuiltError`."""

@@ -2,7 +2,7 @@
 
 `python -m tests.e2e_tests.command <folder> run --config <file>` runs the
 same `main` as `python -m quant_trading`, and hands it the simulated IB, the
-simulated submitter, yfinance from a file and a clock from a file, all kept
+simulated submitter, yfinance, a clock and the Flex report from files, all kept
 in `<folder>`. Nothing in `src` selects them (design section 4.7).
 """
 
@@ -16,6 +16,7 @@ from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from tests.e2e_tests.sim import (
     CRASH_STATUS,
+    FLEX,
     IB_STATE,
     FileClock,
     FileYahoo,
@@ -24,6 +25,7 @@ from tests.e2e_tests.sim import (
 )
 from tests.simulation.broker import SimulatedBroker, SimulatedIb
 from tests.simulation.canceller import SimulatedCanceller
+from tests.simulation.flex import SimulatedFlex
 lazy from quant_trading.data.snapshots import Bar, Series
 lazy from quant_trading.run.config import Config, KillConfig
 
@@ -81,6 +83,7 @@ def run(argv: list[str]) -> int:
             ScenarioSubmitter(folder, config.account, config.gateway.client_id),
             FileYahoo(folder),
             FileClock(folder),
+            SimulatedFlex(folder / FLEX),
         )
 
     def kill_ports(config: KillConfig) -> KillPorts:

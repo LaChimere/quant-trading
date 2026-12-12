@@ -1,8 +1,9 @@
 """The ports of a run besides the `Broker` and the `Submitter`: yfinance and the time.
 
 Design section 4.7. The run reaches the outside only through these, the
-`Broker` port and the `Submitter` port of `quant_trading.submit.port`, so
-that a test can replace each. The real ones are built only
+`Broker` port, the `Submitter` port of `quant_trading.submit.port` and the
+`FlexSource` port of `quant_trading.broker.flex`, so that a test can
+replace each. The real ones are built only
 by `quant_trading.__main__`.
 """
 

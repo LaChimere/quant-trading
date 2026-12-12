@@ -149,7 +149,7 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     _order(context, name)
     records = read_records(broker)
-    recover(ledger, context.account, records, context.now())
+    recover(ledger, context.account, records, context.reading())
     record = _order(context, name)
     if record.state is None:
         return Ending(1, f'stopped: order {name} was never planned for sending')
@@ -185,7 +185,7 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     if unwritten:
         context.console.say(f'note: {unwritten}')
-    settled = settle(ledger, context.account, broker, context.now())
+    settled = settle(ledger, context.account, broker, context.reading())
     say_settled(context.console, settled)
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 

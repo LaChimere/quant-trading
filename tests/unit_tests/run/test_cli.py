@@ -22,6 +22,7 @@ from tests.e2e_tests.scenario import ACCOUNT, CONFIG, SPY, WINDOW
 from tests.e2e_tests.sim import FileClock, FileYahoo, ScenarioSubmitter
 from tests.simulation.broker import SimulatedBroker
 from tests.simulation.canceller import SimulatedCanceller
+from tests.simulation.flex import SimulatedFlex
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -142,6 +143,45 @@ def test_settle_builds_its_ports_without_loading_nautilus(tmp_path: Path):
     assert (ran.returncode, ran.stdout, ran.stderr) == (0, '[]\n', '')
 
 
+@pytest.mark.parametrize(
+    ('dotenv', 'built'),
+    [
+        ('', 'NoFlex'),
+        ('QT_FLEX_TOKEN=invented0123\nQT_FLEX_QUERY_ID=1234567\n', 'FlexWebService'),
+    ],
+)
+def test_the_real_ports_take_the_flex_token_from_the_working_directory(
+    tmp_path: Path, dotenv: str, built: str
+):
+    """Without a token the run has a source that reads nothing; no request is made here."""
+    config = tmp_path / 'paper.toml'
+    config.write_text(CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW))
+    (tmp_path / '.env').write_text(dotenv)
+    code = (
+        'import sys\n'
+        'import quant_trading.__main__ as program\n'
+        'from quant_trading.run.config import load_config\n'
+        'from pathlib import Path\n'
+        "ports = program._ports(load_config(Path(sys.argv[1])), 'settle')\n"
+        'print(type(ports.flex).__name__, repr(ports.flex).count("invented"))\n'
+    )
+    environment = {
+        name: value for name, value in os.environ.items() if 'FLEX' not in name
+    }
+
+    ran = subprocess.run(  # noqa: S603 - this interpreter and a fixed script
+        [sys.executable, '-c', code, str(config)],
+        cwd=tmp_path,
+        env={**environment, 'PYTHONPATH': str(ROOT / 'src')},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, f'{built} 0\n', '')
+
+
 def test_wrong_arguments_end_with_status_two(tmp_path: Path):
     """A manual target that is not a contract id and a share count, and no command."""
     bad = program(
@@ -212,6 +252,7 @@ def simulated(config: Config, command: str) -> Ports:
         ScenarioSubmitter(Path('/nonexistent'), config.account, 17),
         FileYahoo(Path('/nonexistent')),
         FileClock(Path('/nonexistent')),
+        SimulatedFlex(Path('/nonexistent/flex.json')),
     )
 
 

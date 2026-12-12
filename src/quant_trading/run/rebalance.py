@@ -63,7 +63,7 @@ from quant_trading.run.schedule import (
     current_rebalance,
     exchange_sessions,
 )
-from quant_trading.run.settle import settle
+from quant_trading.run.settle import FlexAccess, settle
 from quant_trading.strategy.signals import moving_average_signal
 from quant_trading.strategy.targets import (
     Weight,
@@ -72,6 +72,7 @@ from quant_trading.strategy.targets import (
     target_shares,
 )
 from quant_trading.submit.port import NodeStart, Outcome, SubmitResult, SubmitterError
+lazy from quant_trading.broker.flex import FlexSource
 lazy from quant_trading.broker.port import Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
@@ -104,12 +105,13 @@ class Console(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class Ports:
-    """The four ports of a run (design section 4.7)."""
+    """The five ports of a run (design section 4.7)."""
 
     broker: Broker
     submitter: Submitter
     yahoo: YahooSource
     clock: Clock
+    flex: FlexSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +144,11 @@ class Context:
             message = 'the clock gave a time without a time zone'
             raise ValueError(message)
         return moment.astimezone(UTC)
+
+    def reading(self) -> tuple[FlexAccess, datetime]:
+        """Return what one settling reads with: the Flex report and the time."""
+        flex = FlexAccess(self.ports.flex, self.account, self.config.flex_period_days)
+        return flex, self.now()
 
 
 class RunStopError(ValueError):
@@ -182,6 +189,8 @@ def say_settled(console: Console, settled: Settled) -> None:
         console.say(f'unfinished: {line}')
     for line in settled.differences:
         console.say(f'open difference: {line}')
+    for line in settled.notes:
+        console.say(f'note: {line}')
 
 
 def settled_ending(settled: Settled) -> Ending | None:
@@ -203,7 +212,7 @@ def settle_only(context: Context) -> Ending:
     context.ports.broker.connect()
     try:
         settled = settle(
-            context.ledger, context.account, context.ports.broker, context.now()
+            context.ledger, context.account, context.ports.broker, context.reading()
         )
     finally:
         context.ports.broker.disconnect()
@@ -741,7 +750,7 @@ def _decide_and_send(context: Context, prepared: _Prepared) -> Ending:
 def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     """Run steps a to g over an open connection."""
     ledger = context.ledger
-    settled = settle(ledger, context.account, context.ports.broker, context.now())
+    settled = settle(ledger, context.account, context.ports.broker, context.reading())
     say_settled(context.console, settled)
     ending = settled_ending(settled)
     if ending is not None:
