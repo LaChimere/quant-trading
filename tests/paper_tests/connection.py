@@ -37,6 +37,9 @@ def main(argv: list[str]) -> None:
     except PaperOnlyError as error:
         gateway.stop(error)
         return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(gateway.unanswered(error))
+        return
     now = datetime.now(UTC)
     facts = observe(account_type, server_time, now)
     write_result(

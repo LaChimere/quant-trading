@@ -122,6 +122,9 @@ def main(argv: list[str]) -> None:
     except PaperOnlyError as error:
         gateway.stop(error)
         return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(gateway.unanswered(error))
+        return
     if not series['TRADES'] or not series['ADJUSTED_LAST']:
         gateway.stop('IB returned no bars for at least one series; nothing is reported')
         return

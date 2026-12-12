@@ -39,6 +39,9 @@ def main(argv: list[str]) -> None:
     except PaperOnlyError as error:
         gateway.stop(error)
         return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(gateway.unanswered(error))
+        return
     if not details:
         gateway.stop('IB returned no contract details for SPY')
         return
