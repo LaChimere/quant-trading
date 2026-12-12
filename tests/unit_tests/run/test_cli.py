@@ -99,9 +99,38 @@ def test_status_runs_on_a_live_account_without_a_gateway(tmp_path: Path):
     assert ran.stdout.splitlines() == [
         'mode: live',
         'run lock: free',
-        'status: there is no ledger yet, so nothing blocks a new batch',
+        'ledger: none yet',
+        (
+            'status: nothing blocks a new batch; whether one is due, by the day and '
+            'the clock, is not judged'
+        ),
     ]
     assert sorted(path.name for path in tmp_path.iterdir()) == ['live.toml']
+
+
+def test_a_reader_that_has_gone_does_not_change_the_exit_status(tmp_path: Path):
+    """As in `status | head -1`: the lines are dropped and the status is the command's."""
+    started = subprocess.Popen(  # noqa: S603 - this interpreter and the program itself
+        [
+            sys.executable,
+            '-m',
+            'quant_trading',
+            'status',
+            '--config',
+            str(live(tmp_path, 9)),
+        ],
+        cwd=ROOT / 'src',
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert started.stdout is not None
+    assert started.stderr is not None
+    started.stdout.close()
+
+    assert started.wait(timeout=120) == 0
+    assert started.stderr.read() == ''
+    started.stderr.close()
 
 
 def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):

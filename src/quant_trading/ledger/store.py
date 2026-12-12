@@ -224,6 +224,32 @@ class LedgerError(ValueError):
     """A change the ledger refuses, or a row or file it does not hold."""
 
 
+class LedgerBusyError(LedgerError):
+    """Another connection kept the file locked for longer than a reader waits."""
+
+
+def is_busy(error: sqlite3.Error) -> bool:
+    """Tell whether SQLite gave up because another connection holds the file."""
+    code = getattr(error, 'sqlite_errorcode', None)
+    return isinstance(code, int) and code & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Blocks:
+    """What the ledger holds for an account that keeps a run from a new batch."""
+
+    unfinished_orders: int
+    open_differences: int
+    kill_switch: bool
+
+    def __bool__(self) -> bool:
+        """Tell whether anything blocks."""
+        return bool(self.unfinished_orders or self.open_differences or self.kill_switch)
+
+
 MARKET_ON_OPEN = OrderTerms(OrderType.MARKET, TimeInForce.OPENING_AUCTION)
 """The MVP's order (D14)."""
 
@@ -610,6 +636,48 @@ class Ledger:
             raise LedgerError(message)
         return cls(connection)
 
+    @classmethod
+    def open_read_only(cls, path: Path) -> Self:
+        """Open an existing ledger file for reading; nothing in it can be changed.
+
+        The file and its folder need not be writable. A file another
+        connection keeps locked raises `LedgerBusyError`. A file a run left
+        half-written cannot be read this way, because reading it would first
+        have to undo the unfinished change; `open` does that.
+        """
+        try:
+            connection = cls._connect(path, 'ro')
+        except sqlite3.DatabaseError as error:
+            if is_busy(error):
+                message = f'the ledger at {path} is busy'
+                raise LedgerBusyError(message) from error
+            message = f'cannot open a ledger at {path}: {error}'
+            raise LedgerError(message) from error
+        try:
+            problem = cls._problem(connection)
+        except sqlite3.DatabaseError as error:
+            connection.close()
+            if is_busy(error):
+                message = f'the ledger at {path} is busy'
+                raise LedgerBusyError(message) from error
+            message = f'{path} is not a usable ledger: {error}'
+            raise LedgerError(message) from error
+        if problem:
+            connection.close()
+            message = f'{path} is not a usable ledger: {problem}'
+            raise LedgerError(message)
+        return cls(connection)
+
+    @contextmanager
+    def snapshot(self) -> Generator[None]:
+        """Run the block's reads as one read transaction, so they see one state."""
+        self._db.execute('BEGIN')
+        try:
+            yield
+        finally:
+            if self._db.in_transaction:
+                self._db.execute('ROLLBACK')
+
     @staticmethod
     def _problem(connection: sqlite3.Connection) -> str:
         """Say what is wrong with an opened file, or return an empty string."""
@@ -647,8 +715,19 @@ class Ledger:
         It may not while one of its orders is unfinished or one of its
         reconciliation differences is open.
         """
-        return bool(self.unfinished_orders(account)) or bool(
-            self.open_differences(account)
+        blocks = self.blocks(account)
+        return bool(blocks.unfinished_orders or blocks.open_differences)
+
+    def blocks(self, account: str) -> Blocks:
+        """Count what keeps a run from a new batch for the account.
+
+        A run and the `status` command both judge by this, so they cannot
+        come to say different things.
+        """
+        return Blocks(
+            len(self.unfinished_orders(account)),
+            len(self.open_differences(account)),
+            self.kill_switch_is_set(account),
         )
 
     def _require_free(self, account: str) -> None:

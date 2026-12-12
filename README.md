@@ -67,7 +67,8 @@ uv run --locked python -m quant_trading resolve --config config/paper.toml \
 
 `status` shows what the ledger holds for the account: unfinished orders with their
 ids, open differences, the kill switch and who holds the run lock. It changes nothing and
-asks IB nothing. `settle` brings the ledger in line with IB's records and reconciles. `run` does that
+asks IB nothing. Its last line starts with `status: nothing blocks a new batch` or
+`status: blocked:`. Its output is for your own screen: do not paste it in a public place. `settle` brings the ledger in line with IB's records and reconciles. `run` does that
 first, then prepares a batch, writes its report, asks for the approval and sends.
 `resolve` records how an order ended when IB's records cannot settle it and it
 blocks the account; it asks before it writes, and what it writes stays.

@@ -470,6 +470,42 @@ def load_flag_config(path: Path) -> tuple[str, Path]:
         raise ConfigError(str(error)) from error
 
 
+@dataclass(frozen=True, slots=True)
+class StatusConfig:
+    """The part of a configuration the `status` command reads."""
+
+    mode: Mode
+    account: str
+    ledger: Path
+    locks: Path
+
+
+def load_status_config(path: Path) -> StatusConfig:
+    """Read only the mode, the account id and the paths of the ledger and the locks.
+
+    The Gateway, the timing and everything else are left unread, so a
+    mistake there does not hide the account's state.
+    """
+    _, values = _read(path)
+    try:
+        root = _Table('configuration', values)
+        try:
+            mode = Mode(root.text('mode'))
+        except ValueError as error:
+            message = 'mode must be paper or live'
+            raise ConfigError(message) from error
+        account = root.table('account').text('id', _ACCOUNT)
+        base = path.resolve().parent
+        paths = root.table('paths')
+        return StatusConfig(
+            mode, account, _path(paths, 'ledger', base), _path(paths, 'locks', base)
+        )
+    except ConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from error
+
+
 def load_kill_config(path: Path) -> KillConfig:
     """Read from a configuration file only what the kill switch needs.
 
