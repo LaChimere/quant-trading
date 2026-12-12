@@ -64,7 +64,8 @@ uv run --locked python -m quant_trading run --config config/paper.toml
 
 `settle` brings the ledger in line with IB's records and reconciles. `run` does that
 first, then prepares a batch, writes its report, asks for the approval and sends.
-`run` ends with status 2 until the yfinance reader is built. The configuration file, the ledger, the snapshots and the reports must be
+On a configuration whose mode is `live` only `settle` runs; `run` is refused with
+status 2. The configuration file, the ledger, the snapshots and the reports must be
 in folders that git ignores, such as `config/` and `reports/`; the run refuses any
 that git could commit. The keys of the file are listed in design section 4.7, and
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
