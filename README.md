@@ -32,7 +32,8 @@ src/quant_trading/
 ├── strategy/    # signals and target positions
 ├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
 ├── ledger/      # the SQLite ledger and its comparison with IB's records
-└── run/         # the run and settle commands, the run lock and the schedule
+├── run/         # the run and settle commands, the run lock and the schedule
+└── submit/      # how approved orders reach IB: the submitter port and the Nautilus node
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
@@ -63,8 +64,7 @@ uv run --locked python -m quant_trading run --config config/paper.toml
 
 `settle` brings the ledger in line with IB's records and reconciles. `run` does that
 first, then prepares a batch, writes its report, asks for the approval and sends.
-`run` ends with status 2 until the order submitter and the yfinance reader are
-built. The configuration file, the ledger, the snapshots and the reports must be
+`run` ends with status 2 until the yfinance reader is built. The configuration file, the ledger, the snapshots and the reports must be
 in folders that git ignores, such as `config/` and `reports/`; the run refuses any
 that git could commit. The keys of the file are listed in design section 4.7, and
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
@@ -106,6 +106,24 @@ uv run --locked python -m tests.paper_tests.reads all
 
 `reads all` runs every read the program itself will use (design section 4.8) and names
 the ones that failed in `failed_reads`.
+
+```bash
+uv run --locked python -m tests.paper_tests.node start
+```
+
+`node start` starts the program's own Nautilus node on the Gateway (design section 4.9),
+hands it no order and stops it. `node_started` says whether it connected and loaded SPY
+under the expected instrument id; `problem` says why not. `node start_logged` does the
+same and keeps Nautilus's log in `paper_results/node_logs/`. That log names the account,
+the machine's host name, the process id, order references and venue order ids, and so
+can the error lines Nautilus then prints: share neither.
+
+```bash
+uv run --locked python -m tests.paper_tests.cancels list
+```
+
+`cancels list` reads the open orders the way the kill switch will (design section 4.4)
+and counts them. It sends no cancel.
 
 Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
 The facts hold no account id, order or amount. A command that cannot go on prints one

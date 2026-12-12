@@ -18,7 +18,7 @@ from tests.e2e_tests.sim import (
     IB_STATE,
     FileClock,
     FileYahoo,
-    SimulatedSubmitter,
+    ScenarioSubmitter,
     read_control,
 )
 from tests.simulation.broker import SimulatedBroker, SimulatedIb
@@ -76,7 +76,7 @@ def run(argv: list[str]) -> int:
         del command
         return Ports(
             EndingBroker(folder, config.account),
-            SimulatedSubmitter(folder, config.gateway.client_id),
+            ScenarioSubmitter(folder, config.account, config.gateway.client_id),
             FileYahoo(folder),
             FileClock(folder),
         )

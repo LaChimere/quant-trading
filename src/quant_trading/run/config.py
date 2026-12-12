@@ -27,6 +27,7 @@ from quant_trading.common.checks import (
 from quant_trading.data.checks import CheckLimits
 from quant_trading.orders.planning import Limits
 from quant_trading.run.schedule import Frequency
+from quant_trading.submit.port import MAX_ACKNOWLEDGMENT_WAIT
 
 LIVE_PORTS = frozenset({4001, 7496})
 """The usual ports of a live Gateway and a live TWS; refused in paper mode."""
@@ -372,7 +373,14 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     timing = Timing(
         cutoff_lead=_seconds(timing_table, 'cutoff_lead_seconds'),
         send_margin=_seconds(timing_table, 'send_margin_seconds'),
-        acknowledgment_timeout=_seconds(timing_table, 'acknowledgment_timeout_seconds'),
+        # The submitter's port takes a wait of one second to ten minutes.
+        acknowledgment_timeout=timedelta(
+            seconds=timing_table.whole(
+                'acknowledgment_timeout_seconds',
+                minimum=1,
+                maximum=int(MAX_ACKNOWLEDGMENT_WAIT.total_seconds()),
+            )
+        ),
     )
     timing_table.done()
     history_years, check_limits = _data(root.table('data'))

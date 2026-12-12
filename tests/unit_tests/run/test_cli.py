@@ -12,7 +12,7 @@ import pytest
 from quant_trading.run.cli import PortsFactory, PortsNotBuiltError, main
 from quant_trading.run.rebalance import Ports
 from tests.e2e_tests.scenario import ACCOUNT, CONFIG, SPY, WINDOW
-from tests.e2e_tests.sim import FileClock, FileYahoo, SimulatedSubmitter
+from tests.e2e_tests.sim import FileClock, FileYahoo, ScenarioSubmitter
 from tests.simulation.broker import SimulatedBroker
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ def test_run_is_refused_until_its_ports_are_built(tmp_path: Path):
     ran = program('run', '--config', str(config))
 
     assert ran.returncode == 2
-    assert ran.stdout.startswith('usage: the run command waits for')
+    assert ran.stdout.startswith('usage: the run command waits for the yfinance reader')
     assert list(tmp_path.iterdir()) == [config]
 
 
@@ -100,7 +100,7 @@ def simulated(config: Config, command: str) -> Ports:
     del command
     return Ports(
         SimulatedBroker(Path('/nonexistent/ib.json'), config.account),
-        SimulatedSubmitter(Path('/nonexistent'), 17),
+        ScenarioSubmitter(Path('/nonexistent'), config.account, 17),
         FileYahoo(Path('/nonexistent')),
         FileClock(Path('/nonexistent')),
     )

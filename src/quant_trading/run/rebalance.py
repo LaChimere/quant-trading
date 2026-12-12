@@ -49,7 +49,6 @@ from quant_trading.ledger.store import (
 from quant_trading.orders.planning import PlanningStopError, Side, plan_orders
 from quant_trading.orders.states import BatchState, OrderState, Source
 from quant_trading.run.lock import RunLockLostError
-from quant_trading.run.ports import NodeStart, SubmitOutcome, SubmitterError
 from quant_trading.run.report import (
     Account,
     BatchReport,
@@ -72,16 +71,18 @@ from quant_trading.strategy.targets import (
     sizing_capital,
     target_shares,
 )
+from quant_trading.submit.port import NodeStart, Outcome, SubmitResult, SubmitterError
 lazy from quant_trading.broker.port import Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.lock import RunLock
-lazy from quant_trading.run.ports import Clock, SubmitResult, Submitter, YahooSource
+lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
 lazy from quant_trading.run.settle import Settled
 lazy from quant_trading.strategy.signals import MovingAverageSignal
+lazy from quant_trading.submit.port import Submitter
 
 MANUAL_STRATEGY = 'manual'
 """The strategy id of a target the owner set by hand (O7)."""
@@ -563,13 +564,13 @@ def _record(context: Context, client_order_id: str, result: SubmitResult) -> Non
     An order that was not sent stays planned and ends expired (section 4.3).
     """
     match result.outcome:
-        case SubmitOutcome.NOT_SENT:
+        case Outcome.NOT_SENT:
             return
-        case SubmitOutcome.ACKNOWLEDGED:
+        case Outcome.ACKNOWLEDGED:
             state = OrderState.SUBMITTED
-        case SubmitOutcome.DENIED:
+        case Outcome.DENIED:
             state = OrderState.DENIED
-        case SubmitOutcome.UNKNOWN:
+        case Outcome.UNKNOWN:
             state = OrderState.SUBMIT_UNKNOWN
     update = OrderUpdate(
         state, 0, Source.SUBMITTING_RUN, note=result.note, ids=result.ids
@@ -577,27 +578,34 @@ def _record(context: Context, client_order_id: str, result: SubmitResult) -> Non
     context.ledger.set_order_state(client_order_id, update, at=context.now())
 
 
-def _submit_one(context: Context, record: OrderRecord) -> SubmitOutcome:
+def _submit_one(context: Context, record: OrderRecord) -> Outcome:
     """Send one order and write its outcome to the ledger.
 
     Whatever goes wrong between handing the order over and recording the
     answer, the order may be at IB, so it is recorded as `submit_unknown`
-    and recovery settles it.
+    and recovery settles it. That holds for every error a submitter raises,
+    its `SubmitterError` and the port's `ValueError` for an order it will
+    not take included: the run cannot tell from the error whether the order
+    left.
     """
-    order = NewOrder(record.client_order_id, record.order, record.terms)
     try:
-        result = context.ports.submitter.submit(order)
+        result = context.ports.submitter.submit(record)
         _record(context, record.client_order_id, result)
     except Exception as error:  # noqa: BLE001 - any failure here leaves the order's fate unknown
         note = f'the submit failed: {type(error).__name__}'
-        unknown = SubmitResult(SubmitOutcome.UNKNOWN, note=note)
+        unknown = SubmitResult(Outcome.UNKNOWN, None, note)
         _record(context, record.client_order_id, unknown)
-        return SubmitOutcome.UNKNOWN
+        return Outcome.UNKNOWN
     return result.outcome
 
 
 def _send(context: Context, prepared: _Prepared) -> Ending:
-    """Send the planned orders, sells first, until one is not acknowledged."""
+    """Send the planned orders, sells first, until one is not acknowledged.
+
+    The run asks the cutoff and the kill switch before each order and ends
+    with what it found. The submitter asks both again, with the same clock,
+    right before the order leaves, and answers `not_sent`.
+    """
     ledger = context.ledger
     name = prepared.batch_id
     cutoff = ledger.batch(name).cutoff
@@ -611,7 +619,7 @@ def _send(context: Context, prepared: _Prepared) -> Ending:
         if ledger.kill_switch_is_set(context.account):
             return Ending(1, f'stopped: the kill switch was set after {sent} orders')
         outcome = _submit_one(context, record)
-        if outcome is not SubmitOutcome.ACKNOWLEDGED:
+        if outcome is not Outcome.ACKNOWLEDGED:
             return Ending(
                 1,
                 f'stopped: order {record.client_order_id} was {outcome}; '
@@ -628,7 +636,7 @@ def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
     # Every step uses one client id, one connection at a time (section 4.5).
     context.ports.broker.disconnect()
     try:
-        submitter.start(_node_start(context, prepared, plan))
+        _start(submitter, _node_start(context, prepared, plan))
         now = context.now()
         if now >= prepared.window.cutoff - timing.send_margin:
             ledger.set_batch_state(
@@ -648,6 +656,15 @@ def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
     if failure:
         return Ending(ending.status, f'{ending.line}; {failure}')
     return ending
+
+
+def _start(submitter: Submitter, start: NodeStart) -> None:
+    """Start the submitter; a start it refuses stops the batch like one that fails."""
+    try:
+        submitter.start(start)
+    except ValueError as error:
+        message = f'the submitter refused the batch: {error}'
+        raise RunStopError(message) from error
 
 
 def _stop_quietly(submitter: Submitter) -> str:

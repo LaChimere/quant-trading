@@ -1,6 +1,7 @@
 """Record types that several packages share, so that none has to import another for them."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 lazy from datetime import datetime
 lazy from decimal import Decimal
 
@@ -29,3 +30,39 @@ class Fill:
     at: datetime
     origin: str
     """Where the fill was read from, such as the API or the Flex query."""
+
+
+class OrderType(StrEnum):
+    """How an order is priced and where it fills."""
+
+    MARKET = 'market'
+    LIMIT = 'limit'
+    MARKET_ON_CLOSE = 'market_on_close'
+    LIMIT_ON_CLOSE = 'limit_on_close'
+
+
+class TimeInForce(StrEnum):
+    """How long an order stays at the exchange."""
+
+    OPENING_AUCTION = 'opening_auction'
+    """IB's `OPG`: with a market order this is market-on-open."""
+    DAY = 'day'
+
+
+@dataclass(frozen=True, slots=True)
+class OrderTerms:
+    """An order's type, time in force and limit price (design 8.4)."""
+
+    order_type: OrderType
+    time_in_force: TimeInForce
+    limit_price: Decimal | None = None
+    """Set for the two limit types and for no other."""
+
+
+@dataclass(frozen=True, slots=True)
+class IbIds:
+    """The ids an acknowledgment carries."""
+
+    client_id: int
+    venue_order_id: str
+    """`PERM-<permId>` once IB has assigned one, IB's order id before that."""

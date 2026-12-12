@@ -206,7 +206,7 @@ def test_a_position_the_ledger_does_not_know_stops_new_batches(scene: Scene):
 
 def test_a_run_ended_before_sending_never_sends_its_order(scene: Scene):
     """The crash drill, first half: planned and never sent is never resent."""
-    scene.control(crash='before_send')
+    scene.control(answer='crash_before_sending')
     assert scene.approve(BATCH).status == CRASH_STATUS
     assert order_state(scene) == (OrderState.PLANNED, 0)
     scene.control()
@@ -226,7 +226,7 @@ def test_a_run_ended_before_sending_never_sends_its_order(scene: Scene):
 
 def test_a_run_ended_after_sending_is_settled_from_ibs_record(scene: Scene):
     """The crash drill, second half: the order is at IB and recovery finds it there."""
-    scene.control(crash='after_send')
+    scene.control(answer='crash_after_sending')
     assert scene.approve(BATCH).status == CRASH_STATUS
     assert order_state(scene) == (OrderState.PLANNED, 0)
     scene.control()
@@ -335,7 +335,7 @@ def test_a_corrected_fill_counts_once(scene: Scene):
 
 def test_a_denied_order_is_final_and_the_week_is_not_sent_again(scene: Scene):
     """A denial is final at once, and a sent week is not prepared a second time."""
-    scene.control(outcome='denied')
+    scene.control(answer='deny')
     denied = scene.approve(BATCH)
     assert denied.status == 1
     assert f'order {ORDER} was denied' in denied.last_line
@@ -355,7 +355,7 @@ def test_an_order_without_an_acknowledgment_is_found_at_ib_by_the_next_run(
     scene: Scene,
 ):
     """submit_unknown is settled by recovery, not by the run that sent."""
-    scene.control(outcome='lost')
+    scene.control(answer='no_answer_listed')
     lost = scene.approve(BATCH)
     assert lost.status == 1
     assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
@@ -370,13 +370,20 @@ def test_an_order_without_an_acknowledgment_is_found_at_ib_by_the_next_run(
     scene.check_rules()
 
 
+@pytest.mark.parametrize('how', ['start_fails', 'spoil_start'])
 def test_a_node_that_does_not_start_stops_the_batch_and_a_rerun_prepares_another(
-    scene: Scene,
+    scene: Scene, how: str
 ):
-    """No order was planned, so a rerun before the cutoff may prepare a new batch."""
-    scene.control(start_fails=True)
+    """No order was planned, so a rerun before the cutoff may prepare a new batch.
+
+    A start the submitter refuses as a mistake of the caller's, a
+    `ValueError`, stops the batch like a node that fails to start.
+    """
+    scene.control(**{how: True})
     failed = scene.approve(BATCH)
     assert failed.status == 1
+    assert failed.last_line.startswith(f'stopped: batch {BATCH}: ')
+    assert 'Traceback' not in failed.output
     assert batch_state(scene) is BatchState.STOPPED
     scene.control()
 
@@ -530,6 +537,7 @@ TUESDAY, WEDNESDAY = date(2026, 12, 8), date(2026, 12, 9)
 PAIR = 'qt-paper-20261208-1'
 SELL, BUY = f'{PAIR}-1', f'{PAIR}-2'
 EXCHANGE = ('run', '--manual-target', f'{SPY}=0', '--manual-target', f'{QQQ}=3')
+AFTER_CUTOFF = eastern(WEDNESDAY, '09:30').isoformat()
 
 
 @pytest.fixture
@@ -567,21 +575,28 @@ def test_a_sell_is_sent_before_a_buy_and_both_are_settled(pair: Scene):
 
 
 @pytest.mark.parametrize(
-    ('outcome', 'first', 'reached_ib'),
+    ('asked', 'first', 'reached_ib'),
     [
-        ('denied', OrderState.DENIED, 0),
-        ('rejected', OrderState.SUBMIT_UNKNOWN, 0),
-        ('raises', OrderState.SUBMIT_UNKNOWN, 0),
-        ('breaks', OrderState.SUBMIT_UNKNOWN, 0),
-        ('lost', OrderState.SUBMIT_UNKNOWN, 1),
-        ('not_sent', OrderState.PLANNED, 0),
+        ({'answer': 'deny'}, OrderState.DENIED, 0),
+        ({'answer': 'reject'}, OrderState.SUBMIT_UNKNOWN, 0),
+        ({'answer': 'hold_inactive'}, OrderState.SUBMIT_UNKNOWN, 1),
+        ({'answer': 'raise'}, OrderState.SUBMIT_UNKNOWN, 1),
+        ({'answer': 'no_answer_listed'}, OrderState.SUBMIT_UNKNOWN, 1),
+        ({'answer': 'no_answer_lost'}, OrderState.SUBMIT_UNKNOWN, 0),
+        ({'answer': 'not an answer'}, OrderState.SUBMIT_UNKNOWN, 0),
+        ({'clock_becomes': AFTER_CUTOFF}, OrderState.PLANNED, 0),
     ],
 )
 def test_nothing_is_sent_after_an_order_that_was_not_acknowledged(
-    pair: Scene, outcome: str, first: OrderState, reached_ib: int
+    pair: Scene, asked: dict[str, str], first: OrderState, reached_ib: int
 ):
-    """Any outcome but an acknowledgment stops the sending; the rest stays planned."""
-    pair.control(outcome=outcome, on_call=1)
+    """Any outcome but an acknowledgment stops the sending; the rest stays planned.
+
+    The submitter's own errors count: a `ValueError` for a script it does not
+    know leaves the order's fate unknown to the run. The last case lets the
+    cutoff pass between the run's check and the submitter's.
+    """
+    pair.control(**asked, on_call=1)
 
     ran = pair.approve(PAIR, *EXCHANGE)
 

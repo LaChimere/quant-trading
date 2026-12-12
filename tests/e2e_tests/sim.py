@@ -2,8 +2,8 @@
 
 They keep their state in files of one folder beside the simulated IB's, so a
 test can change it between two runs of the command and a run that is ended
-half-way leaves it behind. The submitter here is private to these tests; the
-shared one comes with the Nautilus node (design section 4.5).
+half-way leaves it behind. The submitter is the shared simulated one
+(design section 4.9); `ScenarioSubmitter` scripts and watches it.
 """
 
 import dataclasses
@@ -12,36 +12,26 @@ import os
 import time
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn
 lazy from pathlib import Path
 
-from quant_trading.broker.port import BrokerExecution, BrokerOrder
+from quant_trading.broker.port import BrokerExecution
 from quant_trading.data.checks import Yahoo
-from quant_trading.ledger.store import IbIds, NewOrder, OrderType, TimeInForce
 from quant_trading.orders.planning import Side
-from quant_trading.run.ports import (
-    NodeStart,
-    SubmitOutcome,
-    SubmitResult,
-    SubmitterError,
-)
+from quant_trading.submit.port import Outcome
 from tests.simulation.broker import load, save
+from tests.simulation.submitter import SimulatedSubmitter
+lazy from quant_trading.submit.port import NodeStart, SubmitResult, SubmittableOrder
 
 IB_STATE = 'ib.json'
 CLOCK = 'clock.txt'
 YAHOO = 'yahoo.json'
 CONTROL = 'control.json'
-SENT = 'sent.jsonl'
+HANDED_OVER = 'handed_over.jsonl'
 CRASH_STATUS = 70
 PAUSED, RESUME = 'paused', 'resume'
 _PAUSE_SECONDS = 60
 """The exit status of a run that the control file ends half-way."""
-_FIRST_PERM_ID = 900_000
-_IB_TYPES = {
-    (OrderType.MARKET, TimeInForce.OPENING_AUCTION): ('MKT', 'OPG'),
-    (OrderType.MARKET, TimeInForce.DAY): ('MKT', 'DAY'),
-    (OrderType.MARKET_ON_CLOSE, TimeInForce.DAY): ('MOC', 'DAY'),
-}
 
 
 class FileClock:
@@ -93,32 +83,64 @@ def read_control(folder: Path) -> dict[str, Any]:
 
 
 def sent_orders(folder: Path) -> list[dict[str, Any]]:
-    """Return every order that reached the simulated IB, in the order sent."""
-    path = folder / SENT
+    """Return every order that reached the simulated IB, in the order sent.
+
+    Each holds the reference, side, contract and quantity as IB lists them,
+    the clock's time when the order was handed over, and the position held
+    then.
+    """
+    path = folder / HANDED_OVER
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    state = load(folder / IB_STATE)
+    listed = {
+        order.order_ref: order
+        for order in [*state.open_orders, *state.completed_orders]
+    }
+    sent: list[dict[str, Any]] = []
+    for text in path.read_text(encoding='utf-8').splitlines():
+        line = json.loads(text)
+        order = listed.get(line['ref'])
+        if order is not None:
+            sent.append(
+                line
+                | {
+                    'side': order.side.value,
+                    'contract': order.contract_id,
+                    'quantity': order.quantity,
+                }
+            )
+    return sent
 
 
-class SimulatedSubmitter:
-    """Put orders into the simulated IB's open-order list, as the node would.
+class ScenarioSubmitter:
+    """The shared simulated submitter, scripted by call and watched.
 
-    The control file can make it fail to start, deny or lose an order, or
-    end the process just before or just after an order reaches IB.
+    The submitter itself is `tests.simulation.submitter.SimulatedSubmitter`,
+    with the run's clock. This wrapper only prepares it and looks on: it
+    writes the answer a test asked for into the simulated IB's script under
+    the order's reference, lets time pass between the run's check and the
+    submitter's, notes when each order was handed over, and can wait after
+    an order so that a test can act between two orders. It answers nothing
+    itself.
     """
 
-    def __init__(self, folder: Path, client_id: int) -> None:
+    def __init__(self, folder: Path, account: str, client_id: int) -> None:
         self._folder = folder
-        self._client_id = client_id
-        self._start: NodeStart | None = None
+        self._inner = SimulatedSubmitter(
+            folder / IB_STATE,
+            account,
+            client_id=client_id,
+            now=FileClock(folder).now,
+            kill=_end_this_process,
+        )
         self._calls = 0
 
     def start(self, start: NodeStart) -> None:
-        """Start for one batch, unless the control file says the node fails."""
-        if read_control(self._folder).get('start_fails'):
-            message = 'the node did not start'
-            raise SubmitterError(message)
-        self._start = start
+        """Start the simulated submitter, with a start it refuses if the test asks."""
+        if read_control(self._folder).get('spoil_start'):
+            start = dataclasses.replace(start, prices={})
+        self._inner.start(start)
 
     def _asked(self, key: str) -> object:
         """Return a control value if it applies to this call."""
@@ -127,90 +149,33 @@ class SimulatedSubmitter:
             return None
         return control.get(key)
 
-    def _reach_ib(self, order: NewOrder) -> IbIds:
-        """Add the order to IB's open orders and note that it was sent."""
+    def _prepare(self, order: SubmittableOrder) -> None:
+        """Write what the test asked for this call where the submitter reads it."""
+        later = self._asked('clock_becomes')
+        if later is not None:
+            (self._folder / CLOCK).write_text(str(later), encoding='utf-8')
         path = self._folder / IB_STATE
         state = load(path)
-        known = [*state.open_orders, *state.completed_orders]
-        perm_id = _FIRST_PERM_ID + len(known) + 1
-        order_type, time_in_force = _IB_TYPES[
-            order.terms.order_type, order.terms.time_in_force
-        ]
-        state.open_orders.append(
-            BrokerOrder(
-                order_ref=order.client_order_id,
-                perm_id=perm_id,
-                order_id=len(known) + 1,
-                client_id=self._client_id,
-                contract_id=order.order.contract_id,
-                side=order.order.side,
-                quantity=order.order.quantity,
-                order_type=order_type,
-                time_in_force=time_in_force,
-                status='PreSubmitted',
-                filled_quantity=0,
-            )
-        )
-        save(state, path)
+        answer = self._asked('answer')
+        if answer is not None:
+            state.submissions[order.client_order_id] = str(answer)
+            save(state, path)
         line: dict[str, object] = {
             'ref': order.client_order_id,
-            'side': order.order.side.value,
-            'contract': order.order.contract_id,
-            'quantity': order.order.quantity,
             'at': FileClock(self._folder).now().isoformat(),
             'held': state.positions.get(order.order.contract_id, 0),
         }
-        with (self._folder / SENT).open('a', encoding='utf-8') as file:
+        with (self._folder / HANDED_OVER).open('a', encoding='utf-8') as file:
             file.write(json.dumps(line) + '\n')
-        return IbIds(self._client_id, f'PERM-{perm_id}')
 
-    def _instead(self, outcome: object) -> SubmitResult | None:
-        """Return what the control file asks for in place of sending, if anything."""
-        if outcome == 'raises':
-            message = 'the node lost its connection'
-            raise SubmitterError(message)
-        if outcome == 'breaks':
-            message = 'an error the port does not name'
-            raise RuntimeError(message)
-        answers = {
-            'not_sent': SubmitResult(SubmitOutcome.NOT_SENT, note='held back'),
-            'denied': SubmitResult(SubmitOutcome.DENIED, note='denied by the node'),
-            'rejected': SubmitResult(SubmitOutcome.UNKNOWN, note='rejected, no code'),
-        }
-        return answers.get(str(outcome))
-
-    def _refused(self, order: NewOrder, start: NodeStart) -> SubmitResult | None:
-        """Return the node's own refusal of an order, if it refuses."""
-        if start.kill_switch_is_set() or FileClock(self._folder).now() >= start.cutoff:
-            return SubmitResult(SubmitOutcome.NOT_SENT, note='not sent')
-        price = start.prices.get(order.order.contract_id)
-        if price is None:
-            return SubmitResult(SubmitOutcome.DENIED, note='no price for the order')
-        if order.order.quantity * price > start.max_notional_per_order:
-            return SubmitResult(SubmitOutcome.DENIED, note='above the notional limit')
-        return None
-
-    def submit(self, order: NewOrder) -> SubmitResult:
-        """Send one order, or do what the control file asks instead."""
-        start = self._start
-        if start is None:
-            message = 'the node is not started'
-            raise SubmitterError(message)
+    def submit(self, order: SubmittableOrder) -> SubmitResult:
+        """Hand one order to the simulated submitter."""
         self._calls += 1
-        if self._asked('crash') == 'before_send':
-            os._exit(CRASH_STATUS)
-        outcome = self._asked('outcome')
-        instead = self._refused(order, start) or self._instead(outcome)
-        if instead is not None:
-            return instead
-        ids = self._reach_ib(order)
-        if self._asked('crash') == 'after_send':
-            os._exit(CRASH_STATUS)
-        if outcome == 'lost':
-            return SubmitResult(SubmitOutcome.UNKNOWN, note='no acknowledgment in time')
-        if self._asked('pause'):
+        self._prepare(order)
+        result = self._inner.submit(order)
+        if result.outcome is Outcome.ACKNOWLEDGED and self._asked('pause'):
             self._pause()
-        return SubmitResult(SubmitOutcome.ACKNOWLEDGED, ids)
+        return result
 
     def _pause(self) -> None:
         """Wait, after an order was acknowledged, until the test says to go on."""
@@ -222,11 +187,13 @@ class SimulatedSubmitter:
             time.sleep(0.02)
 
     def stop(self) -> None:
-        """Forget the batch, unless the control file says stopping fails."""
-        self._start = None
-        if read_control(self._folder).get('stop_fails'):
-            message = 'the node did not stop'
-            raise SubmitterError(message)
+        """Stop the simulated submitter."""
+        self._inner.stop()
+
+
+def _end_this_process() -> NoReturn:
+    """End the process at once, with a status a test can tell from a failure."""
+    os._exit(CRASH_STATUS)
 
 
 def run_auction(

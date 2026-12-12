@@ -1,7 +1,8 @@
 """`python -m quant_trading`: the only place that builds the real ports.
 
-Design section 4.7. The order submitter (section 4.5) and the yfinance
-reader are not built yet, so `run` is refused here and `settle` works.
+Design section 4.7. The yfinance reader is not built yet, so `run` is refused
+here and `settle` works. The submitter is the Nautilus node of section 4.9,
+given the same clock as the run.
 """
 
 import sys
@@ -10,12 +11,18 @@ lazy from datetime import date
 
 from quant_trading.broker.ib import Connection, IbBroker, quiet_ib_logging
 from quant_trading.run.cli import RUN, PortsNotBuiltError, main
-from quant_trading.run.ports import SubmitterError
 from quant_trading.run.rebalance import Ports
 lazy from quant_trading.data.checks import Yahoo
-lazy from quant_trading.ledger.store import NewOrder
 lazy from quant_trading.run.config import Config
-lazy from quant_trading.run.ports import NodeStart, SubmitResult
+lazy from quant_trading.submit.nautilus import (
+    NautilusSubmitter,
+    NodeSettings,
+    ib_wiring,
+)
+
+_NODE_START_SECONDS = 60.0
+_NODE_STOP_SECONDS = 30.0
+"""How long the node may take to start and to end, as in the paper tests (section 9.1)."""
 
 
 class _SystemClock:
@@ -24,23 +31,6 @@ class _SystemClock:
     def now(self) -> datetime:
         """Return the present moment in UTC."""
         return datetime.now(UTC)
-
-
-class _NoSubmitter:
-    """Stands where the Nautilus node will; `settle` never calls it."""
-
-    def start(self, start: NodeStart) -> None:
-        """Refuse: there is nothing to start."""
-        message = f'no submitter is built to send batch {start.batch_id}'
-        raise SubmitterError(message)
-
-    def submit(self, order: NewOrder) -> SubmitResult:
-        """Refuse: there is nothing to send with."""
-        message = f'no submitter is built to send order {order.client_order_id}'
-        raise SubmitterError(message)
-
-    def stop(self) -> None:
-        """Do nothing."""
 
 
 class _NoYahoo:
@@ -56,23 +46,42 @@ def _ports(config: Config, command: str) -> Ports:
     """Build the real ports, refusing a command whose ports do not exist yet."""
     if command == RUN:
         message = (
-            'the run command waits for the order submitter and the yfinance '
-            'reader, which are not built yet; settle works'
+            'the run command waits for the yfinance reader, which is not '
+            'built yet; settle works'
         )
         raise PortsNotBuiltError(message)
     gateway = config.gateway
     quiet_ib_logging()
-    broker = IbBroker(
-        Connection(
-            host=gateway.host,
-            port=gateway.port,
-            client_id=gateway.client_id,
-            account=config.account,
-            connect_seconds=float(gateway.connect_seconds),
-            request_seconds=float(gateway.request_seconds),
-        )
+    connection = Connection(
+        host=gateway.host,
+        port=gateway.port,
+        client_id=gateway.client_id,
+        account=config.account,
+        connect_seconds=float(gateway.connect_seconds),
+        request_seconds=float(gateway.request_seconds),
     )
-    return Ports(broker, _NoSubmitter(), _NoYahoo(), _SystemClock())
+    clock = _SystemClock()
+    return Ports(
+        IbBroker(connection), _submitter(config, connection, clock), _NoYahoo(), clock
+    )
+
+
+def _submitter(
+    config: Config, connection: Connection, clock: _SystemClock
+) -> NautilusSubmitter:
+    """Build the Nautilus submitter; no node exists until a batch starts it.
+
+    The module is imported lazily, so Nautilus loads only once a node is built.
+    """
+    settings = NodeSettings(
+        instruments={
+            instrument.contract_id: instrument.nautilus_instrument
+            for instrument in config.instruments
+        },
+        start_seconds=_NODE_START_SECONDS,
+        stop_seconds=_NODE_STOP_SECONDS,
+    )
+    return NautilusSubmitter(settings, ib_wiring(connection), now=clock.now)
 
 
 if __name__ == '__main__':

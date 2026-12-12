@@ -53,6 +53,16 @@ def test_a_complete_file_is_read_with_its_hash_and_its_paths(tmp_path: Path):
         ('version = 1\n', '', 'configuration.version is missing'),
         ('cap = "20000"', 'cap = 20000', 'capital.cap must be text'),
         ('cap = "20000"', 'cap = "a lot"', 'capital.cap must be an amount'),
+        (
+            'acknowledgment_timeout_seconds = 10',
+            'acknowledgment_timeout_seconds = 0',
+            'timing.acknowledgment_timeout_seconds must be from 1 to 600',
+        ),
+        (
+            'acknowledgment_timeout_seconds = 10',
+            'acknowledgment_timeout_seconds = 601',
+            'timing.acknowledgment_timeout_seconds must be from 1 to 600',
+        ),
         ('cap = "20000"', 'cap = " 5 "', 'capital.cap must be an amount'),
         ('cap = "20000"', 'cap = "1_000"', 'capital.cap must be an amount'),
         ('cap = "20000"', 'cap = "1E+3"', 'capital.cap must be an amount'),

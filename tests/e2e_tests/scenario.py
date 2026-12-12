@@ -27,7 +27,14 @@ from tests.e2e_tests.sim import (
     YAHOO,
     sent_orders,
 )
-from tests.simulation.broker import HoursText, SimulatedIb, load, save
+from tests.simulation.broker import (
+    START_NODE,
+    STOP_NODE,
+    HoursText,
+    SimulatedIb,
+    load,
+    save,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 ET = ZoneInfo('America/New_York')
@@ -227,7 +234,20 @@ class Scene:
         (self.sim / YAHOO).write_text(json.dumps(answer if yahoo else {}))
 
     def control(self, **asked: object) -> None:
-        """Tell the simulated submitter what to do instead of sending."""
+        """Say what the simulated outside does differently, until told otherwise.
+
+        `start_fails` and `stop_fails` go into the simulated IB's own list
+        of what fails; the rest is read by the test command (`command.py`)
+        and by `ScenarioSubmitter`.
+        """
+        state = self.ib
+        state.failing -= {START_NODE, STOP_NODE}
+        state.failing |= {
+            name
+            for key, name in (('start_fails', START_NODE), ('stop_fails', STOP_NODE))
+            if asked.pop(key, None)
+        }
+        self.change_ib(state)
         (self.sim / CONTROL).write_text(json.dumps(asked))
 
     # The program.
