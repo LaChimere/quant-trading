@@ -965,7 +965,7 @@ def test_a_cancel_is_recorded_only_when_this_connection_can_send_it(world: World
     world.ib(*(listed(n) for n in range(1, count + 1)))
     ledger = Recording(count)
     at_once = kill.Timing(
-        term_seconds=5, lock_seconds=0.2, quiet_seconds=5, limit_seconds=0,
+        term_seconds=5, lock_seconds=0.2, quiet_seconds=0, limit_seconds=0,
         poll_seconds=1,
     )  # fmt: skip
 
@@ -1054,3 +1054,43 @@ def test_the_flag_stays_when_no_canceller_can_be_opened(world: World):
 
     assert report == kill.ClearReport(False, None, (), 'ConnectionRefusedError')  # noqa: FBT003
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
+def test_a_time_limit_shorter_than_the_quiet_time_is_refused():
+    """Two lists that far apart could never both be read."""
+    with pytest.raises(ValueError, match='limit_seconds must be at least'):
+        kill.Timing(
+            term_seconds=5, lock_seconds=0.2, quiet_seconds=5, limit_seconds=4,
+            poll_seconds=1,
+        )  # fmt: skip
+
+
+def test_kill_cancels_when_the_lock_file_cannot_be_opened(world: World):
+    """An error from the file system is treated like a lock that cannot be had."""
+    world.batch(1)
+    world.ib(listed(1))
+    in_the_way = world.lock_path.parent / 'file'
+    in_the_way.write_text('not a folder')
+    said: list[str] = []
+    tools = kill.Tools(
+        open_canceller=world.open_canceller,
+        now=lambda: NOW,
+        monotonic=world.clock.monotonic,
+        sleep=world.clock.sleep,
+        send_signal=world.send_signal,
+        say=said.append,
+    )
+
+    report = kill.kill(
+        ACCOUNT, CLIENT, 'drill', world.ledger, in_the_way / 'run.lock', TIMING, tools
+    )
+
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert world.open_refs() == []
+    assert report.confirmed is False
+    assert report.problem == 'the run lock could not be used: NotADirectoryError'
+    assert said[:2] == [
+        'the kill switch is set',
+        'the run lock could not be used: NotADirectoryError; cancelling all the same',
+    ]
+    assert said[2] == 'look 1: IB lists 1 program orders; 1 cancels sent so far'

@@ -113,6 +113,15 @@ class Timing:
         if self.poll_seconds <= 0:
             message = 'poll_seconds must be more than zero'
             raise ValueError(message)
+        if self.limit_seconds < self.quiet_seconds:
+            # Two lists that far apart could never both be read.
+            message = 'limit_seconds must be at least quiet_seconds'
+            raise ValueError(message)
+
+
+def _silent(line: str) -> None:
+    """Show nothing."""
+    del line
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +134,8 @@ class Tools:
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     send_signal: Callable[[int, int], None] = os.kill
+    say: Callable[[str], None] = _silent
+    """Show one line of progress; the tool can run for minutes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,8 +355,15 @@ def cancel_orders(
     quiet_since: float | None = None
     listed: list[ListedOrder] | None = None
     quiet = False
+    looks = 0
     while True:
         listed = cancelling.look()
+        looks += 1
+        count = 'an unknown number of' if listed is None else str(len(listed))
+        tools.say(
+            f'look {looks}: IB lists {count} program orders; '
+            f'{len(cancelling.sent)} cancels sent so far'
+        )
         moment = tools.monotonic()
         if listed or listed is None or cancelling.problems:
             quiet_since = None
@@ -392,16 +410,24 @@ def kill(
     ledger.set_kill_switch(
         account, is_set=True, reason=reason or NO_REASON, at=tools.now()
     )
+    tools.say('the kill switch is set')
     try:
         lock = end_run(lock_path, timing, tools)
-    except RunLockHeldError:
+    except (RunLockHeldError, OSError) as error:
+        # A lock file that cannot be opened is no reason to leave orders working.
+        no_lock = (
+            _NO_LOCK
+            if isinstance(error, RunLockHeldError)
+            else f'the run lock could not be used: {type(error).__name__}'
+        )
+        tools.say(f'{no_lock}; cancelling all the same')
         report = cancel_orders(account, client_id, ledger, timing, tools)
         return CancelReport(
             report.cancels_sent,
             report.still_listed,
             report.unsettled,
             report.quiet,
-            f'{_NO_LOCK}; {report.problem}' if report.problem else _NO_LOCK,
+            f'{no_lock}; {report.problem}' if report.problem else no_lock,
         )
     with lock:
         return cancel_orders(account, client_id, ledger, timing, tools)

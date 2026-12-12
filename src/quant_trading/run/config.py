@@ -407,6 +407,86 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     )
 
 
+def _read(path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Return a configuration file's bytes and its values."""
+    try:
+        raw = path.read_bytes()
+        return raw, tomllib.loads(raw.decode('utf-8'))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        message = f'the configuration file cannot be read: {type(error).__name__}'
+        raise ConfigError(message) from error
+
+
+@dataclass(frozen=True, slots=True)
+class KillConfig:
+    """The part of a configuration the kill switch's commands work with."""
+
+    mode: Mode
+    account: str
+    gateway: Gateway
+    paths: Paths
+    acknowledgment_timeout: timedelta
+
+
+def _kill_config(root: _Table, base: Path) -> KillConfig:
+    try:
+        mode = Mode(root.text('mode'))
+    except ValueError as error:
+        message = 'mode must be paper or live'
+        raise ConfigError(message) from error
+    account = root.table('account').text('id', _ACCOUNT)
+    gateway = _gateway(root.table('gateway'))
+    if mode is Mode.PAPER:
+        _check_paper(account, gateway)
+    paths_table = root.table('paths')
+    paths = Paths(
+        ledger=_path(paths_table, 'ledger', base),
+        locks=_path(paths_table, 'locks', base),
+        snapshots=_path(paths_table, 'snapshots', base),
+        reports=_path(paths_table, 'reports', base),
+    )
+    timeout = root.table('timing').whole(
+        'acknowledgment_timeout_seconds',
+        minimum=1,
+        maximum=int(MAX_ACKNOWLEDGMENT_WAIT.total_seconds()),
+    )
+    return KillConfig(mode, account, gateway, paths, timedelta(seconds=timeout))
+
+
+def load_flag_config(path: Path) -> tuple[str, Path]:
+    """Read only the account id and the ledger's path.
+
+    This is all it takes to set the kill switch, when the rest of what the
+    kill switch needs cannot be read.
+    """
+    _, values = _read(path)
+    try:
+        root = _Table('configuration', values)
+        account = root.table('account').text('id', _ACCOUNT)
+        return account, _path(root.table('paths'), 'ledger', path.resolve().parent)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from error
+
+
+def load_kill_config(path: Path) -> KillConfig:
+    """Read from a configuration file only what the kill switch needs.
+
+    The account, the Gateway, the paths and the acknowledgment timeout are
+    checked as `load_config` checks them. Everything else in the file is
+    left unread, so a mistake in the strategy, the limits or the data
+    checks cannot keep the kill switch from being set.
+    """
+    _, values = _read(path)
+    try:
+        return _kill_config(_Table('configuration', values), path.resolve().parent)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from error
+
+
 def load_config(path: Path) -> Config:
     """Read and check a configuration file.
 
@@ -414,12 +494,7 @@ def load_config(path: Path) -> Config:
     unknown key, a value of the wrong kind and limits that contradict each
     other all raise `ConfigError`.
     """
-    try:
-        raw = path.read_bytes()
-        values = tomllib.loads(raw.decode('utf-8'))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        message = f'the configuration file cannot be read: {type(error).__name__}'
-        raise ConfigError(message) from error
+    raw, values = _read(path)
     try:
         return _build(
             _Table('configuration', values),
@@ -502,7 +577,7 @@ def unignored_inside_a_working_copy(path: Path) -> bool:
     return ignored.returncode == 1
 
 
-def check_paths_are_private(config_file: Path, config: Config) -> None:
+def check_paths_are_private(config_file: Path, config: Config | KillConfig) -> None:
     """Refuse a configuration, ledger, lock, snapshot or report path git could commit.
 
     The files the run writes beside the named ones are asked about too:
