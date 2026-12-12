@@ -43,6 +43,12 @@ def test_settings_come_from_the_environment_and_only_the_host_has_a_default():
     assert settings_from(ENV | {'QT_IB_HOST': 'gateway.test'}).host == 'gateway.test'
 
 
+@pytest.mark.parametrize('account', ['DU1234567', 'DUK000001'])
+def test_a_paper_id_may_have_one_letter_after_du(account: str):
+    """IB issues paper ids of both forms."""
+    assert settings_from(ENV | {'QT_IB_ACCOUNT': account}).account == account
+
+
 @pytest.mark.parametrize('missing', ['QT_IB_PORT', 'QT_IB_CLIENT_ID', 'QT_IB_ACCOUNT'])
 def test_a_missing_setting_stops_the_command(missing: str):
     """Nothing is guessed."""
@@ -54,16 +60,29 @@ def test_a_missing_setting_stops_the_command(missing: str):
 
 @pytest.mark.parametrize(
     'account',
-    ['U1234567', 'DF123456', 'du123', 'DU12x', ' DU123', 'I123', 'DU123\n', 'DU'],
+    [
+        'U1234567',
+        'DF123456',
+        'du123',
+        'DU12x',
+        ' DU123',
+        'I123',
+        'DU123\n',
+        'DU',
+        'DUK',
+        'DUk123',
+        'DUKK123',
+        'UK123456',
+    ],
 )
 def test_an_account_id_that_does_not_look_like_a_paper_id_stops_the_command(
     account: str,
 ):
-    """The form is DU and digits; the message does not repeat what was given."""
+    """The form is DU, at most one letter, then digits; the message does not repeat what was given."""
     with pytest.raises(PaperOnlyError) as refused:
         settings_from(ENV | {'QT_IB_ACCOUNT': account})
 
-    assert account == 'DU' or account.strip() not in str(refused.value)
+    assert account in {'DU', 'DUK'} or account.strip() not in str(refused.value)
 
 
 @pytest.mark.parametrize('port', ['4001', '7496'])

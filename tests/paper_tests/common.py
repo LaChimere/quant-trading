@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / 'paper_results'
 LIVE_PORTS = frozenset({4001, 7496})
 """The usual ports of a live IB Gateway and a live TWS."""
-_PAPER_ID = re.compile(r'DU[0-9]+')
+_PAPER_ID = re.compile(r'DU[A-Z]?[0-9]+')
 _LIVE_TYPE_WORDS = ('LIVE',)
 _ALLOWED_TEXT = re.compile(r'[A-Za-z0-9 _.:;,/+\-]*')
 _MAX_TEXT = 4000
@@ -78,7 +78,7 @@ def settings_from(environment: Mapping[str, str]) -> Settings:
         raise PaperOnlyError(message)
     account = environment.get('QT_IB_ACCOUNT', '')
     if not _PAPER_ID.fullmatch(account):
-        message = 'QT_IB_ACCOUNT must be a paper account id: DU followed by digits'
+        message = 'QT_IB_ACCOUNT must be a paper account id: DU, at most one letter, then digits'
         raise PaperOnlyError(message)
     if port in LIVE_PORTS:
         message = f'port {port} is a usual live port; paper commands refuse it'

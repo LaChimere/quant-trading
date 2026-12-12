@@ -61,7 +61,7 @@ an order. Before running them:
 ```text
 QT_IB_PORT=4002
 QT_IB_CLIENT_ID=17
-QT_IB_ACCOUNT=<the paper account id, DU and digits>
+QT_IB_ACCOUNT=<the paper account id: DU, sometimes one letter, then digits>
 ```
 
 Run them from the repository's root:
