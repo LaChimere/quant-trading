@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 from quant_trading.broker.ib import Connection, IbBroker, quiet_ib_logging
 from quant_trading.data.yahoo import YfinanceSource
-from quant_trading.run.cli import RUN, PortsNotBuiltError, main
+from quant_trading.run.cli import SETTLE, PortsNotBuiltError, main
 from quant_trading.run.config import Mode
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
@@ -22,6 +22,15 @@ lazy from quant_trading.submit.nautilus import (
     ib_wiring,
 )
 lazy from quant_trading.submit.port import NodeStart, SubmitResult, SubmittableOrder
+
+LIVE_COMMANDS = frozenset({SETTLE})
+"""The commands that may run on a live account: each is named here on purpose.
+
+Whatever is not listed is refused there, so a new command that can send an
+order is refused until someone decides otherwise. `settle` only reads IB. A
+command that only cancels, such as the kill switch, belongs here too: the
+emergency stop must never be refused on a live account.
+"""
 
 _NODE_START_SECONDS = 60.0
 _NODE_STOP_SECONDS = 30.0
@@ -37,12 +46,12 @@ class _SystemClock:
 
 
 def _ports(config: Config, command: str) -> Ports:
-    """Build the real ports, refusing a run that would send in a live account."""
-    if command == RUN and config.mode is Mode.LIVE:
+    """Build the real ports, refusing in a live account all but the named commands."""
+    if config.mode is Mode.LIVE and command not in LIVE_COMMANDS:
         message = (
-            'run is not enabled for a live account: the controls that design '
-            'section 6 lists before the first live run are not in place; '
-            'settle works'
+            f'{command} is not enabled for a live account: the controls that '
+            'design section 6 lists before the first live run are not in '
+            f'place; enabled there: {", ".join(sorted(LIVE_COMMANDS))}'
         )
         raise PortsNotBuiltError(message)
     gateway = config.gateway

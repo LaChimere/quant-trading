@@ -2,6 +2,7 @@
 
 import io
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -35,18 +36,44 @@ def program(*arguments: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_run_on_a_live_account_is_refused_and_touches_nothing(tmp_path: Path):
-    """The controls before a first live run are not in place (design section 6)."""
+def live(folder: Path, port: int) -> Path:
+    """Write a live configuration with an invented account id."""
     text = CONFIG.format(account='U7654321', spy=SPY, window=WINDOW)
-    config = tmp_path / 'live.toml'
-    config.write_text(text.replace('mode = "paper"', 'mode = "live"'))
+    text = text.replace('mode = "paper"', 'mode = "live"')
+    config = folder / 'live.toml'
+    config.write_text(text.replace('port = 4002', f'port = {port}'))
+    return config
 
-    ran = program('run', '--config', str(config))
 
+def test_run_on_a_live_account_is_refused_and_touches_nothing(tmp_path: Path):
+    """The controls before a first live run are not in place (design section 6).
+
+    The Gateway of the configuration is a socket of this test's, which
+    shows that the refused run never connected.
+    """
+    with socket.create_server(('127.0.0.1', 0)) as gateway:
+        gateway.settimeout(0)
+        config = live(tmp_path, gateway.getsockname()[1])
+
+        ran = program('run', '--config', str(config))
+
+        with pytest.raises(BlockingIOError):
+            gateway.accept()
     assert ran.returncode == 2
-    assert ran.stdout.startswith('usage: run is not enabled for a live account')
-    assert ran.stdout.count('\n') == 1
+    assert ran.stdout == (
+        'usage: run is not enabled for a live account: the controls that design '
+        'section 6 lists before the first live run are not in place; enabled '
+        'there: settle\n'
+    )
     assert list(tmp_path.iterdir()) == [config]
+
+
+def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):
+    """It only reads IB; here it gets as far as the Gateway, which is not there."""
+    ran = program('settle', '--config', str(live(tmp_path, 9)))
+
+    assert ran.returncode == 1
+    assert ran.stdout.startswith('stopped: ')
 
 
 @pytest.mark.parametrize('command', ['run', 'settle'])

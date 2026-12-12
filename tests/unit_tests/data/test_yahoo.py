@@ -1,8 +1,12 @@
 """The yfinance reader (design section 4.6, rule 5). All values are invented."""
 
+import importlib
 import sys
+import threading
+import warnings
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -136,6 +140,7 @@ def test_yfinance_is_asked_for_unadjusted_unrepaired_daily_bars(
     """The defaults would give dividend-adjusted closes; the end day is exclusive."""
     module: ModuleType = type(sys)('yfinance')
     module.__dict__['Ticker'] = _Ticker
+    module.__dict__['config'] = SimpleNamespace(debug=SimpleNamespace())
     monkeypatch.setitem(sys.modules, 'yfinance', module)
 
     fetch_from_yfinance('SPY', FIRST, LAST)
@@ -149,7 +154,56 @@ def test_yfinance_is_asked_for_unadjusted_unrepaired_daily_bars(
             'auto_adjust': False,
             'repair': False,
             'actions': True,
-            'raise_errors': True,
             'timeout': yahoo.REQUEST_SECONDS,
         },
     )
+    assert module.config.debug.hide_exceptions is False
+
+
+def test_the_request_raises_no_warning_and_no_failure_is_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The real yfinance, cut off before its first request, with warnings as errors.
+
+    A ticker without a time zone is how yfinance sees a symbol it cannot
+    look up; it raises only because the reader told it not to hide failures.
+    """
+    real: Any = importlib.import_module('yfinance')
+
+    def no_time_zone(ticker: object, timeout: object = None) -> None:
+        del ticker, timeout
+
+    monkeypatch.setattr(real.Ticker, '_get_ticker_tz', no_time_zone)
+    before = real.config.debug.hide_exceptions
+    real.config.debug.hide_exceptions = True
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with pytest.raises(real.exceptions.YFTzMissingError):
+                fetch_from_yfinance('SPY', FIRST, LAST)
+    finally:
+        real.config.debug.hide_exceptions = before
+
+
+def test_a_fund_distribution_of_capital_gains_counts_as_a_dividend_day():
+    """A fund's frame has a `Capital Gains` column beside `Dividends`."""
+    answer = to_yahoo(frame(**{'Capital Gains': [0.0, 0.0, 0.0, 0.5]}))
+
+    assert answer.dividend_days == {date(2026, 12, 2), date(2026, 12, 4)}
+    with pytest.raises(ValueError, match='finite'):
+        to_yahoo(frame(**{'Capital Gains': [0.0, float('nan'), 0.0, 0.0]}))
+
+
+def test_an_answer_that_does_not_come_in_time_is_no_answer():
+    """The run holds its lock and its IB connection while it waits, so it stops waiting."""
+    release = threading.Event()
+
+    def slow(symbol: str, first: date, last: date) -> object:
+        del symbol, first, last
+        release.wait(30)
+        return frame()
+
+    try:
+        assert YfinanceSource(slow, seconds=0.05).history('SPY', FIRST, LAST) is None
+    finally:
+        release.set()
