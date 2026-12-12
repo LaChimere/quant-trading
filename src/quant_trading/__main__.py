@@ -7,9 +7,12 @@ place; `settle`, which sends nothing, works on both, and so do the kill
 switch's `kill`, `cancel` and `clear` (section 4.4), which only cancel.
 """
 
+import os
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
+from quant_trading.broker.flex import source_from
 from quant_trading.broker.ib import (
     Connection,
     IbBroker,
@@ -42,6 +45,8 @@ which asks no mode, and so this gate never sees them. The emergency stop
 must never be refused on a live account.
 """
 
+DOTENV = '.env'
+"""The git-ignored file, in the working directory, that may hold the Flex token."""
 _NODE_START_SECONDS = 60.0
 _NODE_STOP_SECONDS = 30.0
 """How long the node may take to start and to end, as in the paper tests (section 9.1)."""
@@ -92,7 +97,8 @@ def _ports(config: Config, command: str) -> Ports:
     connection = _connection(config, config.gateway.client_id)
     clock = _SystemClock()
     submitter = _NodeOnDemand(config, connection, clock)
-    return Ports(IbBroker(connection), submitter, YfinanceSource(), clock)
+    flex = source_from(os.environ, Path(DOTENV))
+    return Ports(IbBroker(connection), submitter, YfinanceSource(), clock, flex)
 
 
 class _NodeOnDemand:
