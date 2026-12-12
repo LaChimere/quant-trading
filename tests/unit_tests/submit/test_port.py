@@ -61,15 +61,30 @@ def test_at_the_cutoff_the_cutoff_has_passed():
     assert refused == SubmitResult(Outcome.NOT_SENT, None, 'the cutoff has passed')
 
 
-def test_the_kill_switch_is_asked_for_each_order_and_stops_only_that_one():
-    """The flag is read anew before every order."""
-    flag = iter([True, False])
-    session = Session(start(kill_switch_is_set=lambda: next(flag)))
+@pytest.mark.parametrize(
+    ('changes', 'now', 'reason'),
+    [
+        ({'kill_switch_is_set': [True, False]}, BEFORE, 'the kill switch is set'),
+        ({}, CUTOFF, 'the cutoff has passed'),
+    ],
+)
+def test_an_order_held_back_ends_the_sending_for_good(
+    changes: dict[str, Any], now: datetime, reason: str
+):
+    """A flag that is cleared, or a clock set back, lets no later order out."""
+    flags = iter(changes.get('kill_switch_is_set', [False, False]))
+    session = Session(start(kill_switch_is_set=lambda: next(flags, False)))
 
-    refused = session.refusal(order(1), now=BEFORE)
+    first = session.refusal(order(1), now=now)
+    second = session.refusal(order(2), now=BEFORE)
+    again = session.refusal(order(1), now=BEFORE)
 
-    assert refused == SubmitResult(Outcome.NOT_SENT, None, 'the kill switch is set')
-    assert session.refusal(order(2), now=BEFORE) is None
+    assert first == SubmitResult(Outcome.NOT_SENT, None, reason)
+    held = SubmitResult(
+        Outcome.NOT_SENT, None, f'order {BATCH}-1 was not sent: {reason}'
+    )
+    assert second == held
+    assert again == held
 
 
 @pytest.mark.parametrize('outcome', [Outcome.DENIED, Outcome.UNKNOWN])
@@ -87,13 +102,66 @@ def test_after_an_order_that_was_not_acknowledged_nothing_goes(outcome: Outcome)
     assert session.refusal(order(3), now=BEFORE) == refused
 
 
-def test_an_acknowledgment_and_an_order_not_sent_stop_nothing():
-    """Only a denial or an unknown outcome ends the sending."""
+def test_an_acknowledgment_stops_nothing():
+    """Only an order that was not acknowledged ends the sending."""
     session = Session(start())
     session.record(order(1), ACKNOWLEDGED)
-    session.record(order(2), SubmitResult(Outcome.NOT_SENT, None, 'why'))
 
-    assert session.refusal(order(3), now=BEFORE) is None
+    assert session.refusal(order(2), now=BEFORE) is None
+
+
+def test_an_order_the_node_gave_back_unsent_ends_the_sending():
+    """As when the node finds the cutoff passed right before the order leaves."""
+    session = Session(start())
+    session.refusal(order(1), now=BEFORE)
+    session.record(
+        order(1), SubmitResult(Outcome.NOT_SENT, None, 'the cutoff has passed')
+    )
+
+    assert session.refusal(order(2), now=BEFORE) == SubmitResult(
+        Outcome.NOT_SENT, None, f'order {BATCH}-1 was not sent: the cutoff has passed'
+    )
+
+
+def test_send_hands_over_only_an_order_that_may_go_and_records_the_result():
+    """The one call a submitter makes applies the rules on both sides of the hand-over."""
+    session = Session(start())
+    handed: list[int] = []
+
+    def hand_over(number: int, result: SubmitResult) -> SubmitResult:
+        handed.append(number)
+        return result
+
+    unknown = SubmitResult(Outcome.UNKNOWN, None, 'why')
+    first = session.send(
+        order(1), now=BEFORE, hand_over=lambda: hand_over(1, ACKNOWLEDGED)
+    )
+    second = session.send(order(2), now=BEFORE, hand_over=lambda: hand_over(2, unknown))
+    third = session.send(
+        order(3), now=BEFORE, hand_over=lambda: hand_over(3, ACKNOWLEDGED)
+    )
+
+    assert (first, second) == (ACKNOWLEDGED, unknown)
+    assert third.outcome is Outcome.NOT_SENT
+    assert handed == [1, 2]
+
+
+@pytest.mark.parametrize('failure', [RuntimeError, KeyboardInterrupt])
+def test_a_hand_over_that_raises_ends_the_sending(failure: type[BaseException]):
+    """The order may have left, so nothing follows it; the error is passed on."""
+    session = Session(start())
+
+    def broken() -> SubmitResult:
+        raise failure
+
+    with pytest.raises(failure):
+        session.send(order(1), now=BEFORE, hand_over=broken)
+
+    assert session.refusal(order(2), now=BEFORE) == SubmitResult(
+        Outcome.NOT_SENT, None, f'the hand-over of order {BATCH}-1 failed'
+    )
+    with pytest.raises(ValueError, match='already handed over'):
+        session.refusal(order(1), now=BEFORE)
 
 
 def test_record_hands_the_result_back():
@@ -108,15 +176,6 @@ def test_an_order_cannot_be_handed_over_twice():
 
     with pytest.raises(ValueError, match='already handed over'):
         session.refusal(order(1), now=BEFORE)
-
-
-def test_an_order_that_was_refused_may_be_handed_over_again():
-    """An order that never left is not remembered as handed over."""
-    flag = iter([True, False])
-    session = Session(start(kill_switch_is_set=lambda: next(flag)))
-    session.refusal(order(1), now=BEFORE)
-
-    assert session.refusal(order(1), now=BEFORE) is None
 
 
 @pytest.mark.parametrize(

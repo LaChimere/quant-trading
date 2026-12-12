@@ -144,9 +144,11 @@ class ListedOrder:
 class Canceller(Protocol):
     """Cancel open orders of one account, under one client id (design section 4.4).
 
-    IB takes a cancel only from the client id that placed the order, so one
-    canceller serves the orders of one client id. A cancel is a request: it
-    counts only when a later list no longer shows the order.
+    IB takes a cancel by order id, and an order id belongs to the client id
+    that placed the order (design section 4.5, [R7]; b), so one canceller
+    serves the orders of one client id. A cancel is a request: IB refuses
+    one with an error message and no failed call, so it counts only when a
+    later list, read on a new connection, no longer shows the order.
     """
 
     def connect(self) -> None:

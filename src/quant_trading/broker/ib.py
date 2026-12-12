@@ -488,12 +488,27 @@ class IbBroker:
         return hours_from(self._details(contract_id)[1])
 
 
+MAX_CANCELS_PER_CONNECTION = 20
+"""How many cancels one connection sends.
+
+ib_async sends at most 45 messages a second and queues the rest; a
+disconnect drops what is still queued, without a word. Staying well below
+that leaves nothing in the queue. The orders beyond it are cancelled over
+the next connection.
+"""
+
+
 class IbCanceller:
     """Cancel one account's open orders through ib_async, under one client id.
 
     A cancel changes ib_async's own record of the order at once, before IB
-    has answered. So a canceller is connected, asked for the list, used for
-    its cancels and disconnected; the next list is read on a new connection.
+    has answered. So a canceller is connected, asked for the list once, used
+    for its cancels and disconnected; after a cancel it refuses to list
+    again, and the next list is read on a new connection.
+
+    IB answers a cancel it refuses with an error message, not with a failed
+    request, so `cancel` returning says only that the cancel was written to
+    the connection. Whether it worked shows in a later list.
     """
 
     def __init__(self, connection: Connection, *, gateway: IB | None = None) -> None:
@@ -501,7 +516,8 @@ class IbCanceller:
         self._connection = connection
         self._given = gateway
         self._ib: IB | None = None
-        self._listed: dict[tuple[int, int], Order] = {}
+        self._listed: dict[int, tuple[ListedOrder, Order]] = {}
+        self._cancels = 0
 
     def connect(self) -> None:
         """Connect without fetching anything, then check the managed accounts."""
@@ -514,19 +530,31 @@ class IbCanceller:
         """Close the connection; does nothing when there is none."""
         ib, self._ib = self._ib, None
         self._listed = {}
+        self._cancels = 0
         if ib is not None:
             ib.disconnect()
 
     def listed_orders(self) -> list[ListedOrder]:
         """Ask IB for the raw open-order list of every client."""
+        if self._cancels:
+            message = (
+                'a cancel was sent on this connection; the open orders can '
+                'be read again only on a new one'
+            )
+            raise BrokerError(message)
+        # A list that fails must not leave the one before it cancellable.
+        self._listed = {}
         trades = _asked(self._ib, 'the open orders', lambda ib: ib.reqAllOpenOrders())
         listed: list[ListedOrder] = []
-        held: dict[tuple[int, int], Order] = {}
+        held: dict[int, tuple[ListedOrder, Order]] = {}
         for trade in trades:
             order = listed_from(trade, self._connection.account)
             listed.append(order)
-            if order.client_id is not None and order.order_id is not None:
-                held[order.client_id, order.order_id] = trade.order
+            if (
+                order.client_id == self._connection.client_id
+                and order.order_id is not None
+            ):
+                held[order.order_id] = (order, trade.order)
         self._listed = held
         return listed
 
@@ -538,8 +566,17 @@ class IbCanceller:
                 'placed with, by its order id'
             )
             raise BrokerError(message)
-        held = self._listed.get((self._connection.client_id, order.order_id))
-        if held is None:
+        # The whole record must be the listed one: an order id alone could be
+        # one that IB has since given to another order.
+        known, held = self._listed.get(order.order_id, (None, None))
+        if held is None or known != order:
             message = 'the order to cancel was not in the last list of open orders'
             raise BrokerError(message)
+        if self._cancels >= MAX_CANCELS_PER_CONNECTION:
+            message = (
+                f'{MAX_CANCELS_PER_CONNECTION} cancels were sent on this '
+                'connection; the rest need a new one'
+            )
+            raise BrokerError(message)
+        self._cancels += 1
         _asked(self._ib, 'the cancel', lambda ib: ib.cancelOrder(held))

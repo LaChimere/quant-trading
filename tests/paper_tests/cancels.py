@@ -85,6 +85,12 @@ def main(argv: list[str]) -> None:
     except (PaperOnlyError, BrokerError) as error:
         gateway.stop(_NOT_REPORTABLE.sub(' ', str(error)))
         return
+    except KeyboardInterrupt:
+        gateway.stop('interrupted; nothing is reported')
+        return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(gateway.unanswered(error))
+        return
     write_result(
         'cancels',
         'list',

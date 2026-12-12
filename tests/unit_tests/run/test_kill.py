@@ -11,11 +11,16 @@ import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
-from quant_trading.broker.port import AccountSummary, BrokerOrder
+from quant_trading.broker.port import (
+    AccountSummary,
+    BrokerError,
+    BrokerOrder,
+    ListedOrder,
+)
 from quant_trading.ledger.store import (
     MARKET_ON_OPEN,
     Ledger,
@@ -29,9 +34,12 @@ from quant_trading.run import kill
 from quant_trading.run.lock import RunLock, RunLockHeldError, holder
 from tests.simulation.broker import CONNECT, LIST_ORDERS, SimulatedIb, load, save
 from tests.simulation.canceller import PENDING, TOO_LATE, SimulatedCanceller
+from tests.simulation.submitter import fill
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
+
+    from quant_trading.broker.port import Canceller
 
 ROOT = Path(__file__).resolve().parents[3]
 ACCOUNT = 'DU0000001'
@@ -89,7 +97,8 @@ class World:
         """Create an empty ledger and an IB without orders."""
         self.state_path = directory / 'ib.json'
         self.lock_path = directory / 'run.lock'
-        self.ledger = Ledger.create(directory / 'ledger.sqlite')
+        self.ledger_path = directory / 'ledger.sqlite'
+        self.ledger = Ledger.create(self.ledger_path)
         self.clock = Clock()
         self.connections: list[int] = []
         self.lock_holders: list[int | None] = []
@@ -165,6 +174,22 @@ class World:
         state.cancellations.update(script)
         save(state, self.state_path)
 
+    def fail(self, *names: str) -> None:
+        """Say which calls of the simulated IB fail from now on."""
+        state = load(self.state_path)
+        state.failing = set(names)
+        save(state, self.state_path)
+
+    def tools_with(self, open_canceller: Callable[[int], Canceller]) -> kill.Tools:
+        """Return the world's tools with another way to open a canceller."""
+        return kill.Tools(
+            open_canceller=open_canceller,
+            now=lambda: NOW,
+            monotonic=self.clock.monotonic,
+            sleep=self.clock.sleep,
+            send_signal=self.send_signal,
+        )
+
     def open_refs(self) -> list[str]:
         """Return the references IB still lists as open."""
         return [order.order_ref for order in load(self.state_path).open_orders]
@@ -222,23 +247,27 @@ def test_with_nothing_open_it_confirms_after_two_looks_far_enough_apart(world: W
     assert len(world.connections) == TIMING.quiet_seconds + 1
 
 
-def test_the_flag_is_set_before_anything_else(world: World):
-    """A run that reads the flag sends nothing more, whatever happens next."""
+def test_the_flag_is_set_and_committed_before_the_run_is_signalled(
+    world: World, run_holding_the_lock: Callable[[str], subprocess.Popen[str]]
+):
+    """Another connection to the ledger, as the run has one, reads the flag by then."""
+    run_holding_the_lock('polite')
     seen: list[bool] = []
-    tools = kill.Tools(
-        open_canceller=lambda client_id: (
-            seen.append(world.ledger.kill_switch_is_set(ACCOUNT)),
-            world.open_canceller(client_id),
-        )[1],
-        now=lambda: NOW,
-        monotonic=world.clock.monotonic,
-        sleep=world.clock.sleep,
-    )
 
-    kill.kill(ACCOUNT, CLIENT, 'drill', world.ledger, world.lock_path, TIMING, tools)
+    def send(pid: int, number: int) -> None:
+        other = Ledger.open(world.ledger_path)
+        try:
+            seen.append(other.kill_switch_is_set(ACCOUNT))
+        finally:
+            other.close()
+        os.kill(pid, number)
 
-    assert seen
-    assert all(seen)
+    timing, tools = real_time(world, term_seconds=10)
+    tools = kill.Tools(tools.open_canceller, tools.now, send_signal=send)
+
+    kill.kill(ACCOUNT, CLIENT, 'drill', world.ledger, world.lock_path, timing, tools)
+
+    assert seen == [True]
 
 
 def test_the_tool_holds_the_run_lock_while_it_cancels_and_gives_it_back(world: World):
@@ -366,23 +395,220 @@ def test_an_order_of_no_program_batch_is_left_alone(world: World):
     assert len(world.open_refs()) == len(others)
 
 
-@pytest.mark.parametrize('failing', [CONNECT, LIST_ORDERS, 'cancel'])
-def test_a_gateway_that_fails_ends_the_tool_with_the_reason(world: World, failing: str):
-    """The flag stays set and nothing is confirmed."""
+@pytest.mark.parametrize('failing', [CONNECT, LIST_ORDERS])
+def test_while_the_list_cannot_be_read_nothing_is_known_and_the_tool_keeps_trying(
+    world: World, failing: str
+):
+    """The report does not say that nothing is listed; it says it is not known."""
     world.batch(1)
     world.ib(listed(1))
-    state = load(world.state_path)
-    state.failing = {failing}
-    save(state, world.state_path)
+    world.fail(failing)
 
     report = world.set_switch()
 
-    assert report.problem
+    assert report.still_listed is None
+    assert report.cancels_sent == ()
+    assert report.problem.startswith('client id 17: ')
     assert report.confirmed is False
+    assert world.clock.at == TIMING.limit_seconds
+    assert len(world.connections) == TIMING.limit_seconds + 1
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
     assert world.open_refs() == [f'{BATCH}-1']
+
+
+def test_a_connection_that_fails_at_first_is_tried_again(world: World):
+    """As when the Gateway still holds the client id of the run that was just ended."""
+    world.batch(1)
+    world.ib(listed(1))
+    world.fail(CONNECT)
+    world.clock.while_asleep.append(lambda at: world.fail() if at == 2 else None)
+
+    report = world.set_switch()
+
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert (report.still_listed, report.problem) == ((), '')
+    assert report.confirmed is True
+    assert world.open_refs() == []
+
+
+def test_a_look_that_fails_later_starts_the_quiet_time_again(world: World):
+    """Two lists without an order count only with nothing failing between them."""
+    world.batch(1)
+    world.ib(listed(1))
+
+    def fail_once(at: float) -> None:
+        world.fail(LIST_ORDERS) if at == 3 else world.fail()
+
+    world.clock.while_asleep.append(fail_once)
+
+    report = world.set_switch()
+
+    assert report.confirmed is True
+    # Quiet from second 1, lost at second 3, quiet again from 4, confirmed at 9.
+    assert world.clock.at == 9
+
+
+def test_a_cancel_that_fails_does_not_keep_the_others_from_being_sent(world: World):
+    """Each order is tried, and the one that failed is tried again at every look."""
+    world.batch(3)
+    world.ib(listed(1), listed(2), listed(3))
+    refused: list[str] = []
+
+    class Refusing(SimulatedCanceller):
+        @override
+        def cancel(self, order: ListedOrder) -> None:
+            if order.order_ref == f'{BATCH}-1':
+                refused.append(order.order_ref)
+                message = 'IB refused the request for the cancel (error 0)'
+                raise BrokerError(message)
+            super().cancel(order)
+
+    tools = world.tools_with(
+        lambda client_id: Refusing(world.state_path, ACCOUNT, client_id=client_id)
+    )
+
+    report = kill.kill(
+        ACCOUNT, CLIENT, 'drill', world.ledger, world.lock_path, TIMING, tools
+    )
+
+    assert report.cancels_sent == (f'{BATCH}-2', f'{BATCH}-3')
+    assert report.still_listed == (f'{BATCH}-1',)
+    assert report.problem == (
+        f'the cancel of {BATCH}-1: IB refused the request for the cancel (error 0)'
+    )
+    assert report.confirmed is False
+    assert len(refused) == TIMING.limit_seconds + 1
+    assert world.open_refs() == [f'{BATCH}-1']
     # The cancel is in the ledger before it is sent, also when sending fails.
-    assert world.cancel_requested() == ([f'{BATCH}-1'] if failing == 'cancel' else [])
+    assert world.cancel_requested() == [f'{BATCH}-1', f'{BATCH}-2', f'{BATCH}-3']
+
+
+def test_a_client_id_that_cannot_connect_does_not_keep_the_next_from_being_tried(
+    world: World,
+):
+    """Orders under three client ids, the second of which cannot connect."""
+    world.batch(3)
+    world.ib(listed(1), listed(2, client_id=23), listed(3, client_id=29))
+
+    def open_canceller(client_id: int) -> SimulatedCanceller:
+        if client_id == 23:
+            raise ConnectionRefusedError(ACCOUNT)
+        return SimulatedCanceller(world.state_path, ACCOUNT, client_id=client_id)
+
+    report = kill.kill(
+        ACCOUNT,
+        CLIENT,
+        'drill',
+        world.ledger,
+        world.lock_path,
+        TIMING,
+        world.tools_with(open_canceller),
+    )
+
+    assert report.cancels_sent == (f'{BATCH}-1', f'{BATCH}-3')
+    assert report.still_listed == (f'{BATCH}-2',)
+    assert report.problem == 'client id 23: ConnectionRefusedError'
+    assert ACCOUNT not in report.problem
+    assert report.confirmed is False
+
+
+def test_a_cancel_the_ledger_cannot_record_is_sent_all_the_same(world: World):
+    """Taking the order back matters more than the note of it."""
+    world.batch(2)
+    world.ib(listed(1), listed(2))
+
+    class Unwritable:
+        def set_kill_switch(
+            self, account: str, *, is_set: bool, reason: str, at: datetime
+        ) -> None:
+            world.ledger.set_kill_switch(account, is_set=is_set, reason=reason, at=at)
+
+        def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
+            return world.ledger.account_orders(account)
+
+        def record_cancel_request(self, client_order_id: str, *, at: datetime) -> None:
+            message = f'{client_order_id} cannot be recorded at {at}'
+            raise OSError(message)
+
+    report = kill.kill(
+        ACCOUNT,
+        CLIENT,
+        'drill',
+        Unwritable(),
+        world.lock_path,
+        TIMING,
+        world.tools,
+    )
+
+    assert report.cancels_sent == (f'{BATCH}-1', f'{BATCH}-2')
+    assert world.open_refs() == []
+    assert world.cancel_requested() == []
+    # The looks after the first had nothing to record, so no problem is left.
+    assert report.confirmed is True
+
+
+def test_an_order_that_fills_while_its_cancel_is_on_the_way_is_simply_gone(
+    world: World,
+):
+    """The cancel is sent and finds nothing; the next lists show no order."""
+    world.batch(1)
+    world.ib(listed(1))
+
+    class Racing(SimulatedCanceller):
+        @override
+        def cancel(self, order: ListedOrder) -> None:
+            state = load(world.state_path)
+            fill(
+                state,
+                order.order_ref,
+                price=Decimal(500),
+                at=NOW,
+                execution_id='e1',
+            )
+            save(state, world.state_path)
+            super().cancel(order)
+
+    tools = world.tools_with(
+        lambda client_id: Racing(world.state_path, ACCOUNT, client_id=client_id)
+    )
+
+    report = kill.kill(
+        ACCOUNT, CLIENT, 'drill', world.ledger, world.lock_path, TIMING, tools
+    )
+
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert report.confirmed is True
+    state = load(world.state_path)
+    assert [order.status for order in state.completed_orders] == ['Filled']
+
+
+def test_an_empty_reason_does_not_keep_the_switch_from_being_set(world: World):
+    """A placeholder is recorded instead."""
+    report = kill.kill(
+        ACCOUNT, CLIENT, '', world.ledger, world.lock_path, TIMING, world.tools
+    )
+
+    assert report.confirmed is True
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
+@pytest.mark.parametrize(
+    'values',
+    [
+        (5, 900, 5, 30, 1),
+        (5, 1, 5, 30, 0),
+        (-1, 1, 5, 30, 1),
+        (5, 1, float('nan'), 30, 1),
+        (5, 1, 5, float('inf'), 1),
+        (5, 1, 5, '30', 1),
+    ],
+)
+def test_waits_the_tool_could_not_keep_are_refused_before_anything_is_done(
+    values: tuple[Any, ...],
+):
+    """Not after the flag is set and a run was signalled."""
+    with pytest.raises(ValueError, match='_seconds must be'):
+        kill.Timing(*values)
 
 
 _HOLD = """
@@ -674,3 +900,21 @@ def test_the_ledger_fits_the_tools_view_of_it(world: World):
     ledger: kill.KillLedger = world.ledger
 
     assert ledger.account_orders(ACCOUNT) == []
+
+
+def test_naming_an_order_that_is_final_cancels_nothing_unless_ib_lists_it(world: World):
+    """A final order IB no longer lists is confirmed gone; a listed one is cancelled."""
+    world.batch(2, OrderState.CANCELLED, OrderState.EXPIRED)
+    world.ib(listed(2))
+    arguments = (world.ledger, world.lock_path, TIMING, world.tools)
+
+    gone = kill.cancel_one(ACCOUNT, CLIENT, f'{BATCH}-1', *arguments)
+    listed_still = kill.cancel_one(ACCOUNT, CLIENT, f'{BATCH}-2', *arguments)
+
+    assert (gone.cancels_sent, gone.confirmed) == ((), True)
+    assert (listed_still.cancels_sent, listed_still.confirmed) == (
+        (f'{BATCH}-2',),
+        True,
+    )
+    assert world.cancel_requested() == []
+    assert world.open_refs() == []

@@ -229,3 +229,17 @@ def test_an_answer_the_canceller_does_not_know_is_a_mistake(tmp_path: Path):
 
     with pytest.raises(ValueError, match='not an answer'):
         canceller.cancel(LISTED)
+
+
+def test_after_a_cancel_the_list_is_read_only_on_a_new_connection(tmp_path: Path):
+    """As with the real canceller, whose own records a cancel has changed."""
+    canceller = connected(tmp_path / 'ib.json')
+    canceller.listed_orders()
+    canceller.cancel(LISTED)
+
+    with pytest.raises(BrokerError, match='only on a new one'):
+        canceller.listed_orders()
+
+    canceller.disconnect()
+    canceller.connect()
+    assert len(canceller.listed_orders()) == 2

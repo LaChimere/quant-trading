@@ -10,6 +10,7 @@ Nothing here imports the ledger. The callers hand over the ledger, which
 fits `KillLedger`, and a way to open a canceller for a client id.
 """
 
+import math
 import os
 import signal
 import time
@@ -21,12 +22,19 @@ lazy from pathlib import Path
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.orders.states import UNFINISHED_ORDER_STATES, OrderState
-from quant_trading.run.lock import RunLock, RunLockHeldError, holder
+from quant_trading.run.lock import (
+    MAX_WAIT_SECONDS,
+    RunLock,
+    RunLockHeldError,
+    holder,
+)
 lazy from quant_trading.broker.port import Canceller, ListedOrder
 
 MAX_ROUNDS = 1000
 _UNSETTLED = frozenset({OrderState.PLANNED, OrderState.SUBMIT_UNKNOWN})
 _NO_LOCK = 'the run lock is held by a process that could not be ended'
+NO_REASON = 'no reason given'
+"""Recorded when the owner gave no reason; an empty one must not stop the tool."""
 
 
 class LedgerOrder(Protocol):
@@ -83,6 +91,30 @@ class Timing:
     poll_seconds: float
     """The pause between two lists."""
 
+    def __post_init__(self) -> None:
+        """Refuse a wait that is not a number of seconds the tool can keep.
+
+        A bad value is found here, before the flag is set or a run is
+        signalled, and not in the middle of the tool.
+        """
+        for name in (
+            'term_seconds',
+            'lock_seconds',
+            'quiet_seconds',
+            'limit_seconds',
+            'poll_seconds',
+        ):
+            value = getattr(self, name)
+            if type(value) not in {int, float} or not math.isfinite(value) or value < 0:
+                message = f'{name} must be a number of seconds, zero or more'
+                raise ValueError(message)
+        if self.lock_seconds > MAX_WAIT_SECONDS:
+            message = f'lock_seconds must be at most {MAX_WAIT_SECONDS:g}'
+            raise ValueError(message)
+        if self.poll_seconds <= 0:
+            message = 'poll_seconds must be more than zero'
+            raise ValueError(message)
+
 
 @dataclass(frozen=True, slots=True)
 class Tools:
@@ -102,22 +134,25 @@ class CancelReport:
 
     cancels_sent: tuple[str, ...]
     """The `orderRef` of each order a cancel was sent for, in order."""
-    still_listed: tuple[str, ...]
-    """Program orders IB still listed at the last look."""
+    still_listed: tuple[str, ...] | None
+    """Program orders IB listed at the last look, or None when that look
+    failed and it is not known what IB lists."""
     unsettled: tuple[str, ...]
     """Orders the ledger holds as `planned` or `submit_unknown`: IB may yet
     list one of them."""
     quiet: bool
     """Whether two lists, far enough apart, both showed no program order."""
     problem: str
-    """Why the tool had to stop early, or an empty text."""
+    """What failed at the last look, or kept the tool from the run lock; an
+    empty text when nothing did. A failure that a later look got past is
+    not kept."""
 
     @property
     def confirmed(self) -> bool:
         """Tell whether no program order is working, as far as IB and the ledger say."""
         return (
             self.quiet
-            and not self.still_listed
+            and self.still_listed == ()
             and not self.unsettled
             and not self.problem
         )
@@ -164,7 +199,7 @@ def _program_refs(orders: Sequence[LedgerOrder]) -> Callable[[str], bool]:
 
 
 class _Cancelling:
-    """One pass of steps 2 and 3 over an account's open orders."""
+    """Steps 2 and 3 over an account's open orders, one look at a time."""
 
     def __init__(
         self,
@@ -180,6 +215,8 @@ class _Cancelling:
         self._tools = tools
         self._only = only
         self.sent: list[str] = []
+        self.problems: list[str] = []
+        """What failed during the last look."""
         self._asked: set[tuple[str, int | None, int | None]] = set()
 
     def _wanted(self) -> Callable[[str], bool]:
@@ -189,51 +226,89 @@ class _Cancelling:
             return lambda order_ref: order_ref == only
         return _program_refs(self._ledger.account_orders(self._account))
 
-    def look(self) -> list[ListedOrder]:
-        """List the open orders, cancel the wanted ones not yet asked for, return them.
+    def look(self) -> list[ListedOrder] | None:
+        """List the open orders and cancel the wanted ones not yet asked for.
 
-        The list is read under the configured client id. Orders placed under
-        another client id are cancelled over a connection under that one,
-        one connection at a time.
+        Returns the wanted orders IB lists, or None when the list could not
+        be read. The list is read under the configured client id. Orders
+        placed under another client id are cancelled over a connection under
+        that one, one connection at a time. A connection or a cancel that
+        fails is noted in `problems` and the rest goes on.
         """
+        self.problems = []
         wanted = self._wanted()
         waiting = [self._client_id]
         tried: set[int] = set()
-        listed: list[ListedOrder] = []
+        listed: list[ListedOrder] | None = None
         while waiting:
             client_id = waiting.pop(0)
             tried.add(client_id)
-            canceller = self._tools.open_canceller(client_id)
-            canceller.connect()
-            try:
-                orders = [o for o in canceller.listed_orders() if wanted(o.order_ref)]
-                if client_id == self._client_id:
-                    listed = orders
-                for order in orders:
-                    other = order.client_id
-                    if other == client_id:
-                        self._cancel(canceller, order)
-                    elif other is not None and other not in tried | set(waiting):
-                        waiting.append(other)
-            finally:
-                canceller.disconnect()
+            orders = self._look_as(client_id, wanted)
+            if client_id == self._client_id:
+                listed = orders
+            for order in orders or []:
+                other = order.client_id
+                if other is not None and other not in tried | set(waiting):
+                    waiting.append(other)
         return listed
 
+    def _look_as(
+        self, client_id: int, wanted: Callable[[str], bool]
+    ) -> list[ListedOrder] | None:
+        """Connect under one client id, list, and cancel that client's wanted orders."""
+        try:
+            canceller = self._tools.open_canceller(client_id)
+            canceller.connect()
+        except (BrokerError, OSError) as error:
+            self._problem(f'client id {client_id}', error)
+            return None
+        try:
+            orders = [o for o in canceller.listed_orders() if wanted(o.order_ref)]
+            for order in orders:
+                if order.client_id == client_id:
+                    self._cancel(canceller, order)
+        except (BrokerError, OSError) as error:
+            self._problem(f'client id {client_id}', error)
+            return None
+        finally:
+            canceller.disconnect()
+        return orders
+
+    def _problem(self, where: str, error: Exception) -> None:
+        """Note a failure; an error that is not the broker's own shows only its kind."""
+        text = str(error) if isinstance(error, BrokerError) else type(error).__name__
+        self.problems.append(f'{where}: {text}')
+
     def _cancel(self, canceller: Canceller, order: ListedOrder) -> None:
-        """Record a cancel in the ledger, then send it; once per order."""
+        """Record a cancel in the ledger, then send it.
+
+        An order is asked for once; a cancel that could not be sent is tried
+        again at the next look.
+        """
         key = (order.order_ref, order.client_id, order.order_id)
         if key in self._asked or order.order_id is None:
             return
+        try:
+            states = {
+                held.client_order_id: held.state
+                for held in self._ledger.account_orders(self._account)
+            }
+            # An order the ledger does not know, or holds as final, is cancelled
+            # all the same: IB lists it as open under one of the program's ids.
+            if states.get(order.order_ref) in UNFINISHED_ORDER_STATES:
+                self._ledger.record_cancel_request(
+                    order.order_ref, at=self._tools.now()
+                )
+        except Exception as error:  # noqa: BLE001 - the cancel matters more than its record
+            self._problem(
+                f'the ledger record of the cancel of {order.order_ref}', error
+            )
+        try:
+            canceller.cancel(order)
+        except BrokerError as error:
+            self._problem(f'the cancel of {order.order_ref}', error)
+            return
         self._asked.add(key)
-        states = {
-            held.client_order_id: held.state
-            for held in self._ledger.account_orders(self._account)
-        }
-        # An order the ledger does not know, or holds as final, is cancelled
-        # all the same: IB lists it as open under one of the program's ids.
-        if states.get(order.order_ref) in UNFINISHED_ORDER_STATES:
-            self._ledger.record_cancel_request(order.order_ref, at=self._tools.now())
-        canceller.cancel(order)
         self.sent.append(order.order_ref)
 
 
@@ -250,21 +325,18 @@ def cancel_orders(
 
     It reads the list, cancels, and reads again until two lists at least
     `quiet_seconds` apart show none of them, or `limit_seconds` have passed.
-    A failed read or cancel ends it with the reason in the report.
+    A look that fails does not end it: the next look tries again, and the
+    report holds what the last look could not do.
     """
     cancelling = _Cancelling(account, client_id, ledger, tools, only)
     started = tools.monotonic()
     quiet_since: float | None = None
-    listed: list[ListedOrder] = []
-    quiet, problem = False, ''
+    listed: list[ListedOrder] | None = None
+    quiet = False
     for _ in range(MAX_ROUNDS):
-        try:
-            listed = cancelling.look()
-        except BrokerError as error:
-            problem = str(error)
-            break
+        listed = cancelling.look()
         moment = tools.monotonic()
-        if listed:
+        if listed or listed is None or cancelling.problems:
             quiet_since = None
         elif quiet_since is None:
             quiet_since = moment
@@ -281,10 +353,12 @@ def cancel_orders(
     )
     return CancelReport(
         cancels_sent=tuple(cancelling.sent),
-        still_listed=tuple(order.order_ref for order in listed),
+        still_listed=(
+            None if listed is None else tuple(order.order_ref for order in listed)
+        ),
         unsettled=unsettled,
         quiet=quiet,
-        problem=problem,
+        problem='; '.join(cancelling.problems),
     )
 
 
@@ -303,7 +377,9 @@ def kill(
     more. When the run lock cannot be had, the cancelling is tried all the
     same and the report says that nothing is confirmed.
     """
-    ledger.set_kill_switch(account, is_set=True, reason=reason, at=tools.now())
+    ledger.set_kill_switch(
+        account, is_set=True, reason=reason or NO_REASON, at=tools.now()
+    )
     try:
         lock = end_run(lock_path, timing, tools)
     except RunLockHeldError:
@@ -390,7 +466,11 @@ def clear(
                 canceller.disconnect()
         except BrokerError as error:
             problem = str(error)
+        except OSError as error:
+            problem = type(error).__name__
         cleared = not (listed or unsettled or problem)
         if cleared:
-            ledger.set_kill_switch(account, is_set=False, reason=reason, at=tools.now())
+            ledger.set_kill_switch(
+                account, is_set=False, reason=reason or NO_REASON, at=tools.now()
+            )
         return ClearReport(cleared, listed, unsettled, problem)

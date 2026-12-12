@@ -25,7 +25,7 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 filterwarnings = [
     # NautilusTrader 2.0.0rc10 built for Python 3.15; raised once per type at import.
-    "ignore:type nautilus_trader.*has multiple Py_tp_repr:DeprecationWarning",
+    "ignore:type nautilus_trader.*has multiple Py_tp_repr:DeprecationWarning:importlib._bootstrap",
 ]
 
 [dependency-groups]

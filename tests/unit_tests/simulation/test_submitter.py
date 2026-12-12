@@ -24,6 +24,7 @@ from quant_trading.submit.port import (
 )
 from tests.simulation.broker import (
     START_NODE,
+    STOP_NODE,
     SimulatedBroker,
     SimulatedIb,
     StateError,
@@ -35,9 +36,11 @@ from tests.simulation.submitter import (
     ANSWERS,
     CRASH_AFTER_SENDING,
     CRASH_BEFORE_SENDING,
+    DENY,
     HOLD_INACTIVE,
     NO_ANSWER_LISTED,
     NO_ANSWER_LOST,
+    RAISE,
     REJECT,
     SimulatedSubmitter,
     end_unfilled,
@@ -374,14 +377,16 @@ def test_a_node_that_cannot_start_says_what_the_real_one_says(
     )
     with pytest.raises(SubmitterError, match='not started'):
         submitter.submit(order(1))
-    with pytest.raises(SubmitterError, match='already started'):
-        submitter.start(node_start())
+    # As with the real node, a start that failed can be tried again.
+    save(SimulatedIb([ACCOUNT], SUMMARY), path)
+    submitter.start(node_start())
+    assert submitter.submit(order(1)).outcome is Outcome.ACKNOWLEDGED
 
 
-def test_a_submitter_is_started_once_and_takes_nothing_before_or_after(
+def test_a_submitter_takes_nothing_while_stopped_and_starts_again_like_the_real_one(
     tmp_path: Path,
 ):
-    """One submitter serves one batch, like the real one."""
+    """Started twice it refuses; stopped, it can serve again, with a new session."""
     path = tmp_path / 'ib.json'
     save(SimulatedIb([ACCOUNT], SUMMARY), path)
     submitter = SimulatedSubmitter(path, ACCOUNT, client_id=17, now=lambda: BEFORE)
@@ -391,10 +396,14 @@ def test_a_submitter_is_started_once_and_takes_nothing_before_or_after(
     submitter.start(node_start())
     with pytest.raises(SubmitterError, match='already started'):
         submitter.start(node_start())
+    submitter.submit(order(1))
     submitter.stop()
     submitter.stop()
     with pytest.raises(SubmitterError, match='not started'):
-        submitter.submit(order(1))
+        submitter.submit(order(2))
+    submitter.start(node_start())
+
+    assert submitter.submit(order(2)).outcome is Outcome.ACKNOWLEDGED
 
 
 def test_stopping_cancels_nothing(tmp_path: Path):
@@ -490,4 +499,43 @@ def test_an_answer_the_submitter_does_not_know_is_a_mistake(tmp_path: Path):
     submitter = started(tmp_path / 'ib.json', submissions={f'{BATCH}-1': 'acknowlege'})
 
     with pytest.raises(ValueError, match='not an answer'):
+        submitter.submit(order(1))
+
+
+def test_a_scripted_denial_reaches_no_ib_and_ends_the_sending(tmp_path: Path):
+    """A test can have the node deny an order that is within the limit."""
+    path = tmp_path / 'ib.json'
+    submitter = started(path, submissions={f'{BATCH}-1': DENY})
+
+    assert submitter.submit(order(1)).outcome is Outcome.DENIED
+    assert submitter.submit(order(2)).outcome is Outcome.NOT_SENT
+    assert load(path).open_orders == []
+
+
+def test_a_submitter_that_raises_after_sending_leaves_the_order_at_ib(tmp_path: Path):
+    """The error is passed on, and the session sends nothing more."""
+    path = tmp_path / 'ib.json'
+    submitter = started(path, submissions={f'{BATCH}-1': RAISE})
+
+    with pytest.raises(RuntimeError, match='failed after sending'):
+        submitter.submit(order(1))
+
+    assert [held.order_ref for held in load(path).open_orders] == [f'{BATCH}-1']
+    assert submitter.submit(order(2)) == SubmitResult(
+        Outcome.NOT_SENT, None, f'the hand-over of order {BATCH}-1 failed'
+    )
+
+
+def test_a_stop_that_is_told_to_fail_raises_once_and_leaves_the_submitter_stopped(
+    tmp_path: Path,
+):
+    """As a node that does not end in time; a stop without a start fails nothing."""
+    path = tmp_path / 'ib.json'
+    submitter = started(path, failing={STOP_NODE})
+
+    with pytest.raises(SubmitterError, match='did not stop in time'):
+        submitter.stop()
+
+    submitter.stop()
+    with pytest.raises(SubmitterError, match='not started'):
         submitter.submit(order(1))

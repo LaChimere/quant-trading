@@ -6,7 +6,12 @@ from typing import Any, cast
 import pytest
 from ib_async import IB, RequestError, StartupFetchNONE
 
-from quant_trading.broker.ib import Connection, IbCanceller, listed_from
+from quant_trading.broker.ib import (
+    MAX_CANCELS_PER_CONNECTION,
+    Connection,
+    IbCanceller,
+    listed_from,
+)
 from quant_trading.broker.port import BrokerError, ListedOrder
 from tests.unit_tests.broker.test_ib import (
     ACCOUNT,
@@ -233,3 +238,72 @@ def test_nothing_works_without_a_connection():
         canceller.cancel(listed)
 
     assert gateway.called('cancelOrder') == []
+
+
+def test_after_a_cancel_the_list_is_read_only_on_a_new_connection():
+    """ib_async has changed its own record of the order by then."""
+    canceller, gateway = connected()
+    (listed,) = canceller.listed_orders()
+    canceller.cancel(listed)
+
+    with pytest.raises(BrokerError, match='only on a new one'):
+        canceller.listed_orders()
+
+    assert len(gateway.called('reqAllOpenOrders')) == 1
+    canceller.disconnect()
+    canceller.connect()
+    assert canceller.listed_orders() == [LISTED]
+
+
+def test_a_list_that_fails_leaves_nothing_of_the_list_before_it_cancellable():
+    """A cancel names an order of the last list that was read, not of an older one."""
+    canceller, gateway = connected()
+    (listed,) = canceller.listed_orders()
+    gateway.answers['reqAllOpenOrders'] = TimeoutError()
+    with pytest.raises(BrokerError):
+        canceller.listed_orders()
+
+    with pytest.raises(BrokerError, match='not in the last list'):
+        canceller.cancel(listed)
+
+    assert gateway.called('cancelOrder') == []
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        ListedOrder('qt-paper-20261211-1-2', 900001, 12, 17, 'PreSubmitted'),
+        ListedOrder(REFERENCE, 900002, 12, 17, 'PreSubmitted'),
+    ],
+)
+def test_an_order_id_that_now_names_another_order_is_not_cancelled(
+    other: ListedOrder,
+):
+    """The reference and the permanent id must be the listed ones as well."""
+    canceller, gateway = connected()
+    canceller.listed_orders()
+
+    with pytest.raises(BrokerError, match='not in the last list'):
+        canceller.cancel(other)
+
+    assert gateway.called('cancelOrder') == []
+
+
+def test_one_connection_sends_only_so_many_cancels():
+    """Beyond ib_async's pacing a disconnect would drop queued cancels unseen."""
+    count = MAX_CANCELS_PER_CONNECTION + 1
+    trades = [
+        open_trade(orderId=number, permId=900000 + number, orderRef=f'qt-x-1-{number}')
+        for number in range(1, count + 1)
+    ]
+    for trade in trades:
+        trade.orderStatus.permId = trade.order.permId
+    canceller, gateway = connected(reqAllOpenOrders=trades)
+    listed = canceller.listed_orders()
+
+    for order in listed[:-1]:
+        canceller.cancel(order)
+    with pytest.raises(BrokerError, match='the rest need a new one'):
+        canceller.cancel(listed[-1])
+
+    assert len(gateway.called('cancelOrder')) == MAX_CANCELS_PER_CONNECTION

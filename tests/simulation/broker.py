@@ -29,6 +29,7 @@ from quant_trading.orders.planning import Side
 
 CONNECT = 'connect'
 START_NODE = 'start_node'
+STOP_NODE = 'stop_node'
 LIST_ORDERS = 'listed_orders'
 CANCEL = 'cancel'
 """In `failing`: the simulated submitter's node does not start."""
@@ -70,7 +71,7 @@ class SimulatedIb:
     )
     hours: dict[int, HoursText] = field(default_factory=dict[int, HoursText])
     failing: set[str] = field(default_factory=set[str])
-    """What does not work: reads from `READS`, `connect`, `start_node`, or the
+    """What does not work: reads from `READS`, `connect`, `start_node`, `stop_node`, or the
     simulated canceller's `listed_orders` and `cancel`."""
     submissions: dict[str, str] = field(default_factory=dict[str, str])
     """Per client order id, what becomes of the order when the simulated
@@ -195,7 +196,7 @@ def _summary(kept: dict[str, Any]) -> AccountSummary:
 def _failing(names: object) -> set[str]:
     """Return the reads that fail, refusing a name that is no read."""
     failing = set[str](cast('list[str]', names)) if isinstance(names, list) else None
-    known = READS | {CONNECT, START_NODE, LIST_ORDERS, CANCEL}
+    known = READS | {CONNECT, START_NODE, STOP_NODE, LIST_ORDERS, CANCEL}
     if failing is None or not failing <= known:
         message = f'failing must list names of {sorted(known)}, got {names!r}'
         raise StateError(message)

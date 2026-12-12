@@ -12,6 +12,8 @@ handle and the queues of `_Link` cross to the caller's thread.
 
 import gc
 import queue
+import shutil
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -51,6 +53,36 @@ _READY = 'ready'
 _GRACE_SECONDS = 2.0
 """Added to the acknowledgment timeout for the hand-over between the threads."""
 _NO_REASON_CODE = 'no reason code'
+_GIT = shutil.which('git') or 'git'
+_GIT_SECONDS = 10
+RISK_DENIALS = frozenset(
+    {
+        'CUMULATIVE_NOTIONAL_EXCEEDS_FREE_BALANCE',
+        'INSTRUMENT_NOT_FOUND',
+        'INVALID_MAX_NOTIONAL_PER_ORDER',
+        'MARKET_PRICE_UNAVAILABLE',
+        'NOTIONAL_BELOW_MINIMUM',
+        'NOTIONAL_CALCULATION_FAILED',
+        'NOTIONAL_EXCEEDS_FREE_BALANCE',
+        'NOTIONAL_EXCEEDS_MAXIMUM',
+        'NOTIONAL_EXCEEDS_MAX_PER_ORDER',
+        'PRICE_NOT_POSITIVE',
+        'PRICE_PRECISION_EXCEEDS_MAXIMUM',
+        'QUANTITY_BELOW_MINIMUM',
+        'QUANTITY_EXCEEDS_MAXIMUM',
+        'QUANTITY_PRECISION_EXCEEDS_MAXIMUM',
+        'RATE_LIMIT_EXCEEDED',
+        'TRADING_HALTED',
+        'TRADING_STATE_REDUCING',
+    }
+)
+"""The reason codes only Nautilus's risk engine gives a denial (`crates/risk`).
+
+A denial with one of them, before the order was submitted, is final: the
+order never reached an execution client. Any other denial can come from the
+execution engine or an adapter, `SUBMIT_FAILED` among them, and is treated
+as unknown.
+"""
 
 _SIDES = {Side.BUY: model.OrderSide.BUY, Side.SELL: model.OrderSide.SELL}
 _TIMES_IN_FORCE = {
@@ -309,6 +341,8 @@ class _SubmittingStrategy(trading.Strategy):
     assigned: _Work | None = None
     """Set right after building, before the strategy joins the node."""
     waiting_for: str | None = None
+    submitted: bool = False
+    """Whether the order in flight has passed the risk engine."""
     priced: frozenset[str] = frozenset()
 
     @property
@@ -400,15 +434,30 @@ class _SubmittingStrategy(trading.Strategy):
         order_id = str(event.client_order_id)
         if order_id != self.waiting_for:
             return
-        if isinstance(event, model.OrderInitialized | model.OrderSubmitted):
+        if isinstance(event, model.OrderInitialized):
             return
+        if isinstance(event, model.OrderSubmitted):
+            self.submitted = True
+            return
+        left_the_engine, self.submitted = self.submitted, False
         self.waiting_for = None
         if isinstance(event, model.OrderAccepted):
             ids = IbIds(self.work.client_id, str(event.venue_order_id))
             self.work.link.answer(order_id, SubmitResult(Outcome.ACKNOWLEDGED, ids, ''))
-        elif isinstance(event, model.OrderDenied):
+        elif (
+            isinstance(event, model.OrderDenied)
+            and not left_the_engine
+            and reason_code(event.reason) in RISK_DENIALS
+        ):
             note = f'Nautilus denied the order: {reason_code(event.reason)}'
             self.work.link.answer(order_id, SubmitResult(Outcome.DENIED, None, note))
+        elif isinstance(event, model.OrderDenied):
+            # A denial from past the risk engine does not show that nothing left.
+            note = (
+                'the node reported OrderDenied that is not the risk '
+                f"engine's: {reason_code(event.reason)}"
+            )
+            self.work.link.answer(order_id, _unknown(note))
         else:
             # A rejection or a cancel can be Nautilus's own or IB's (section 4.1).
             note = f'the node reported {type(event).__name__} before an acknowledgment'
@@ -439,6 +488,8 @@ class NautilusSubmitter:
             message = 'the submitter was already started'
             raise SubmitterError(message)
         session = Session(start)
+        if self._settings.log_directory is not None:
+            require_ignored(self._settings.log_directory)
         missing = sorted(set(start.prices) - set(self._settings.instruments))
         if missing:
             message = f'no Nautilus instrument id is configured for contracts {missing}'
@@ -451,8 +502,11 @@ class NautilusSubmitter:
         thread.start()
         problem = self._wait_until_ready(link)
         if problem:
-            self.stop()
             message = f'the node did not start: {problem}'
+            try:
+                self.stop()
+            except SubmitterError as error:
+                message = f'{message}; {error}'
             raise SubmitterError(message)
         self._session = session
 
@@ -553,12 +607,11 @@ class NautilusSubmitter:
         if session is None or link is None:
             message = 'the submitter is not started'
             raise SubmitterError(message)
-        refusal = session.refusal(order, now=self._now())
-        if refusal is not None:
-            return refusal
-        instrument_id = self._settings.instruments[order.order.contract_id]
-        return session.record(
-            order, self._hand_over(link, session, order, instrument_id)
+        instrument_id = self._settings.instruments.get(order.order.contract_id, '')
+        return session.send(
+            order,
+            now=self._now(),
+            hand_over=lambda: self._hand_over(link, session, order, instrument_id),
         )
 
     def _hand_over(
@@ -623,6 +676,33 @@ def _free_in_this_thread() -> None:
     gc.collect()
     model.TraderId(TRADER_ID)
     gc.collect()
+
+
+def require_ignored(directory: Path) -> None:
+    """Refuse a log directory whose files git could commit.
+
+    Nautilus's log names the account, the machine and the orders. A
+    directory outside any git work tree is fine; inside one, git itself is
+    asked whether it ignores the directory.
+    """
+    place = directory.absolute()
+    root = next((up for up in (place, *place.parents) if (up / '.git').exists()), None)
+    if root is None:
+        return
+    try:
+        asked = subprocess.run(  # noqa: S603 - git, with the directory's own path
+            [_GIT, '-C', str(root), 'check-ignore', '-q', str(place)],
+            capture_output=True,
+            timeout=_GIT_SECONDS,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        ignored = False
+    else:
+        ignored = asked.returncode == 0
+    if not ignored:
+        message = 'the log directory is in a git work tree and git does not ignore it'
+        raise SubmitterError(message)
 
 
 def _logging(directory: Path | None) -> common.LoggerConfig:

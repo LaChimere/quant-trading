@@ -244,3 +244,60 @@ def test_an_unknown_stage_is_refused():
         node.main(['tests.paper_tests.node', 'submit'])
 
     assert stopped.value.code == 2
+
+
+UNANSWERED = (
+    'stopped: IB did not answer, or the connection failed ({}); nothing is reported\n'
+)
+
+
+@pytest.mark.parametrize(
+    ('failure', 'line'),
+    [
+        (KeyboardInterrupt(), 'stopped: interrupted; nothing is reported\n'),
+        (ConnectionResetError(ACCOUNT), UNANSWERED.format('ConnectionResetError')),
+        (TimeoutError(ACCOUNT), UNANSWERED.format('TimeoutError')),
+    ],
+)
+@pytest.mark.parametrize('where', ['account check', 'node'])
+def test_a_command_that_is_interrupted_or_unanswered_stops_with_one_line(
+    failure: BaseException,
+    line: str,
+    where: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """No traceback and no result; a node that was started is stopped."""
+    stopped_nodes: list[str] = []
+
+    @contextmanager
+    def checked(_: Settings) -> Generator[tuple[Any, str | None]]:
+        if where == 'account check':
+            raise failure
+        yield None, 'INDIVIDUAL'
+
+    class Interrupted:
+        def start(self, _start: NodeStart) -> None:
+            raise failure
+
+        def submit(self, order: object) -> SubmitResult:
+            raise AssertionError(order)
+
+        def stop(self) -> None:
+            stopped_nodes.append('stopped')
+
+    monkeypatch.setattr(gateway, 'load_settings', lambda: SETTINGS)
+    monkeypatch.setattr(gateway, 'paper_gateway', checked)
+
+    def build(_connection: Connection, _settings: NodeSettings) -> Interrupted:
+        return Interrupted()
+
+    monkeypatch.setattr(node, 'ib_submitter', build)
+
+    with pytest.raises(SystemExit) as stopped:
+        node.main(['tests.paper_tests.node', 'start'])
+
+    printed = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert (printed.out, printed.err) == ('', line)
+    assert stopped_nodes == (['stopped'] if where == 'node' else [])

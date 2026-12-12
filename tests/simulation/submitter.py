@@ -3,7 +3,10 @@
 It takes the place of the Nautilus node and of IB behind it: an order it
 acknowledges appears in the simulated IB's open orders, in the same state file
 the simulated broker reads. It applies the port's own rules through `Session`,
-and the node's order-value limit as the tests of the real node show it. What
+and the node's order-value limit as the tests of the real node show it. It
+differs from the real node in three ways: an acknowledgment always carries a
+permanent id, never a bare order id; the cutoff is asked once, where the real
+node asks again in its own thread; and nothing of Nautilus runs. What
 becomes of an order is scripted in the state file, so a test can prepare a
 rejection, a missing answer or a crash for a run that is a process of its own.
 All values are invented.
@@ -27,7 +30,7 @@ from quant_trading.submit.port import (
     SubmitResult,
     SubmitterError,
 )
-from tests.simulation.broker import START_NODE, SimulatedIb, load, save
+from tests.simulation.broker import START_NODE, STOP_NODE, SimulatedIb, load, save
 lazy from quant_trading.submit.port import NodeStart, SubmittableOrder
 
 ACKNOWLEDGE = 'acknowledge'
@@ -40,6 +43,10 @@ NO_ANSWER_LISTED = 'no_answer_listed'
 """IB took the order, and the node heard nothing within the timeout."""
 NO_ANSWER_LOST = 'no_answer_lost'
 """The order never reached IB, and the node heard nothing within the timeout."""
+DENY = 'deny'
+"""The node's risk engine denies the order; nothing reaches IB."""
+RAISE = 'raise'
+"""The submitter fails with an error of its own once IB has taken the order."""
 CRASH_BEFORE_SENDING = 'crash_before_sending'
 """The process is killed before the order leaves."""
 CRASH_AFTER_SENDING = 'crash_after_sending'
@@ -53,6 +60,8 @@ ANSWERS = frozenset(
         NO_ANSWER_LOST,
         CRASH_BEFORE_SENDING,
         CRASH_AFTER_SENDING,
+        DENY,
+        RAISE,
     }
 )
 FIRST_PERM_ID = 900001
@@ -60,6 +69,7 @@ _LISTED = {
     ACKNOWLEDGE: 'PreSubmitted',
     NO_ANSWER_LISTED: 'PreSubmitted',
     CRASH_AFTER_SENDING: 'PreSubmitted',
+    RAISE: 'PreSubmitted',
     HOLD_INACTIVE: 'Inactive',
 }
 """IB's status for the answers after which IB lists the order as open."""
@@ -100,15 +110,13 @@ class SimulatedSubmitter:
         self._now = now
         self._kill = kill
         self._session: Session | None = None
-        self._started = False
 
     def start(self, start: NodeStart) -> None:
         """Start for one batch, as the node connects, and refuse as it would."""
-        if self._started:
+        if self._session is not None:
             message = 'the submitter was already started'
             raise SubmitterError(message)
         session = Session(start)
-        self._started = True
         state = load(self._path)
         if START_NODE in state.failing or state.managed_accounts != [self._account]:
             message = 'the node did not start: running it failed (RuntimeError)'
@@ -116,8 +124,15 @@ class SimulatedSubmitter:
         self._session = session
 
     def stop(self) -> None:
-        """End the simulated node; open orders stay as they are."""
-        self._session = None
+        """End the simulated node; open orders stay as they are.
+
+        As with the real submitter, a stopped one can be started again. It
+        fails as the real one does when the state file says `stop_node`.
+        """
+        was_started, self._session = self._session is not None, None
+        if was_started and STOP_NODE in load(self._path).failing:
+            message = 'the node did not stop in time'
+            raise SubmitterError(message)
 
     def submit(self, order: SubmittableOrder) -> SubmitResult:
         """Send one order to the simulated IB and report as the node would."""
@@ -125,10 +140,11 @@ class SimulatedSubmitter:
         if session is None:
             message = 'the submitter is not started'
             raise SubmitterError(message)
-        refusal = session.refusal(order, now=self._now())
-        if refusal is not None:
-            return refusal
-        return session.record(order, self._send(order, session.start))
+        return session.send(
+            order,
+            now=self._now(),
+            hand_over=lambda: self._send(order, session.start),
+        )
 
     def _send(self, order: SubmittableOrder, start: NodeStart) -> SubmitResult:
         """Do what the script says for one order that passed the port's rules."""
@@ -144,6 +160,8 @@ class SimulatedSubmitter:
             raise ValueError(message)
         if answer == CRASH_BEFORE_SENDING:
             self._kill()
+        if answer == DENY:
+            return SubmitResult(Outcome.DENIED, None, _DENIED)
         ids: IbIds | None = None
         if answer in _LISTED:
             listed = self._listed(state, order, _LISTED[answer])
@@ -152,6 +170,9 @@ class SimulatedSubmitter:
             ids = IbIds(self._client_id, f'PERM-{listed.perm_id}')
         if answer == CRASH_AFTER_SENDING:
             self._kill()
+        if answer == RAISE:
+            message = 'the simulated submitter failed after sending'
+            raise RuntimeError(message)
         if answer == ACKNOWLEDGE:
             return SubmitResult(Outcome.ACKNOWLEDGED, ids, '')
         note = _REJECTED if answer in {REJECT, HOLD_INACTIVE} else _NO_ANSWER

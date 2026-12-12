@@ -97,7 +97,8 @@ uv run --locked python -m tests.paper_tests.node start
 hands it no order and stops it. `node_started` says whether it connected and loaded SPY
 under the expected instrument id; `problem` says why not. `node start_logged` does the
 same and keeps Nautilus's log in `paper_results/node_logs/`. That log names the account,
-and so can the error lines Nautilus then prints: share neither.
+the machine's host name, the process id, order references and venue order ids, and so
+can the error lines Nautilus then prints: share neither.
 
 ```bash
 uv run --locked python -m tests.paper_tests.cancels list

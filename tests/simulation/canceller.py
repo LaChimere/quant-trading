@@ -32,6 +32,7 @@ class SimulatedCanceller:
         self._client_id = client_id
         self._connected = False
         self._listed: set[tuple[str, int, int]] = set()
+        self._cancelled = False
 
     def _state(self, call: str) -> SimulatedIb:
         """Load the state for one call, failing as the real canceller fails."""
@@ -65,9 +66,17 @@ class SimulatedCanceller:
         """Close the connection; does nothing when there is none."""
         self._connected = False
         self._listed = set()
+        self._cancelled = False
 
     def listed_orders(self) -> list[ListedOrder]:
         """Return every open order of the state file, of every client."""
+        if self._cancelled:
+            message = (
+                'a cancel was sent on this connection; the open orders can '
+                'be read again only on a new one'
+            )
+            raise BrokerError(message)
+        self._listed = set()
         orders = self._state(LIST_ORDERS).open_orders
         self._listed = {
             (order.order_ref, order.client_id, order.order_id) for order in orders
@@ -99,6 +108,7 @@ class SimulatedCanceller:
         if answer not in ANSWERS:
             message = f'{answer!r} is not an answer of the simulated canceller'
             raise ValueError(message)
+        self._cancelled = True
         state.cancels_received.append(order.order_ref)
         for held in list(state.open_orders):
             if (held.order_ref, held.client_id, held.order_id) != (

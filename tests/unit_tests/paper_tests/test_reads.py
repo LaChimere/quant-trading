@@ -157,3 +157,49 @@ def test_says_when_ib_reports_no_settled_cash(tmp_path: Path):
 
     assert facts['settled_cash_reported'] is False
     assert facts['failed_reads'] == ''
+
+
+@pytest.mark.parametrize(
+    ('failure', 'line'),
+    [
+        (KeyboardInterrupt(), 'stopped: interrupted; nothing is reported\n'),
+        (
+            ConnectionResetError(ACCOUNT),
+            (
+                'stopped: IB did not answer, or the connection failed'
+                ' (ConnectionResetError); nothing is reported\n'
+            ),
+        ),
+        (BrokerError('cannot connect to IB (TimeoutError)'), None),
+    ],
+)
+def test_the_command_stops_with_one_line_when_interrupted_or_unanswered(
+    failure: BaseException,
+    line: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """No traceback and no result, and the broker is disconnected."""
+    calls: list[str] = []
+
+    class Unanswering:
+        def __init__(self, _connection: object) -> None:
+            calls.append('built')
+
+        def connect(self) -> None:
+            raise failure
+
+        def disconnect(self) -> None:
+            calls.append('disconnected')
+
+    monkeypatch.setattr(reads.gateway, 'load_settings', lambda: SETTINGS)
+    monkeypatch.setattr(reads, 'IbBroker', Unanswering)
+
+    with pytest.raises(SystemExit) as stopped:
+        reads.main(['tests.paper_tests.reads', 'all'])
+
+    printed = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert printed.out == ''
+    assert printed.err == (line or 'stopped: cannot connect to IB  TimeoutError \n')
+    assert calls == ['built', 'disconnected']

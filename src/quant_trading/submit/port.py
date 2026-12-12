@@ -51,9 +51,10 @@ class Outcome(StrEnum):
     cancel, no answer in time, a node that ended. IB may hold the order, so
     recovery settles it."""
     NOT_SENT = 'not_sent'
-    """The submitter did not hand the order to the node: the cutoff has
-    passed, the kill switch is set, or an earlier order of the batch was not
-    acknowledged. The order stays as the ledger has it."""
+    """The order did not leave the process: the cutoff has passed, the kill
+    switch is set, or an earlier order of the batch was not acknowledged or
+    not sent. The order stays as the ledger has it, and nothing after it is
+    sent by this submitter."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,9 +201,13 @@ def check_start(start: NodeStart) -> None:
 class Session:
     """The rules for one started batch that hold whoever submits.
 
-    A submitter asks `refusal` before it hands an order to its node and tells
-    `record` every result. After the first order that was not acknowledged
-    nothing more is sent (design section 4.2), also if the caller asks.
+    A submitter passes every order through `send`, with the call that hands
+    the order to its node. After the first order that was not acknowledged,
+    for whatever reason, nothing more is sent (design section 4.2), also if
+    the caller asks: a denial, an unknown outcome, an order held back by the
+    cutoff or the kill switch, and a hand-over that raised all end the
+    sending. A kill switch that is cleared, or a clock that is set back,
+    therefore cannot let a later order out.
     """
 
     def __init__(self, start: NodeStart) -> None:
@@ -210,12 +215,35 @@ class Session:
         check_start(start)
         self._start = start
         self._seen: set[str] = set()
-        self._stopped_by: str | None = None
+        self._stopped: str | None = None
 
     @property
     def start(self) -> NodeStart:
         """Return what the batch was started with."""
         return self._start
+
+    def send(
+        self,
+        order: SubmittableOrder,
+        *,
+        now: datetime,
+        hand_over: Callable[[], SubmitResult],
+    ) -> SubmitResult:
+        """Apply the rules to one order and hand it over if it may go.
+
+        `hand_over` is called at most once, and only for an order that may
+        go. Whatever it raises ends the sending before it is passed on,
+        since the order may have left.
+        """
+        refusal = self.refusal(order, now=now)
+        if refusal is not None:
+            return refusal
+        try:
+            result = hand_over()
+        except BaseException:
+            self._stop(f'the hand-over of order {order.client_order_id} failed')
+            raise
+        return self.record(order, result)
 
     def refusal(self, order: SubmittableOrder, *, now: datetime) -> SubmitResult | None:
         """Return why an order is not sent, or None when it may go.
@@ -238,24 +266,30 @@ class Session:
             )
             raise ValueError(message)
         check_terms(order.terms)
-        if self._stopped_by is not None:
-            return not_sent(f'order {self._stopped_by} was not acknowledged')
+        if self._stopped is not None:
+            return not_sent(self._stopped)
+        reason = None
         if self._start.kill_switch_is_set():
-            return not_sent('the kill switch is set')
-        if now >= self._start.cutoff:
-            return not_sent('the cutoff has passed')
+            reason = 'the kill switch is set'
+        elif now >= self._start.cutoff:
+            reason = 'the cutoff has passed'
+        if reason is not None:
+            self._stop(f'order {client_order_id} was not sent: {reason}')
+            return not_sent(reason)
         self._seen.add(client_order_id)
         return None
 
     def record(self, order: SubmittableOrder, result: SubmitResult) -> SubmitResult:
-        """Note a result, so that nothing follows an order that was not acknowledged.
-
-        An order that was not sent stops nothing by itself: the cutoff and
-        the kill switch are asked again for the next one.
-        """
-        if result.outcome in {Outcome.DENIED, Outcome.UNKNOWN}:
-            self._stopped_by = self._stopped_by or order.client_order_id
+        """Note a result, so that nothing follows an order that was not acknowledged."""
+        if result.outcome is Outcome.NOT_SENT:
+            self._stop(f'order {order.client_order_id} was not sent: {result.note}')
+        elif result.outcome is not Outcome.ACKNOWLEDGED:
+            self._stop(f'order {order.client_order_id} was not acknowledged')
         return result
+
+    def _stop(self, reason: str) -> None:
+        """End the sending; the first reason is the one later orders are told."""
+        self._stopped = self._stopped or reason
 
 
 def not_sent(reason: str) -> SubmitResult:

@@ -82,39 +82,59 @@ def observe(submitter: Submitter, start: NodeStart) -> dict[str, Fact]:
 def main(argv: list[str]) -> None:
     """Run the stage named on the command line."""
     stage = gateway.stage(frozenset({'start', 'start_logged'}), argv)
+    now = datetime.now(UTC)
     try:
         settings = gateway.load_settings()
         # The account is checked over a connection of its own, which is closed
         # before the node connects under the same client id (design 4.5).
         with gateway.paper_gateway(settings):
             pass
+        submitter = ib_submitter(
+            Connection(
+                settings.host,
+                settings.port,
+                settings.client_id,
+                settings.account,
+                _CONNECT_SECONDS,
+                _REQUEST_SECONDS,
+            ),
+            NodeSettings(
+                instruments={SPY: INSTRUMENT},
+                start_seconds=_START_SECONDS,
+                stop_seconds=_STOP_SECONDS,
+                log_directory=(
+                    RESULTS / 'node_logs' if stage == 'start_logged' else None
+                ),
+            ),
+        )
+        try:
+            facts = observe(submitter, node_start(now))
+        except BaseException:
+            _stop_quietly(submitter)
+            raise
     except PaperOnlyError as error:
         gateway.stop(error)
         return
-    submitter = ib_submitter(
-        Connection(
-            settings.host,
-            settings.port,
-            settings.client_id,
-            settings.account,
-            _CONNECT_SECONDS,
-            _REQUEST_SECONDS,
-        ),
-        NodeSettings(
-            instruments={SPY: INSTRUMENT},
-            start_seconds=_START_SECONDS,
-            stop_seconds=_STOP_SECONDS,
-            log_directory=RESULTS / 'node_logs' if stage == 'start_logged' else None,
-        ),
-    )
-    now = datetime.now(UTC)
-    facts = observe(submitter, node_start(now))
+    except KeyboardInterrupt:
+        gateway.stop('interrupted; nothing is reported')
+        return
+    except (TimeoutError, OSError) as error:
+        gateway.stop(gateway.unanswered(error))
+        return
     write_result(
         'node',
         stage,
         checked_facts(facts, allowed=FIELDS, settings=settings),
         now=now,
     )
+
+
+def _stop_quietly(submitter: Submitter) -> None:
+    """End the node after an interruption, so that no connection is left behind."""
+    try:
+        submitter.stop()
+    except SubmitterError:
+        return
 
 
 if __name__ == '__main__':

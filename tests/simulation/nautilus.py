@@ -27,10 +27,22 @@ REJECT = 'reject'
 CANCEL = 'cancel'
 SILENT = 'silent'
 """Take the order and never answer."""
+LATE_ACCEPT = 'late_accept'
+"""Acknowledge only after `SimulatedVenue.late_seconds`."""
+FILL_FIRST = 'fill_first'
+"""Report the fill before any acknowledgment."""
+DENY_AFTER_SUBMIT = 'deny_after_submit'
+"""Report the order submitted, then denied, as a failed send is reported."""
+DENY_BEFORE_SUBMIT = 'deny_before_submit'
+"""Deny in the execution client, before the order is reported submitted."""
+RAISE = 'raise'
+"""Fail inside the execution client while it sends the order."""
 INSTRUMENT_CLIENT = 'SIM-INSTRUMENTS'
 EXEC_CLIENT = 'SIM-IB'
 FIRST_PERM_ID = 9001
 FIRST_ORDER_ID = 41
+VENUE = 'SIMIB'
+FIRST_RESTING_ID = 7001
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +70,16 @@ class SimulatedVenue:
     connects: bool = True
     connect_seconds: float = 0
     """How long the simulated Gateway takes to answer the connection."""
+    late_seconds: float = 0
+    """How long a `LATE_ACCEPT` takes."""
+    positions: dict[str, tuple[int, Decimal | None]] = field(
+        default_factory=dict[str, tuple[int, Decimal | None]]
+    )
+    """Per instrument id, the shares the account holds when the node starts,
+    and the average price the venue reports for them, if it reports one."""
+    resting: dict[str, str] = field(default_factory=dict[str, str])
+    """Per client order id, the instrument of an order of one share that is
+    already open at the venue when the node starts."""
     received: list[Received] = field(default_factory=list[Received])
     cancels: list[str] = field(default_factory=list[str])
     """Client order ids the node asked to cancel; a stop must leave it empty."""
@@ -132,8 +154,52 @@ class _ExecutionClient(clients.ExecutionClient):
         return True
 
     @override
-    async def _generate_mass_status(self, lookback_mins: int | None) -> None:
-        return None
+    async def _generate_mass_status(
+        self, lookback_mins: int | None
+    ) -> model.ExecutionMassStatus:
+        """Report what the account already holds, for startup reconciliation."""
+        state = self.venue_state
+        now = self.clock.timestamp_ns()
+        status = model.ExecutionMassStatus(
+            self.client_id, self.account_id, model.Venue(VENUE), now
+        )
+        status.add_position_reports(
+            [
+                model.PositionStatusReport(
+                    self.account_id,
+                    model.InstrumentId.from_str(instrument_id),
+                    model.PositionSide.LONG,
+                    model.Quantity.from_int(shares),
+                    now,
+                    now,
+                    avg_px_open=average,
+                )
+                for instrument_id, (shares, average) in state.positions.items()
+            ]
+        )
+        status.add_order_reports(
+            [
+                model.OrderStatusReport(
+                    self.account_id,
+                    model.InstrumentId.from_str(instrument_id),
+                    model.VenueOrderId(f'PERM-{FIRST_RESTING_ID + number}'),
+                    model.OrderSide.BUY,
+                    model.OrderType.MARKET,
+                    model.TimeInForce.AT_THE_OPEN,
+                    model.OrderStatus.ACCEPTED,
+                    model.Quantity.from_int(1),
+                    model.Quantity.from_int(0),
+                    now,
+                    now,
+                    now,
+                    client_order_id=model.ClientOrderId(client_order_id),
+                )
+                for number, (client_order_id, instrument_id) in enumerate(
+                    state.resting.items()
+                )
+            ]
+        )
+        return status
 
     @override
     async def _submit_order(self, command: live.SubmitOrder) -> None:
@@ -155,7 +221,35 @@ class _ExecutionClient(clients.ExecutionClient):
             )
         answer = state.answers.get(order_id, ACCEPT)
         now = self.clock.timestamp_ns()
+        if answer == RAISE:
+            message = 'the simulated send failed for account SIM000'
+            raise RuntimeError(message)
+        if answer == DENY_BEFORE_SUBMIT:
+            self.generate_order_denied(order, 'SUBMIT_FAILED: account SIM000')
+            return
         self.generate_order_submitted(order)
+        if answer == DENY_AFTER_SUBMIT:
+            self.generate_order_denied(
+                order, 'NOTIONAL_EXCEEDS_MAX_PER_ORDER: not the risk engine'
+            )
+            return
+        if answer == LATE_ACCEPT:
+            await asyncio.sleep(state.late_seconds)
+            answer = ACCEPT
+        if answer == FILL_FIRST:
+            self.generate_order_filled(
+                order,
+                model.VenueOrderId(f'PERM-{FIRST_PERM_ID + self.accepted}'),
+                None,
+                model.TradeId('SIM-1'),
+                order.quantity,
+                model.Price.from_str('500.00'),
+                model.Currency.from_str('USD'),
+                None,
+                model.LiquiditySide.TAKER,
+                now,
+            )
+            return
         if answer in {ACCEPT, ACCEPT_BY_ORDER_ID}:
             number = self.accepted
             self.accepted = number + 1
@@ -222,7 +316,7 @@ def simulated_wiring(venue: SimulatedVenue, *, client_id: int = 17) -> Wiring:
                 cache=cache,
                 clock=clock,
                 trader_id=trader_id,
-                venue=model.Venue('SIMIB'),
+                venue=model.Venue(VENUE),
                 account_id=model.AccountId(f'{name}-001'),
                 account_type=model.AccountType.MARGIN,
                 oms_type=model.OmsType.NETTING,

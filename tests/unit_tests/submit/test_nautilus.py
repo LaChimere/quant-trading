@@ -5,8 +5,11 @@ engines. Only the clients that would reach IB Gateway are simulated.
 """
 
 import itertools
+import shutil
 import subprocess
 import sys
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -18,10 +21,12 @@ from quant_trading.common.records import IbIds, OrderTerms, OrderType, TimeInFor
 from quant_trading.ledger.store import MARKET_ON_OPEN, NewOrder
 from quant_trading.orders.planning import Order, Side
 from quant_trading.submit.nautilus import (
+    RISK_DENIALS,
     NautilusSubmitter,
     NodeSettings,
     ib_submitter,
     reason_code,
+    require_ignored,
 )
 from quant_trading.submit.port import (
     NodeStart,
@@ -32,6 +37,11 @@ from quant_trading.submit.port import (
 from tests.simulation.nautilus import (
     ACCEPT_BY_ORDER_ID,
     CANCEL,
+    DENY_AFTER_SUBMIT,
+    DENY_BEFORE_SUBMIT,
+    FILL_FIRST,
+    LATE_ACCEPT,
+    RAISE,
     REJECT,
     SILENT,
     Received,
@@ -386,10 +396,10 @@ def test_the_cutoff_is_asked_again_inside_the_node(running: Run, venue: Simulate
     assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
 
 
-def test_the_kill_switch_is_read_before_every_order(
+def test_the_kill_switch_is_read_before_every_order_and_ends_the_sending(
     running: Run, venue: SimulatedVenue
 ):
-    """A set flag stops that order; the flag is read anew for the next."""
+    """A set flag stops that order and, also once cleared, every later one."""
     flag = iter([False, True, False])
     submitter = running(start(kill_switch_is_set=lambda: next(flag)))
 
@@ -398,13 +408,11 @@ def test_the_kill_switch_is_read_before_every_order(
     assert [result.outcome for result in results] == [
         Outcome.ACKNOWLEDGED,
         Outcome.NOT_SENT,
-        Outcome.ACKNOWLEDGED,
+        Outcome.NOT_SENT,
     ]
     assert results[1].note == 'the kill switch is set'
-    assert [seen.client_order_id for seen in venue.received] == [
-        f'{BATCH}-1',
-        f'{BATCH}-3',
-    ]
+    assert results[2].note == f'order {BATCH}-2 was not sent: the kill switch is set'
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
 
 
 def test_stopping_cancels_nothing_and_can_be_repeated(
@@ -553,6 +561,273 @@ def test_nothing_is_written_to_the_screen(
     submitter.stop()
 
     assert capfd.readouterr() == ('', '')
+
+
+def test_a_fill_before_any_acknowledgment_leaves_the_order_unknown(
+    running: Run, venue: SimulatedVenue
+):
+    """The order is at the venue for certain; IB's record is what settles it."""
+    venue.answers[f'{BATCH}-1'] = FILL_FIRST
+    submitter = running()
+
+    result = submitter.submit(order(1))
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert result.note == 'the node reported OrderFilled before an acknowledgment'
+    assert submitter.submit(order(2)).outcome is Outcome.NOT_SENT
+
+
+def test_a_denial_from_past_the_risk_engine_is_not_final(
+    running: Run, venue: SimulatedVenue
+):
+    """Only the risk engine's own denial shows that nothing left the process."""
+    venue.answers[f'{BATCH}-1'] = DENY_BEFORE_SUBMIT
+
+    result = running().submit(order(1))
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert result.note == (
+        "the node reported OrderDenied that is not the risk engine's: SUBMIT_FAILED"
+    )
+
+
+def test_the_denials_that_are_final_are_the_risk_engines_codes():
+    """A code another component can give, `SUBMIT_FAILED` above all, is not among them."""
+    assert {'NOTIONAL_EXCEEDS_MAX_PER_ORDER', 'PRICE_PRECISION_EXCEEDS_MAXIMUM'} < (
+        RISK_DENIALS
+    )
+    assert not RISK_DENIALS & {
+        'SUBMIT_FAILED',
+        'VALIDATION_FAILED',
+        'UNSUPPORTED_ORDER_TYPE',
+        'NO_EXECUTION_CLIENT',
+        'CLIENT_VENUE_MISMATCH',
+    }
+
+
+@pytest.mark.parametrize('answer', [DENY_AFTER_SUBMIT, RAISE])
+def test_a_send_that_fails_inside_the_execution_client_leaves_the_order_unknown(
+    running: Run, venue: SimulatedVenue, answer: str
+):
+    """A denial after the order was submitted, or an error while sending, is no denial."""
+    venue.answers[f'{BATCH}-1'] = answer
+    submitter = running(start(acknowledgment_timeout=SOON))
+
+    result = submitter.submit(order(1))
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert submitter.submit(order(2)).outcome is Outcome.NOT_SENT
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
+
+
+def test_an_acknowledgment_that_comes_too_late_changes_nothing(
+    running: Run, venue: SimulatedVenue
+):
+    """The order stays unknown and nothing more is sent, also after the late answer."""
+    venue.answers[f'{BATCH}-1'] = LATE_ACCEPT
+    venue.late_seconds = 2.6
+    submitter = running(start(acknowledgment_timeout=SOON))
+
+    result = submitter.submit(order(1))
+    time.sleep(0.6)
+    after = submitter.submit(order(2))
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert after.outcome is Outcome.NOT_SENT
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
+
+
+def test_a_wait_longer_than_nautilus_checks_an_order_in_flight_ends_as_unknown(
+    running: Run, venue: SimulatedVenue
+):
+    """Nautilus asks about an unanswered order after five seconds; nothing is resent."""
+    venue.answers[f'{BATCH}-1'] = SILENT
+    submitter = running(start(acknowledgment_timeout=timedelta(seconds=6)))
+
+    result = submitter.submit(order(1))
+    submitter.stop()
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
+    assert venue.cancels == []
+
+
+def test_a_node_that_ends_while_an_order_waits_leaves_it_unknown(
+    running: Run, venue: SimulatedVenue
+):
+    """The wait ends with the node, well before the acknowledgment timeout."""
+    venue.answers[f'{BATCH}-1'] = SILENT
+    submitter = running(start(acknowledgment_timeout=timedelta(seconds=60)))
+    stopper = threading.Timer(0.3, submitter.stop)
+    stopper.start()
+    began = time.monotonic()
+
+    result = submitter.submit(order(1))
+    stopper.join()
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert time.monotonic() - began < 30
+    assert venue.cancels == []
+
+
+def test_an_account_with_a_position_and_a_resting_order_starts_and_touches_neither(
+    running: Run, venue: SimulatedVenue
+):
+    """Startup reconciliation only reads: nothing is sent and nothing is cancelled."""
+    venue.positions = {'SPY.ARCA': (5, Decimal('480.00'))}
+    venue.resting = {'qt-paper-buy-1': 'SPY.ARCA', 'by-hand': 'QQQ.NASDAQ'}
+
+    result = running().submit(order(1))
+
+    assert result.outcome is Outcome.ACKNOWLEDGED
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
+    assert venue.cancels == []
+
+
+def test_a_position_reported_without_an_average_price_keeps_the_node_from_starting(
+    running: Run, venue: SimulatedVenue
+):
+    """Nautilus stops its startup on such a report.
+
+    Whether IB's adapter always sends the price is for a Gateway to show
+    (design 4.9, reading 13).
+    """
+    venue.positions = {'SPY.ARCA': (5, None)}
+
+    with pytest.raises(SubmitterError, match='running it failed'):
+        running()
+
+    assert venue.received == []
+
+
+def test_an_order_whose_id_the_venue_already_holds_is_not_sent_again(
+    running: Run, venue: SimulatedVenue
+):
+    """Nautilus knows the id from its startup read; the hand-over ends as unknown."""
+    venue.resting = {f'{BATCH}-1': 'SPY.ARCA'}
+    submitter = running(start(acknowledgment_timeout=SOON))
+
+    result = submitter.submit(order(1))
+
+    assert result.outcome is Outcome.UNKNOWN
+    assert venue.received == []
+    assert submitter.submit(order(2)).outcome is Outcome.NOT_SENT
+
+
+def test_a_second_node_in_the_process_does_not_start_while_the_first_runs(
+    running: Run, venue: SimulatedVenue
+):
+    """One node per process at a time; the first is not disturbed."""
+    first = running()
+
+    with pytest.raises(SubmitterError, match='building it failed'):
+        running()
+
+    assert first.submit(order(1)).outcome is Outcome.ACKNOWLEDGED
+    assert [seen.client_order_id for seen in venue.received] == [f'{BATCH}-1']
+
+
+def test_the_reason_a_start_failed_survives_a_stop_that_fails_too(
+    venue: SimulatedVenue,
+):
+    """Both are in the message, the start's first."""
+    venue.connect_seconds = 1.5
+    submitter = NautilusSubmitter(
+        settings(start_seconds=0.2, stop_seconds=0.05), simulated_wiring(venue)
+    )
+
+    with pytest.raises(SubmitterError) as caught:
+        submitter.start(start())
+
+    assert str(caught.value) == (
+        'the node did not start: not ready within 0.2 seconds; '
+        'the node did not stop in time'
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            submitter.stop()
+        except SubmitterError:
+            time.sleep(0.1)
+        else:
+            break
+    submitter.stop()
+
+
+_UNSTOPPED_RUN = """
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from quant_trading.ledger.store import MARKET_ON_OPEN, NewOrder
+from quant_trading.orders.planning import Order, Side
+from quant_trading.submit.nautilus import NautilusSubmitter, NodeSettings
+from quant_trading.submit.port import NodeStart
+from tests.simulation import nautilus as simulated
+
+venue = simulated.SimulatedVenue({756733: 'SPY.ARCA'})
+submitter = NautilusSubmitter(
+    NodeSettings({756733: 'SPY.ARCA'}, 10, 10), simulated.simulated_wiring(venue)
+)
+submitter.start(
+    NodeStart(
+        'qt-sim-20261211-1',
+        datetime.now(UTC) + timedelta(hours=1),
+        {756733: Decimal('500.00')},
+        Decimal(5000),
+        lambda: False,
+        timedelta(seconds=5),
+    )
+)
+order = NewOrder('qt-sim-20261211-1-1', Order(756733, Side.BUY, 1), MARKET_ON_OPEN)
+print(submitter.submit(order).outcome, len(venue.cancels))
+"""
+
+
+def test_a_process_that_ends_without_stopping_the_node_ends_all_the_same():
+    """The node's thread does not keep the process alive, and cancels nothing."""
+    result = subprocess.run(  # noqa: S603 - a fixed script, no outside input
+        [sys.executable, '-c', _UNSTOPPED_RUN],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.split() == ['acknowledged', '0']
+
+
+def test_a_log_directory_git_could_commit_is_refused(tmp_path: Path):
+    """Outside a work tree, or ignored by it, is fine; anything else is not."""
+    git = shutil.which('git')
+    assert git is not None
+    require_ignored(tmp_path / 'logs')
+    subprocess.run([git, 'init', '-q', str(tmp_path)], check=True)  # noqa: S603
+    (tmp_path / '.gitignore').write_text('kept/\n', encoding='utf-8')
+
+    require_ignored(tmp_path / 'kept' / 'node_logs')
+    with pytest.raises(SubmitterError, match='git does not ignore it'):
+        require_ignored(tmp_path / 'logs')
+    with pytest.raises(SubmitterError, match='git does not ignore it'):
+        require_ignored(tmp_path)
+
+
+def test_a_node_with_a_log_directory_git_could_commit_does_not_start(
+    tmp_path: Path, venue: SimulatedVenue
+):
+    """The check comes before anything is built."""
+    git = shutil.which('git')
+    assert git is not None
+    subprocess.run([git, 'init', '-q', str(tmp_path)], check=True)  # noqa: S603
+    submitter = NautilusSubmitter(
+        settings(log_directory=tmp_path / 'logs'), simulated_wiring(venue)
+    )
+
+    with pytest.raises(SubmitterError, match='git does not ignore it'):
+        submitter.start(start())
+
+    assert not (tmp_path / 'logs').exists()
 
 
 _LOGGED_RUN = """

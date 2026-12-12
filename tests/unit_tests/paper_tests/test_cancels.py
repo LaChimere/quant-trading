@@ -30,6 +30,10 @@ ORDERS = [
     BrokerOrder('qt-paper-buy-2', 900002, 3, 23, SPY, Side.BUY, 1, 'MKT', 'OPG', 'Inactive', 0),
     BrokerOrder('', 900003, 0, 0, SPY, Side.SELL, 1, 'LMT', 'DAY', "it's (odd)", 0),
 ]  # fmt: skip
+UNANSWERED = (
+    'stopped: IB did not answer, or the connection failed'
+    ' (ConnectionResetError); nothing is reported\n'
+)
 COUNTED: dict[str, cancels.Fact] = {
     'listed_orders': 3,
     'orders_of_these_commands': 2,
@@ -122,3 +126,35 @@ def test_a_list_that_fails_stops_the_command_with_one_line(
         'stopped: IB did not answer the request for listed_orders in time\n'
     )
     assert list((tmp_path / 'out').iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ('failure', 'line'),
+    [
+        (KeyboardInterrupt(), 'stopped: interrupted; nothing is reported\n'),
+        (ConnectionResetError(ACCOUNT), UNANSWERED),
+    ],
+)
+def test_a_command_that_is_interrupted_or_unanswered_stops_with_one_line(
+    failure: BaseException,
+    line: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """No traceback and no result, and the canceller is disconnected."""
+    simulated = canceller(tmp_path / 'ib.json')
+
+    def interrupted() -> list[Any]:
+        raise failure
+
+    monkeypatch.setattr(simulated, 'listed_orders', interrupted)
+
+    with pytest.raises(SystemExit) as stopped:
+        run_command(tmp_path, monkeypatch, simulated)
+
+    printed = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert (printed.out, printed.err) == ('', line)
+    # Connecting again works only because the command disconnected.
+    simulated.connect()
