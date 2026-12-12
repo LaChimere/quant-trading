@@ -63,6 +63,9 @@ uv run --locked python -m quant_trading settle --config config/paper.toml
 uv run --locked python -m quant_trading run --config config/paper.toml
 uv run --locked python -m quant_trading resolve --config config/paper.toml \
     --order <client order id> --state expired --filled 0 --evidence "<where you saw it>"
+uv run --locked python -m quant_trading adjust --config config/paper.toml \
+    --kind "opening position" --evidence "<where you saw it>" \
+    --change <contract id>=+<shares> --closes <difference number>
 ```
 
 `status` shows what the ledger holds for the account: unfinished orders with their
@@ -72,7 +75,11 @@ asks IB nothing. Its last line starts with `status: nothing blocks a new batch` 
 first, then prepares a batch, writes its report, asks for the approval and sends.
 `resolve` records how an order ended when IB's records cannot settle it and it
 blocks the account; it asks before it writes, and what it writes stays.
-On a configuration whose mode is `live`, `run` and `resolve` are refused with status 2.
+`adjust` records what the program's orders do not explain, such as a position the
+account already held, a trade by hand or a split, and closes the differences it names by
+the numbers `status` shows. It records only when the ledger and IB agree on every position
+afterwards, and it asks before it writes.
+On a configuration whose mode is `live`, `run`, `resolve` and `adjust` are refused with status 2.
 `status` and `settle` run there, and so do `kill`, `cancel` and `clear` below, which only cancel.
 Fills older than a day are read from a Flex query, which the owner creates once;
 design section 4.10 lists the steps and the exact fields to tick. Its query id and token go into `QT_FLEX_QUERY_ID`
