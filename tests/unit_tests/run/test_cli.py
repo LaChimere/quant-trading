@@ -91,6 +91,20 @@ def test_resolve_on_a_live_account_is_refused_like_run(tmp_path: Path):
     assert list(tmp_path.iterdir()) == [config]
 
 
+def test_adjust_on_a_live_account_is_refused_like_run(tmp_path: Path):
+    """It writes the ledger only, and still is not among the commands named for live."""
+    config = live(tmp_path, 9)
+
+    ran = program(
+        'adjust', '--config', str(config), '--kind', 'opening position',
+        '--evidence', 'seen', '--change', '756733=+1',
+    )  # fmt: skip
+
+    assert ran.returncode == 2
+    assert ran.stdout.startswith('usage: adjust is not enabled for a live account')
+    assert list(tmp_path.iterdir()) == [config]
+
+
 def test_status_runs_on_a_live_account_without_a_gateway(tmp_path: Path):
     """It reads the ledger only, so nothing about a live account is at risk."""
     ran = program('status', '--config', str(live(tmp_path, 9)))

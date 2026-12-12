@@ -22,6 +22,7 @@ from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
 from quant_trading.orders.states import OrderState
 from quant_trading.run import kill_cli, status
+from quant_trading.run.adjust import Request, adjust
 from quant_trading.run.config import (
     ConfigError,
     check_paths_are_private,
@@ -42,6 +43,7 @@ lazy from quant_trading.run.rebalance import Ports
 RUN = 'run'
 SETTLE = 'settle'
 RESOLVE = 'resolve'
+ADJUST = 'adjust'
 USAGE = 2
 _OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
@@ -56,6 +58,9 @@ _INTERRUPTED = {
     kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
     kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
     status.STATUS: 'stopped: interrupted; nothing was changed',
+    ADJUST: (
+        'stopped: interrupted; `status` shows whether the difference is still open'
+    ),
 }
 
 
@@ -127,6 +132,7 @@ def _parser() -> argparse.ArgumentParser:
         (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
         (SETTLE, 'only settle what earlier runs left'),
         (RESOLVE, 'record how an order ended that IB cannot settle'),
+        (ADJUST, 'record an adjustment event and close the differences it explains'),
     ):
         command = commands.add_parser(name, help=summary)
         command.add_argument('--config', required=True, type=Path)
@@ -140,6 +146,8 @@ def _parser() -> argparse.ArgumentParser:
             )
         if name == RESOLVE:
             _resolve_arguments(command)
+        if name == ADJUST:
+            _adjust_arguments(command)
     shown = commands.add_parser(
         status.STATUS, help='show what the ledger and the run lock say of the account'
     )
@@ -183,6 +191,64 @@ def _resolve_arguments(command: argparse.ArgumentParser) -> None:
         metavar='<text>',
         help='where the owner saw it; it is stored with the order',
     )
+
+
+def _adjust_arguments(command: argparse.ArgumentParser) -> None:
+    """Add what the owner says happened: its kind, evidence, changes and differences."""
+    command.add_argument(
+        '--kind',
+        required=True,
+        metavar='<text>',
+        help='what happened, such as an opening position, a manual trade or a split',
+    )
+    command.add_argument(
+        '--evidence',
+        required=True,
+        metavar='<text>',
+        help='where the owner saw it; it is stored with the event',
+    )
+    command.add_argument(
+        '--change',
+        action='append',
+        default=[],
+        type=_change,
+        metavar='<contract id>=<+shares or -shares>',
+        help='a change in the shares the ledger counts for one instrument',
+    )
+    command.add_argument(
+        '--closes',
+        action='append',
+        default=[],
+        type=_difference,
+        metavar='<difference number>',
+        help='an open difference this explains, as `status` numbers it',
+    )
+
+
+def _change(text: str) -> tuple[int, int]:
+    """Read one `<contract id>=<signed shares>` argument; the sign is required."""
+    contract, separator, shares = text.partition('=')
+    digits = shares[1:]
+    if not (
+        separator
+        and contract.isascii()
+        and contract.isdigit()
+        and shares[:1] in ('+', '-')
+        and digits.isascii()
+        and digits.isdigit()
+        and 0 < int(digits) <= MAX_SHARES
+    ):
+        message = f'{text!r} is not <contract id>=<+shares or -shares>'
+        raise argparse.ArgumentTypeError(message)
+    return int(contract), int(digits) if shares[0] == '+' else -int(digits)
+
+
+def _difference(text: str) -> int:
+    """Read the number of a difference."""
+    if not (text.isascii() and text.isdigit() and 0 < int(text) <= MAX_SHARES):
+        message = f'{text!r} is not the number of a difference'
+        raise argparse.ArgumentTypeError(message)
+    return int(text)
 
 
 def _shares(text: str) -> int:
@@ -257,6 +323,16 @@ def _under_lock(
                     OrderState(arguments.state),
                     arguments.filled,
                     arguments.evidence,
+                ),
+            )
+        if arguments.command == ADJUST:
+            return adjust(
+                context,
+                Request(
+                    arguments.kind,
+                    arguments.evidence,
+                    tuple(arguments.change),
+                    tuple(arguments.closes),
                 ),
             )
         return rebalance(context, _manual(arguments.manual_target))

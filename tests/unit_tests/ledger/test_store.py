@@ -1770,3 +1770,54 @@ def test_what_blocks_an_account_is_counted_in_one_place(ledger: Ledger):
     assert blocks
     assert ledger.account_is_blocked(ACCOUNT)
     assert not ledger.blocks(OTHER_ACCOUNT)
+
+
+def owner_event(
+    contract_id: int | None, quantity: int | None, account: str = ACCOUNT
+) -> Adjustment:
+    """Return an owner's adjustment event with invented words."""
+    return Adjustment(
+        account, NOW, AdjustmentSource.OWNER, 'invented', contract_id, quantity, 'seen'
+    )
+
+
+def test_adjustments_and_closings_are_recorded_together(ledger: Ledger):
+    """Each event gets its number, and the differences name the first."""
+    first = ledger.open_difference(ACCOUNT, 'one', at=NOW)
+    second = ledger.open_difference(ACCOUNT, 'two', at=NOW)
+
+    numbers = ledger.record_adjustments(
+        [owner_event(1, 5), owner_event(2, -5)], [first, second], at=NOW
+    )
+
+    assert numbers == [1, 2]
+    assert [(one.contract_id, one.quantity) for one in ledger.adjustments(ACCOUNT)] == [
+        (1, 5),
+        (2, -5),
+    ]
+    assert ledger.open_differences(ACCOUNT) == []
+
+
+@pytest.mark.parametrize(
+    ('events', 'closes'),
+    [
+        ([], [1]),
+        ([owner_event(1, 5), owner_event(2, 5, OTHER_ACCOUNT)], []),
+        ([owner_event(1, 5)], [1, 1]),
+        ([owner_event(1, 5)], [1, 2]),
+        ([owner_event(1, 5), owner_event(2, None)], [1]),
+        ([owner_event(1, 5, OTHER_ACCOUNT)], [1]),
+    ],
+)
+def test_a_refused_adjustment_leaves_nothing_behind(
+    ledger: Ledger, events: list[Adjustment], closes: list[int]
+):
+    """No event, two accounts, a difference twice, unknown or of another account."""
+    ledger.open_difference(ACCOUNT, 'one', at=NOW)
+
+    with pytest.raises(LedgerError):
+        ledger.record_adjustments(events, closes, at=NOW)
+
+    assert ledger.adjustments(ACCOUNT) == []
+    assert ledger.adjustments(OTHER_ACCOUNT) == []
+    assert len(ledger.open_differences(ACCOUNT)) == 1

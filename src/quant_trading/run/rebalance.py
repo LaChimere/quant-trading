@@ -404,7 +404,22 @@ def _read_account(context: Context) -> _AccountRead:
 def _plan(
     context: Context, read: _AccountRead, targets: list[Target], *, manual: bool
 ) -> OrderPlan:
-    """Apply the order formula and the pre-trade checks to one reading."""
+    """Apply the order formula and the pre-trade checks to one reading.
+
+    A position or a working buy in an instrument the configuration does not
+    list stops the run here: no target can be given for it, by the rule or
+    by hand, so the order formula's advice to give one would lead nowhere.
+    """
+    listed = {instrument.contract_id for instrument in context.config.instruments}
+    positions = read.account.positions
+    held = {contract for contract, shares in positions.items() if shares}
+    for contract_id in sorted((held | read.working_buys.keys()) - listed):
+        message = (
+            f'instrument {contract_id} is held or on order and is not one of the '
+            "configuration's instruments; the program does not trade it, so sell "
+            'it at IB and record that with adjust, or add it to the configuration'
+        )
+        raise RunStopError(message)
     return plan_orders(
         targets=net_targets(targets),
         positions=read.account.positions,
