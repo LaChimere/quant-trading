@@ -18,7 +18,14 @@ from typing import Any, Self
 lazy from collections.abc import Generator
 lazy from pathlib import Path
 
-from quant_trading.common.records import Fill, Target
+from quant_trading.common.records import (
+    Fill,
+    IbIds,
+    OrderTerms,
+    OrderType,
+    Target,
+    TimeInForce,
+)
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import (
     UNFINISHED_ORDER_STATES,
@@ -36,23 +43,6 @@ BUSY_SECONDS = 5.0
 _MAX_INTEGER = 2**63 - 1
 _MAX_AMOUNT = Decimal('1E+18')
 _PERM_PREFIX = 'PERM-'
-
-
-class OrderType(StrEnum):
-    """How an order is priced and where it fills."""
-
-    MARKET = 'market'
-    LIMIT = 'limit'
-    MARKET_ON_CLOSE = 'market_on_close'
-    LIMIT_ON_CLOSE = 'limit_on_close'
-
-
-class TimeInForce(StrEnum):
-    """How long an order stays at the exchange."""
-
-    OPENING_AUCTION = 'opening_auction'
-    """IB's `OPG`: with a market order this is market-on-open."""
-    DAY = 'day'
 
 
 class AdjustmentSource(StrEnum):
@@ -234,16 +224,6 @@ class LedgerError(ValueError):
     """A change the ledger refuses, or a row or file it does not hold."""
 
 
-@dataclass(frozen=True, slots=True)
-class OrderTerms:
-    """An order's type, time in force and limit price (design 8.4)."""
-
-    order_type: OrderType
-    time_in_force: TimeInForce
-    limit_price: Decimal | None = None
-    """Set for the two limit types and for no other."""
-
-
 MARKET_ON_OPEN = OrderTerms(OrderType.MARKET, TimeInForce.OPENING_AUCTION)
 """The MVP's order (D14)."""
 
@@ -336,15 +316,6 @@ class OrderRecord:
     client_id: int | None
     venue_order_id: str | None
     cancel_requested_at: datetime | None
-
-
-@dataclass(frozen=True, slots=True)
-class IbIds:
-    """The ids an acknowledgment carries."""
-
-    client_id: int
-    venue_order_id: str
-    """`PERM-<permId>` once IB has assigned one, IB's order id before that."""
 
 
 @dataclass(frozen=True, slots=True)
