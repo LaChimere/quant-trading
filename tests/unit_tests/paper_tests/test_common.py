@@ -45,7 +45,7 @@ def test_settings_come_from_the_environment_and_only_the_host_has_a_default():
 
 @pytest.mark.parametrize('account', ['DU1234567', 'DUX000001'])
 def test_a_paper_id_may_have_one_letter_after_du(account: str):
-    """IB issues paper ids of both forms."""
+    """Both forms are accepted."""
     assert settings_from(ENV | {'QT_IB_ACCOUNT': account}).account == account
 
 
@@ -76,8 +76,8 @@ def test_a_missing_setting_stops_the_command(missing: str):
         'DU1X23',
         'DUX12x',
         'DUX123\n',
-        'DUÉ123',
-        'DU１２３',
+        'DU\u00c9123',
+        'DU\uff11\uff12\uff13',
     ],
 )
 def test_an_account_id_that_does_not_look_like_a_paper_id_stops_the_command(
