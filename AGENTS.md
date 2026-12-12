@@ -51,8 +51,7 @@ test and verify without asking again. These stay with the owner:
   variables or a git-ignored `.env`.
 - Reading data dated after 2020-12-31 in research code (design section 2).
 - Removing, relaxing or disabling a Ruff, Pyright or ty rule or a pre-commit
-  hook. They come from
-  [python-template-project](https://github.com/LaChimere/python-template-project).
+  hook.
 - Rewriting published history or force-pushing `main`.
 
 ## Engineering methods
