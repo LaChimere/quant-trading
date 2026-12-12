@@ -25,7 +25,12 @@ _CONNECT_SECONDS = 10
 
 def load_settings() -> Settings:
     """Read the settings from the environment, with a git-ignored `.env` beneath it."""
-    return settings_from({**read_dotenv(ROOT / '.env'), **os.environ})
+    try:
+        kept = read_dotenv(ROOT / '.env')
+    except (OSError, UnicodeDecodeError) as error:
+        message = f'the .env file cannot be read ({type(error).__name__})'
+        raise PaperOnlyError(message) from None
+    return settings_from({**kept, **os.environ})
 
 
 def confirm(
@@ -121,6 +126,17 @@ def stage(stages: frozenset[str], argv: list[str]) -> str:
         )
         raise SystemExit(2)
     return argv[1]
+
+
+def unanswered(error: TimeoutError | OSError) -> str:
+    """Say that a read did not finish; only the kind of failure is shown.
+
+    IB's own messages can carry the account id, so none of their text is used.
+    """
+    return (
+        f'IB did not answer, or the connection failed ({type(error).__name__});'
+        ' nothing is reported'
+    )
 
 
 def stop(reason: PaperOnlyError | str) -> None:
