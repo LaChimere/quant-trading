@@ -64,11 +64,36 @@ uv run --locked python -m quant_trading run --config config/paper.toml
 
 `settle` brings the ledger in line with IB's records and reconciles. `run` does that
 first, then prepares a batch, writes its report, asks for the approval and sends.
-On a configuration whose mode is `live` only `settle` runs; `run` is refused with
-status 2. The configuration file, the ledger, the snapshots and the reports must be
+On a configuration whose mode is `live`, `run` is refused with status 2. `settle`
+runs there, and so do `kill`, `cancel` and `clear` below, which only cancel. The configuration file, the ledger, the snapshots and the reports must be
 in folders that git ignores, such as `config/` and `reports/`; the run refuses any
 that git could commit. The keys of the file are listed in design section 4.7, and
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
+
+The kill switch has three commands with the same configuration file (design section
+4.4):
+
+```sh
+uv run --locked python -m quant_trading kill --config config/paper.toml --reason "why"
+uv run --locked python -m quant_trading cancel --config config/paper.toml --order <client order id>
+uv run --locked python -m quant_trading clear --config config/paper.toml --reason "why"
+```
+
+`kill` sets the account's flag, ends a run that is under way and cancels every order of
+the program that IB lists. It needs IB Gateway logged in. Its last line says whether it
+is confirmed that no program order is working; when it is not, cancel by hand as the
+design's manual fallback says. `cancel` takes back one order without setting the flag.
+`clear` clears the flag only when IB lists no program order and the ledger has none
+left to settle.
+
+`kill` shows a line as soon as the flag is set and one for each look at IB's list; the
+cancels go out at the first look, and the time after that only confirms them. It can
+take two acknowledgment timeouts and 20 seconds more.
+
+A known dead end: when `kill` ends a run between two orders, the order that was not
+sent stays unsettled. `settle` then holds it as `submit_unknown`, which only the Flex
+report can settle, and that is not built yet. Until it is, `clear` is refused for
+that account.
 
 ## Paper tests
 

@@ -1,4 +1,6 @@
-"""The command line of the run: `run` and `settle` (design section 4.7).
+"""The command line: `run` and `settle` (design section 4.7), and the kill switch's.
+
+`kill`, `cancel` and `clear` are in `quant_trading.run.kill_cli` (section 4.4).
 
 `main` takes the function that builds the ports, so that
 `quant_trading.__main__` hands over the real ones and a test's own command
@@ -6,6 +8,7 @@ hands over simulated ones. Nothing here chooses between them.
 """
 
 import argparse
+import contextlib
 import os
 import sqlite3
 import subprocess
@@ -17,6 +20,7 @@ lazy from typing import TextIO
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
+from quant_trading.run import kill_cli
 from quant_trading.run.config import (
     ConfigError,
     check_paths_are_private,
@@ -30,6 +34,7 @@ from quant_trading.run.lock import (
 )
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
 lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
 
 RUN = 'run'
@@ -37,6 +42,17 @@ SETTLE = 'settle'
 USAGE = 2
 _OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
+
+
+_INTERRUPTED = {
+    RUN: 'stopped: interrupted; the next run settles what was left',
+    kill_cli.KILL: (
+        'stopped: interrupted; the kill switch may be set and orders may still '
+        'be working'
+    ),
+    kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
+    kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
+}
 
 
 class PortsNotBuiltError(RuntimeError):
@@ -59,8 +75,13 @@ class StreamConsole:
         self._stdout = stdout
 
     def say(self, line: str) -> None:
-        """Show one line."""
-        print(line, file=self._stdout, flush=True)
+        """Show one line; a screen that is gone stops nothing.
+
+        The kill switch reports while it cancels. A closed pipe or a closed
+        stream must not keep it from cancelling, so the line is dropped.
+        """
+        with contextlib.suppress(OSError, ValueError):
+            print(line, file=self._stdout, flush=True)
 
     def ask(self, question: str) -> str:
         """Show a question and return one line of answer; empty at the end of input.
@@ -87,6 +108,14 @@ def _manual_target(text: str) -> tuple[int, int]:
     return int(contract), int(shares)
 
 
+def _reason(text: str) -> str:
+    """Read the reason for a clearing, which must say something."""
+    if not text.strip():
+        message = 'the reason must not be empty'
+        raise argparse.ArgumentTypeError(message)
+    return text
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -103,6 +132,23 @@ def _parser() -> argparse.ArgumentParser:
                 type=_manual_target,
                 metavar='<contract id>=<shares>',
                 help="replace the rule's target with the owner's (O7)",
+            )
+    for name, summary in (
+        (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
+        (kill_cli.CANCEL, 'cancel one order of the program'),
+        (kill_cli.CLEAR, 'clear the kill switch when nothing of the program is open'),
+    ):
+        command = commands.add_parser(name, help=summary)
+        command.add_argument('--config', required=True, type=Path)
+        if name == kill_cli.CANCEL:
+            command.add_argument('--order', required=True, metavar='<client order id>')
+        else:
+            command.add_argument(
+                '--reason',
+                required=name == kill_cli.CLEAR,
+                default='',
+                type=_reason if name == kill_cli.CLEAR else str,
+                help='kept in the ledger with the kill switch',
             )
     return parser
 
@@ -173,9 +219,16 @@ def _under_lock(
 
 
 def _command(
-    arguments: argparse.Namespace, build_ports: PortsFactory, console: StreamConsole
+    arguments: argparse.Namespace,
+    build_ports: PortsFactory,
+    build_kill_ports: KillPortsFactory,
+    console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
+    if arguments.command in kill_cli.COMMANDS:
+        # These read the configuration and take the run lock themselves:
+        # `kill` ends the run that holds the lock, and waits for nothing.
+        return Ending(*kill_cli.command(arguments, build_kill_ports, console))
     try:
         config = load_config(arguments.config)
         check_paths_are_private(arguments.config, config)
@@ -206,24 +259,34 @@ def _command(
 
 
 def main(
-    argv: Sequence[str], build_ports: PortsFactory, *, stdin: TextIO, stdout: TextIO
+    argv: Sequence[str],
+    build_ports: PortsFactory,
+    build_kill_ports: KillPortsFactory,
+    *,
+    stdin: TextIO,
+    stdout: TextIO,
 ) -> int:
     """Run one command and return its exit status.
 
     0 for sent, for nothing to do and for a run that only settled; 1 for
     stopped by a check, a failure, a rejection, an order still resting or the
     kill switch; 2 for wrong usage or configuration. The last line shown says
-    how the run ended.
+    how the run ended; after `kill` and `cancel` a warning about the paths
+    may follow it.
     """
     arguments = _parser().parse_args(list(argv))
     console = StreamConsole(stdin, stdout)
     # The ledger, the reports and the snapshots hold cash and positions.
     os.umask(_OWNER_ONLY)
     try:
-        ending = _command(arguments, build_ports, console)
+        ending = _command(arguments, build_ports, build_kill_ports, console)
     except KeyboardInterrupt:
-        ending = Ending(1, 'stopped: interrupted; the next run settles what was left')
+        ending = Ending(1, _INTERRUPTED.get(arguments.command, _INTERRUPTED[RUN]))
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status
         ending = Ending(1, f'stopped: {type(error).__name__}')
     console.say(ending.line)
+    if arguments.command in kill_cli.COMMANDS:
+        # After the ending: git can be slow, and the ending must not wait for it.
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            kill_cli.warn_about_paths(arguments, console)
     return ending.status
