@@ -2,6 +2,7 @@
 
 import io
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -35,16 +36,62 @@ def program(*arguments: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_run_is_refused_until_its_ports_are_built(tmp_path: Path):
-    """No submitter and no yfinance reader exist yet, and nothing is touched."""
-    config = tmp_path / 'paper.toml'
-    config.write_text(CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW))
+def live(folder: Path, port: int) -> Path:
+    """Write a live configuration with an invented account id."""
+    text = CONFIG.format(account='U7654321', spy=SPY, window=WINDOW)
+    text = text.replace('mode = "paper"', 'mode = "live"')
+    config = folder / 'live.toml'
+    config.write_text(text.replace('port = 4002', f'port = {port}'))
+    return config
 
-    ran = program('run', '--config', str(config))
 
+def test_run_on_a_live_account_is_refused_and_touches_nothing(tmp_path: Path):
+    """The controls before a first live run are not in place (design section 6).
+
+    The Gateway of the configuration is a socket of this test's, which
+    shows that the refused run never connected.
+    """
+    with socket.create_server(('127.0.0.1', 0)) as gateway:
+        gateway.settimeout(0)
+        config = live(tmp_path, gateway.getsockname()[1])
+
+        ran = program('run', '--config', str(config))
+
+        with pytest.raises(BlockingIOError):
+            gateway.accept()
     assert ran.returncode == 2
-    assert ran.stdout.startswith('usage: the run command waits for the yfinance reader')
+    assert ran.stdout == (
+        'usage: run is not enabled for a live account: the controls that design '
+        'section 6 lists before the first live run are not in place; enabled '
+        'there: settle\n'
+    )
     assert list(tmp_path.iterdir()) == [config]
+
+
+def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):
+    """It only reads IB; here it gets as far as the Gateway, which is not there."""
+    ran = program('settle', '--config', str(live(tmp_path, 9)))
+
+    assert ran.returncode == 1
+    assert ran.stdout.startswith('stopped: ')
+
+
+@pytest.mark.parametrize('command', ['run', 'settle'])
+def test_a_paper_command_without_a_gateway_ends_with_one_line(
+    tmp_path: Path, command: str
+):
+    """Both commands have their real ports; with nothing listening they stop at IB."""
+    text = CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW)
+    config = tmp_path / 'paper.toml'
+    # Port 9 is the discard service, which nothing listens on here.
+    config.write_text(text.replace('port = 4002', 'port = 9'))
+
+    ran = program(command, '--config', str(config))
+
+    assert ran.returncode == 1
+    assert ran.stdout.startswith('stopped: ')
+    assert ran.stdout.count('\n') == 1
+    assert ran.stderr == ''
 
 
 def test_settle_builds_its_ports_without_loading_nautilus(tmp_path: Path):

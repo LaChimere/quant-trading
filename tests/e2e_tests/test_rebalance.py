@@ -787,6 +787,36 @@ def test_a_ledger_path_that_is_a_folder_ends_without_showing_the_path(scene: Sce
     assert str(scene.folder) not in ran.output
 
 
+@pytest.mark.parametrize(
+    ('kind', 'stops'),
+    [('LIVE', True), ('Live Individual', True), ('INDIVIDUAL', False), (None, False)],
+)
+def test_a_paper_run_stops_on_an_account_type_that_reads_as_live(
+    scene: Scene, kind: str | None, *, stops: bool
+):
+    """The last paper check of section 9.1; IB may report another type, or none."""
+    state = scene.ib
+    state.summary = dataclasses.replace(state.summary, account_type=kind)
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    if stops:
+        assert ran.status == 1
+        assert ran.last_line == (
+            'stopped: the configuration says paper and IB reports an account type '
+            'that reads as live'
+        )
+        ledger = scene.ledger()
+        try:
+            assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+        finally:
+            ledger.close()
+        assert sent_orders(scene.sim) == []
+    else:
+        assert ran.status == 0
+
+
 def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):
     """No bars is not a download: no snapshot, no batch, one line."""
     scene.control(empty_bars=True)

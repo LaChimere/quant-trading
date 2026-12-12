@@ -76,7 +76,7 @@ lazy from quant_trading.broker.port import Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
-lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.config import Config, Mode
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
@@ -362,11 +362,32 @@ class _AccountRead:
     working_sells: dict[int, int]
 
 
-def _read_account(broker: Broker) -> _AccountRead:
-    """Read positions, open orders, cash and net value."""
+_LIVE_TYPE_WORD = 'LIVE'
+
+
+def _read_account(context: Context) -> _AccountRead:
+    """Read positions, open orders, cash and net value.
+
+    In paper mode an account type that reads as live stops the run, the
+    last of the paper checks of design section 9.1. IB reports a type such
+    as INDIVIDUAL for a paper account too, or none, so only a type that
+    says live is refused.
+    """
+    broker = context.ports.broker
     positions = broker.positions()
     buys, sells = _working(broker.open_orders())
     summary = broker.account_summary()
+    kind = summary.account_type
+    if (
+        context.config.mode is Mode.PAPER
+        and kind is not None
+        and _LIVE_TYPE_WORD in kind.upper()
+    ):
+        message = (
+            'the configuration says paper and IB reports an account type that '
+            'reads as live'
+        )
+        raise RunStopError(message)
     account = Account(positions, summary.cash, summary.net_value, summary.currency)
     return _AccountRead(account, buys, sells)
 
@@ -438,7 +459,7 @@ def _prepare(
         evaluation_day=day,
         window=config.strategy.window,
     )
-    read = _read_account(context.ports.broker)
+    read = _read_account(context)
     account = read.account
     capital = sizing_capital(
         configured_cap=config.capital_cap, net_value=account.net_value
@@ -515,7 +536,7 @@ def _key(planned: PlannedOrder) -> tuple[int, Side, int]:
 def _recompute(context: Context, prepared: _Prepared) -> OrderPlan:
     """Step f: plan again from the stored targets and refuse any difference."""
     ledger, name = context.ledger, prepared.batch_id
-    read = _read_account(context.ports.broker)
+    read = _read_account(context)
     plan = _plan(context, read, ledger.targets(name), manual=prepared.manual)
     terms = _terms(context.config)
     stored = [

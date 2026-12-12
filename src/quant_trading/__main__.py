@@ -1,19 +1,20 @@
 """`python -m quant_trading`: the only place that builds the real ports.
 
-Design section 4.7. The yfinance reader is not built yet, so `run` is refused
-here and `settle` works. The submitter is the Nautilus node of section 4.9,
-given the same clock as the run.
+Design section 4.7. The submitter is the Nautilus node of section 4.9, given
+the same clock as the run. A `run` on a live account is refused here until
+the controls that design section 6 lists before the first live run are in
+place; `settle`, which sends nothing, works on both.
 """
 
 import sys
 from datetime import UTC, datetime
-lazy from datetime import date
 
 from quant_trading.broker.ib import Connection, IbBroker, quiet_ib_logging
-from quant_trading.run.cli import RUN, PortsNotBuiltError, main
+from quant_trading.data.yahoo import YfinanceSource
+from quant_trading.run.cli import SETTLE, PortsNotBuiltError, main
+from quant_trading.run.config import Mode
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
-lazy from quant_trading.data.checks import Yahoo
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.submit.nautilus import (
     NautilusSubmitter,
@@ -21,6 +22,15 @@ lazy from quant_trading.submit.nautilus import (
     ib_wiring,
 )
 lazy from quant_trading.submit.port import NodeStart, SubmitResult, SubmittableOrder
+
+LIVE_COMMANDS = frozenset({SETTLE})
+"""The commands that may run on a live account: each is named here on purpose.
+
+Whatever is not listed is refused there, so a new command that can send an
+order is refused until someone decides otherwise. `settle` only reads IB. A
+command that only cancels, such as the kill switch, belongs here too: the
+emergency stop must never be refused on a live account.
+"""
 
 _NODE_START_SECONDS = 60.0
 _NODE_STOP_SECONDS = 30.0
@@ -35,21 +45,13 @@ class _SystemClock:
         return datetime.now(UTC)
 
 
-class _NoYahoo:
-    """Stands where the yfinance reader will; `settle` never calls it."""
-
-    def history(self, symbol: str, first: date, last: date) -> Yahoo | None:
-        """Give no answer."""
-        del symbol, first, last
-        return None
-
-
 def _ports(config: Config, command: str) -> Ports:
-    """Build the real ports, refusing a command whose ports do not exist yet."""
-    if command == RUN:
+    """Build the real ports, refusing in a live account all but the named commands."""
+    if config.mode is Mode.LIVE and command not in LIVE_COMMANDS:
         message = (
-            'the run command waits for the yfinance reader, which is not '
-            'built yet; settle works'
+            f'{command} is not enabled for a live account: the controls that '
+            'design section 6 lists before the first live run are not in '
+            f'place; enabled there: {", ".join(sorted(LIVE_COMMANDS))}'
         )
         raise PortsNotBuiltError(message)
     gateway = config.gateway
@@ -64,7 +66,7 @@ def _ports(config: Config, command: str) -> Ports:
     )
     clock = _SystemClock()
     submitter = _NodeOnDemand(config, connection, clock)
-    return Ports(IbBroker(connection), submitter, _NoYahoo(), clock)
+    return Ports(IbBroker(connection), submitter, YfinanceSource(), clock)
 
 
 class _NodeOnDemand:
