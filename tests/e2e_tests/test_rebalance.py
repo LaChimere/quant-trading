@@ -7,15 +7,19 @@ own `main` with simulated ports. The weeks used: evaluation on Friday
 """
 
 import dataclasses
+import signal
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
 
+from quant_trading.broker.port import BrokerOrder
+from quant_trading.orders.planning import Side
 from quant_trading.orders.states import BatchState, OrderState
 from tests.e2e_tests.scenario import (
     ACCOUNT,
+    QQQ,
     SPY,
     Scene,
     eastern,
@@ -83,6 +87,9 @@ def test_a_buy_and_a_sell_are_each_closed_by_a_later_run(scene: Scene):
         f'sent: batch {BATCH}, 1 orders acknowledged',
     )
     assert order_state(scene) == (OrderState.SUBMITTED, 0)
+    state = scene.folder / 'state'
+    for private in (state / 'ledger.sqlite', state / 'reports' / f'{BATCH}.md'):
+        assert private.stat().st_mode & 0o077 == 0
 
     resting = scene.run()
     assert resting.status == 1
@@ -255,6 +262,7 @@ def test_the_kill_switch_stops_a_run_until_it_is_cleared(scene: Scene):
     ledger.close()
     assert scene.approve(BATCH).status == 0
     assert len(sent_orders(scene.sim)) == 1
+    scene.check_rules(settled=False)
 
 
 def test_the_kill_switch_set_after_the_approval_stops_the_batch(scene: Scene):
@@ -377,6 +385,7 @@ def test_a_node_that_does_not_start_stops_the_batch_and_a_rerun_prepares_another
 
     assert batch_state(scene, second) is BatchState.SENT
     assert [line['ref'] for line in sent_orders(scene.sim)] == [f'{second}-1']
+    scene.check_rules(settled=False)
 
 
 def test_a_failed_data_check_writes_a_run_report_and_stores_nothing(scene: Scene):
@@ -477,6 +486,7 @@ def test_a_manual_target_takes_any_session_and_is_marked(scene: Scene):
     assert [target.strategy_id for target in ledger.targets(batch)] == ['manual']
     ledger.close()
     assert [line['quantity'] for line in sent_orders(scene.sim)] == [3]
+    scene.check_rules(settled=False)
 
 
 def test_a_manual_buy_above_its_cap_is_blocked_and_shown(scene: Scene):
@@ -499,6 +509,7 @@ def test_settle_closes_what_is_finished_and_prepares_nothing(scene: Scene):
 
     assert (ran.status, ran.last_line) == (0, 'settled: nothing is left open')
     assert batch_state(scene) is BatchState.CLOSED
+    scene.check_rules()
     ledger = scene.ledger()
     assert ledger.batches_on(ACCOUNT, NEXT_FRIDAY) == []
     ledger.close()
@@ -513,3 +524,221 @@ def test_wrong_usage_and_configuration_end_with_status_two(scene: Scene):
     assert (unknown.status, extra.status) == (2, 2)
     assert unknown.last_line.startswith('usage: instrument 999')
     assert 'unknown keys: extra' in extra.last_line
+
+
+TUESDAY, WEDNESDAY = date(2026, 12, 8), date(2026, 12, 9)
+PAIR = 'qt-paper-20261208-1'
+SELL, BUY = f'{PAIR}-1', f'{PAIR}-2'
+EXCHANGE = ('run', '--manual-target', f'{SPY}=0', '--manual-target', f'{QQQ}=3')
+
+
+@pytest.fixture
+def pair(tmp_path: Path) -> Scene:
+    """Set a scene with two instruments, ten shares of the first held, on a Tuesday evening."""
+    scene = Scene(tmp_path, second_instrument=True)
+    scene.set_closes(rising(TUESDAY))
+    scene.set_clock(eastern(TUESDAY, '17:00'))
+    assert scene.run('settle').status == 0
+    scene.hold(SPY, 10, eastern(TUESDAY, '16:30'))
+    return scene
+
+
+def test_a_sell_is_sent_before_a_buy_and_both_are_settled(pair: Scene):
+    """Sells go first (section 4.2), and a later run closes the batch of two."""
+    ran = pair.approve(PAIR, *EXCHANGE)
+    assert (ran.status, ran.last_line) == (
+        0,
+        f'sent: batch {PAIR}, 2 orders acknowledged',
+    )
+    sent = sent_orders(pair.sim)
+    assert [(line['ref'], line['side']) for line in sent] == [
+        (SELL, 'sell'),
+        (BUY, 'buy'),
+    ]
+
+    run_auction(pair.sim, at=eastern(WEDNESDAY, '09:30'), price=OPEN)
+    pair.set_clock(eastern(WEDNESDAY, '12:00'))
+    assert pair.run().status == 0
+
+    assert order_state(pair, SELL) == (OrderState.FILLED, 10)
+    assert order_state(pair, BUY) == (OrderState.FILLED, 3)
+    assert batch_state(pair, PAIR) is BatchState.CLOSED
+    pair.check_rules()
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'first', 'reached_ib'),
+    [
+        ('denied', OrderState.DENIED, 0),
+        ('rejected', OrderState.SUBMIT_UNKNOWN, 0),
+        ('raises', OrderState.SUBMIT_UNKNOWN, 0),
+        ('breaks', OrderState.SUBMIT_UNKNOWN, 0),
+        ('lost', OrderState.SUBMIT_UNKNOWN, 1),
+        ('not_sent', OrderState.PLANNED, 0),
+    ],
+)
+def test_nothing_is_sent_after_an_order_that_was_not_acknowledged(
+    pair: Scene, outcome: str, first: OrderState, reached_ib: int
+):
+    """Any outcome but an acknowledgment stops the sending; the rest stays planned."""
+    pair.control(outcome=outcome, on_call=1)
+
+    ran = pair.approve(PAIR, *EXCHANGE)
+
+    assert ran.status == 1
+    assert '0 of 2 orders were acknowledged' in ran.last_line
+    assert 'Traceback' not in ran.output
+    assert order_state(pair, SELL) == (first, 0)
+    assert order_state(pair, BUY) == (OrderState.PLANNED, 0)
+    assert [line['ref'] for line in sent_orders(pair.sim)] == [SELL][:reached_ib]
+    pair.check_rules(settled=False)
+
+
+def test_the_kill_switch_set_between_two_orders_holds_the_second_back(pair: Scene):
+    """The flag is read before every order, not once per batch."""
+    pair.control(pause=True, on_call=1)
+    paused = pair.approve_until_paused(PAIR, *EXCHANGE)
+    ledger = pair.ledger()
+    ledger.set_kill_switch(
+        ACCOUNT, is_set=True, reason='drill', at=eastern(TUESDAY, '17:01')
+    )
+    ledger.close()
+
+    ran = pair.resume(paused)
+
+    assert (ran.status, ran.last_line) == (
+        1,
+        'stopped: the kill switch was set after 1 orders',
+    )
+    assert order_state(pair, SELL) == (OrderState.SUBMITTED, 0)
+    assert order_state(pair, BUY) == (OrderState.PLANNED, 0)
+    assert [line['ref'] for line in sent_orders(pair.sim)] == [SELL]
+    pair.check_rules(settled=False)
+
+
+def test_the_cutoff_passing_between_two_orders_holds_the_second_back(pair: Scene):
+    """The clock is read before every order; what was not sent ends expired (4.3)."""
+    pair.control(pause=True, on_call=1)
+    paused = pair.approve_until_paused(PAIR, *EXCHANGE)
+    pair.set_clock(eastern(WEDNESDAY, '09:28'))
+
+    ran = pair.resume(paused)
+
+    assert ran.status == 1
+    assert ran.last_line == f'stopped: the cutoff passed after 1 orders of {PAIR}'
+    assert order_state(pair, BUY) == (OrderState.PLANNED, 0)
+    assert [line['ref'] for line in sent_orders(pair.sim)] == [SELL]
+    pair.check_rules(settled=False)
+
+
+def test_a_submitter_that_fails_to_stop_does_not_unsend_the_batch(pair: Scene):
+    """Both orders were acknowledged, so the status stays 0 and the line says more."""
+    pair.control(stop_fails=True)
+
+    ran = pair.approve(PAIR, *EXCHANGE)
+
+    assert ran.status == 0
+    assert ran.last_line.endswith('the submitter did not stop cleanly (SubmitterError)')
+    assert len(sent_orders(pair.sim)) == 2
+
+
+def test_shares_already_on_order_to_sell_are_not_sold_again(pair: Scene):
+    """An exit that is working at IB leaves nothing to send: no sale beyond the position."""
+    state = pair.ib
+    state.open_orders.append(
+        BrokerOrder('', 800001, 3, 0, SPY, Side.SELL, 10, 'MKT', 'DAY', 'Submitted', 0)
+    )
+    pair.change_ib(state)
+
+    ran = pair.run('run', '--manual-target', f'{SPY}=0')
+
+    assert ran.status == 0
+    assert batch_state(pair, PAIR) is BatchState.NO_ORDERS
+    assert sent_orders(pair.sim) == []
+
+
+def test_a_settle_ended_half_way_is_finished_by_the_next_run(scene: Scene):
+    """Each ledger change is one transaction, so a rerun picks up where it ended."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    scene.control(crash_on_read='positions')
+    assert scene.run('settle').status == CRASH_STATUS
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert batch_state(scene) is BatchState.SENT
+    scene.control()
+
+    assert scene.run('settle').status == 0
+
+    assert batch_state(scene) is BatchState.CLOSED
+    scene.check_rules()
+
+
+@pytest.mark.parametrize('read', ['executions', 'positions', 'daily_bars'])
+def test_a_read_ib_does_not_answer_stops_the_run_with_one_line(scene: Scene, read: str):
+    """A failed read is never an empty answer, and never a traceback."""
+    state = scene.ib
+    state.failing = {read}
+    scene.change_ib(state)
+
+    ran = scene.run()
+
+    assert ran.status == 1
+    assert ran.last_line == f'stopped: IB did not answer the request for {read} in time'
+    assert 'Traceback' not in ran.output
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_read_that_fails_after_the_approval_stops_the_batch(scene: Scene):
+    """The batch is recorded as stopped and its report says why."""
+    waiting = scene.start_until_asked()
+    state = scene.ib
+    state.failing = {'positions'}
+    scene.change_ib(state)
+
+    ran = scene.answer(waiting, f'{BATCH}\n')
+
+    assert ran.status == 1
+    assert batch_state(scene) is BatchState.STOPPED
+    assert 'IB did not answer' in scene.report(BATCH)
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_run_that_lost_its_lock_sends_nothing(scene: Scene):
+    """Step f asks the kernel; a lock that is gone stops the batch."""
+    lock = scene.folder / 'state' / 'locks' / f'{ACCOUNT}.lock'
+    scene.control(lose_lock=str(lock))
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert 'no longer holds the run lock' in ran.last_line
+    assert batch_state(scene) is BatchState.STOPPED
+    assert sent_orders(scene.sim) == []
+
+
+def test_an_interrupt_at_the_question_stops_the_batch(scene: Scene):
+    """Control-C ends the run with its one line and leaves no batch waiting."""
+    waiting = scene.start_until_asked()
+    waiting.send_signal(signal.SIGINT)
+
+    ran = scene.answer(waiting, '')
+
+    assert ran.status == 1
+    assert ran.last_line == f'stopped: batch {BATCH}: the run was interrupted'
+    assert 'Traceback' not in ran.output
+    assert batch_state(scene) is BatchState.STOPPED
+
+
+def test_a_ledger_file_that_is_not_a_ledger_ends_with_one_line(scene: Scene):
+    """Whatever SQLite says of the file, the run shows one line and no path."""
+    state = scene.folder / 'state'
+    state.mkdir()
+    (state / 'ledger.sqlite').write_bytes(
+        b'not a database, but long enough to be read' * 50
+    )
+
+    ran = scene.run()
+
+    assert ran.status == 1
+    assert ran.last_line.startswith('stopped: the ledger cannot be opened')
+    assert 'Traceback' not in ran.output

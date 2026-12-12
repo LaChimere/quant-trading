@@ -70,6 +70,7 @@ class NodeStart:
     max_notional_per_order: Decimal
     """The per-order cap, raised to the batch's largest full exit (section 4.2)."""
     kill_switch_is_set: Callable[[], bool]
+    """Reads the run's ledger connection: call it in the thread that called `submit`."""
     acknowledgment_timeout: timedelta
 
 

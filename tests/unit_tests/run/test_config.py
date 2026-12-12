@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from quant_trading.run import config as config_module
 from quant_trading.run.config import (
     ConfigError,
     Mode,
@@ -52,6 +53,14 @@ def test_a_complete_file_is_read_with_its_hash_and_its_paths(tmp_path: Path):
         ('version = 1\n', '', 'configuration.version is missing'),
         ('cap = "20000"', 'cap = 20000', 'capital.cap must be text'),
         ('cap = "20000"', 'cap = "a lot"', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = " 5 "', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = "1_000"', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = "1E+3"', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = "\\u0665\\u0660"', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = "-5"', 'capital.cap must be an amount'),
+        ('cap = "20000"', 'cap = "0"', 'capital.cap must be more than zero'),
+        ('host = "127.0.0.1"', 'host = "127.0.0.1\\nx"', 'gateway.host is not'),
+        ('host = "127.0.0.1"', 'host = "a b"', 'gateway.host is not'),
         ('cap = "20000"', 'cap = "20000"\nfloor = "1"', 'unknown keys: floor'),
         ('mode = "paper"', 'mode = "demo"', 'mode must be paper or live'),
         (f'id = "{ACCOUNT}"', 'id = "U1234567"', 'must be a paper account id'),
@@ -116,25 +125,86 @@ def test_a_file_that_is_missing_or_not_toml_is_refused(tmp_path: Path):
         load_config(write(tmp_path, 'version = = 1'))
 
 
-def test_paths_that_git_could_commit_are_refused(tmp_path: Path):
-    """Inside a working copy every path must be ignored; outside one nothing is asked."""
+@pytest.fixture
+def copy(tmp_path: Path) -> Path:
+    """Make a git working copy that holds an unignored configuration file."""
     git = shutil.which('git')
-    if git is None:
-        pytest.skip('needs git')
+    assert git is not None, 'these tests need git, as the run does'
+    folder = tmp_path / 'copy'
+    folder.mkdir()
+    subprocess.run([git, 'init', '--quiet', str(folder)], check=True)  # noqa: S603 - a fixed command
+    return write(folder)
+
+
+def test_paths_that_git_could_commit_are_refused(tmp_path: Path, copy: Path):
+    """Inside a working copy every path must be ignored; outside one nothing is asked."""
     outside = tmp_path / 'outside'
     outside.mkdir()
     check_paths_are_private(write(outside), load_config(write(outside)))
 
-    copy = tmp_path / 'copy'
-    copy.mkdir()
-    subprocess.run([git, 'init', '--quiet', str(copy)], check=True)  # noqa: S603 - a fixed command
-    path = write(copy)
-    with pytest.raises(ConfigError, match='the configuration file is inside a git'):
-        check_paths_are_private(path, load_config(path))
+    with pytest.raises(ConfigError, match='the configuration file, or a file'):
+        check_paths_are_private(copy, load_config(copy))
 
-    (copy / '.gitignore').write_text('paper.toml\n', encoding='utf-8')
-    with pytest.raises(ConfigError, match=r'paths\.ledger is inside a git'):
-        check_paths_are_private(path, load_config(path))
+    ignore = copy.parent / '.gitignore'
+    ignore.write_text('paper.toml\n', encoding='utf-8')
+    with pytest.raises(ConfigError, match=r'paths\.ledger, or a file'):
+        check_paths_are_private(copy, load_config(copy))
 
-    (copy / '.gitignore').write_text('paper.toml\nstate/\n', encoding='utf-8')
-    check_paths_are_private(path, load_config(path))
+    ignore.write_text('paper.toml\nstate/\n', encoding='utf-8')
+    check_paths_are_private(copy, load_config(copy))
+
+
+@pytest.mark.parametrize(
+    ('ledger', 'says'),
+    [
+        ('state/ledger.sqlite', r'paths\.ledger'),
+        ('state/ledger.sqlite*', r'paths\.snapshots'),
+    ],
+)
+def test_the_files_written_beside_the_named_ones_must_be_ignored_too(
+    copy: Path, ledger: str, says: str
+):
+    """SQLite's journal and a snapshot being written hold the same amounts."""
+    (copy.parent / '.gitignore').write_text(
+        f'paper.toml\n{ledger}\nstate/locks/\nstate/reports/\n*.parquet\n',
+        encoding='utf-8',
+    )
+
+    with pytest.raises(ConfigError, match=says):
+        check_paths_are_private(copy, load_config(copy))
+
+
+def test_gits_own_variables_do_not_point_the_check_elsewhere(
+    copy: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With GIT_DIR set, git would answer for another repository, or for none."""
+    monkeypatch.setenv('GIT_DIR', '/nonexistent/.git')
+
+    with pytest.raises(ConfigError, match='does not ignore it'):
+        check_paths_are_private(copy, load_config(copy))
+
+
+def test_a_check_that_cannot_run_does_not_pass(
+    copy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Git missing, failing or silent: each refuses the paths rather than accept them."""
+    config = load_config(copy)
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    fake = tools / 'git'
+
+    monkeypatch.setenv('PATH', str(tools))
+    with pytest.raises(ConfigError, match='git is not on the PATH'):
+        check_paths_are_private(copy, config)
+
+    fake.write_text(
+        '#!/bin/sh\necho "fatal: detected dubious ownership" >&2\nexit 128\n'
+    )
+    fake.chmod(0o755)
+    with pytest.raises(ConfigError, match=r'could not say .* \(status 128\)'):
+        check_paths_are_private(copy, config)
+
+    fake.write_text('#!/bin/sh\nexec /bin/sleep 5\n')
+    monkeypatch.setattr(config_module, '_GIT_SECONDS', 0.2)
+    with pytest.raises(ConfigError, match='TimeoutExpired'):
+        check_paths_are_private(copy, config)

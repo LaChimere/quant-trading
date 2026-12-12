@@ -7,12 +7,20 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from quant_trading.broker.port import AccountSummary, BrokerExecution, BrokerOrder
+from quant_trading.broker.port import (
+    AccountSummary,
+    BrokerError,
+    BrokerExecution,
+    BrokerOrder,
+)
 from quant_trading.ledger.store import (
     MARKET_ON_OPEN,
     Ledger,
     NewBatch,
     NewOrder,
+    OrderTerms,
+    OrderType,
+    TimeInForce,
 )
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import BatchState, OrderState
@@ -57,7 +65,9 @@ def done(status: str, filled: int, **changes: object) -> BrokerOrder:
 class Desk:
     """A ledger with one sent order, and a simulated IB to settle it against."""
 
-    def __init__(self, folder: Path, *, sent: bool = True) -> None:
+    def __init__(
+        self, folder: Path, *, sent: bool = True, terms: OrderTerms = MARKET_ON_OPEN
+    ) -> None:
         """Store one batch of one buy and mark it sent."""
         self.ledger = Ledger.create(folder / 'ledger.sqlite')
         self.path = folder / 'ib.json'
@@ -80,7 +90,7 @@ class Desk:
                 config_hash='0' * 64,
                 snapshots=(),
                 targets=(),
-                orders=(NewOrder(REF, Order(SPY, Side.BUY, QUANTITY), MARKET_ON_OPEN),),
+                orders=(NewOrder(REF, Order(SPY, Side.BUY, QUANTITY), terms),),
             ),
             at=prepared,
         )
@@ -217,6 +227,12 @@ def test_a_cancel_seen_before_the_fill_session_settles_at_once(
             'on the other side',
         ),
         (
+            {'executions': [dataclasses.replace(EXECUTION, contract_id=5)]},
+            'in another contract',
+        ),
+        ({'open': [dataclasses.replace(RESTING, quantity=500)]}, 'another quantity'),
+        ({'completed': [done('Cancelled', 0, quantity=500)]}, 'another quantity'),
+        (
             {'executions': [dataclasses.replace(EXECUTION, quantity=11)]},
             'exceed the order quantity',
         ),
@@ -278,3 +294,102 @@ def test_negative_cash_and_a_foreign_position_are_differences_recorded_once(
     assert first == desk.settled.differences
     assert len(first) == len(desk.ledger.open_differences(ACCOUNT)) == 2
     assert 'cash at IB is below zero' in first
+
+
+def test_a_read_that_fails_changes_nothing(desk: Desk):
+    """Recovery needs all three lists; with one missing no order is touched."""
+    desk.ib.open_orders = [RESTING]
+    desk.ib.failing = {'executions'}
+
+    with pytest.raises(BrokerError):
+        desk.settle(BEFORE)
+
+    assert desk.order == (OrderState.PLANNED, 0)
+    assert desk.ledger.order_events(REF)[-1].state is OrderState.PLANNED
+
+
+def test_a_run_that_failed_after_recovery_is_finished_by_the_next(desk: Desk):
+    """What recovery wrote stays; the fill is stored once and the batch closes later."""
+    desk.ib.completed_orders = [done('Filled', QUANTITY)]
+    desk.ib.executions = [EXECUTION]
+    desk.ib.positions = {SPY: QUANTITY}
+    desk.ib.failing = {'positions'}
+    with pytest.raises(BrokerError):
+        desk.settle(AFTER)
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+    assert desk.ledger.batch(BATCH).state is BatchState.SENT
+
+    desk.ib.failing = set()
+    assert desk.settle(AFTER + timedelta(hours=1)) == ()
+
+    assert desk.settled.closed_batches == (BATCH,)
+    assert len(desk.ledger.fills(REF)) == 1
+
+
+def test_a_completed_order_without_a_filled_quantity_covers_nothing(desk: Desk):
+    """IB's record does not say how much filled, so the order waits."""
+    desk.ib.completed_orders = [
+        dataclasses.replace(RESTING, status='Cancelled', filled_quantity=None)
+    ]
+
+    assert desk.settle(AFTER) == ()
+
+    assert desk.order == (OrderState.SUBMIT_UNKNOWN, 0)
+
+
+def test_a_completed_order_that_reports_no_quantity_is_still_read(desk: Desk):
+    """IB may report zero shares ordered on a completed order."""
+    desk.ib.completed_orders = [done('Filled', QUANTITY, quantity=0)]
+    desk.ib.executions = [EXECUTION]
+    desk.ib.positions = {SPY: QUANTITY}
+
+    assert desk.settle(AFTER) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+
+
+def test_a_day_orders_time_in_force_ends_with_the_close(tmp_path: Path):
+    """An opening-auction order ends with the open, a day order with the close."""
+    desk = Desk(tmp_path, terms=OrderTerms(OrderType.MARKET, TimeInForce.DAY))
+    desk.ib.completed_orders = [done('Cancelled', 0, time_in_force='DAY')]
+
+    desk.settle(AFTER)
+    during = desk.order
+    desk.settle(OPENS + timedelta(hours=6, minutes=30))
+
+    assert during == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert desk.order == (OrderState.EXPIRED, 0)
+
+
+def test_a_position_difference_keeps_the_sent_batch_open(desk: Desk):
+    """The order is settled, and the batch closes only once the difference is."""
+    desk.ib.completed_orders = [done('Filled', QUANTITY)]
+    desk.ib.executions = [EXECUTION]
+
+    assert desk.settle(AFTER) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+    assert len(desk.settled.differences) == 1
+    assert desk.settled.closed_batches == ()
+    assert desk.ledger.batch(BATCH).state is BatchState.SENT
+
+
+@pytest.mark.parametrize('acknowledged', [True, False])
+def test_a_completed_order_without_a_client_id_does_not_contradict_the_ledger(
+    desk: Desk, *, acknowledged: bool
+):
+    """ib_async leaves the client id at zero when IB's message has none."""
+    if acknowledged:
+        desk.ib.open_orders = [RESTING]
+        desk.settle(BEFORE)
+        desk.ib.open_orders = []
+    desk.ib.completed_orders = [done('Filled', QUANTITY, client_id=0)]
+    desk.ib.executions = [EXECUTION]
+    desk.ib.positions = {SPY: QUANTITY}
+
+    assert desk.settle(AFTER) == ()
+
+    assert desk.order == (OrderState.FILLED, QUANTITY)
+    assert desk.ledger.order(REF).client_id == (
+        RESTING.client_id if acknowledged else None
+    )

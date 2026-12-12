@@ -9,6 +9,7 @@ shared one comes with the Nautilus node (design section 4.5).
 import dataclasses
 import json
 import os
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -32,6 +33,8 @@ YAHOO = 'yahoo.json'
 CONTROL = 'control.json'
 SENT = 'sent.jsonl'
 CRASH_STATUS = 70
+PAUSED, RESUME = 'paused', 'resume'
+_PAUSE_SECONDS = 60
 """The exit status of a run that the control file ends half-way."""
 _FIRST_PERM_ID = 900_000
 _IB_TYPES = {
@@ -152,12 +155,40 @@ class SimulatedSubmitter:
         line: dict[str, object] = {
             'ref': order.client_order_id,
             'side': order.order.side.value,
+            'contract': order.order.contract_id,
             'quantity': order.order.quantity,
+            'at': FileClock(self._folder).now().isoformat(),
             'held': state.positions.get(order.order.contract_id, 0),
         }
         with (self._folder / SENT).open('a', encoding='utf-8') as file:
             file.write(json.dumps(line) + '\n')
         return IbIds(self._client_id, f'PERM-{perm_id}')
+
+    def _instead(self, outcome: object) -> SubmitResult | None:
+        """Return what the control file asks for in place of sending, if anything."""
+        if outcome == 'raises':
+            message = 'the node lost its connection'
+            raise SubmitterError(message)
+        if outcome == 'breaks':
+            message = 'an error the port does not name'
+            raise RuntimeError(message)
+        answers = {
+            'not_sent': SubmitResult(SubmitOutcome.NOT_SENT, note='held back'),
+            'denied': SubmitResult(SubmitOutcome.DENIED, note='denied by the node'),
+            'rejected': SubmitResult(SubmitOutcome.UNKNOWN, note='rejected, no code'),
+        }
+        return answers.get(str(outcome))
+
+    def _refused(self, order: NewOrder, start: NodeStart) -> SubmitResult | None:
+        """Return the node's own refusal of an order, if it refuses."""
+        if start.kill_switch_is_set() or FileClock(self._folder).now() >= start.cutoff:
+            return SubmitResult(SubmitOutcome.NOT_SENT, note='not sent')
+        price = start.prices.get(order.order.contract_id)
+        if price is None:
+            return SubmitResult(SubmitOutcome.DENIED, note='no price for the order')
+        if order.order.quantity * price > start.max_notional_per_order:
+            return SubmitResult(SubmitOutcome.DENIED, note='above the notional limit')
+        return None
 
     def submit(self, order: NewOrder) -> SubmitResult:
         """Send one order, or do what the control file asks instead."""
@@ -168,28 +199,34 @@ class SimulatedSubmitter:
         self._calls += 1
         if self._asked('crash') == 'before_send':
             os._exit(CRASH_STATUS)
-        price = start.prices.get(order.order.contract_id)
-        if start.kill_switch_is_set() or FileClock(self._folder).now() >= start.cutoff:
-            return SubmitResult(SubmitOutcome.NOT_SENT, note='not sent')
-        if price is None:
-            return SubmitResult(SubmitOutcome.DENIED, note='no price for the order')
-        if order.order.quantity * price > start.max_notional_per_order:
-            return SubmitResult(SubmitOutcome.DENIED, note='above the notional limit')
         outcome = self._asked('outcome')
-        if outcome == 'denied':
-            return SubmitResult(SubmitOutcome.DENIED, note='denied by the risk engine')
-        if outcome == 'rejected':
-            return SubmitResult(SubmitOutcome.UNKNOWN, note='rejected without a code')
+        instead = self._refused(order, start) or self._instead(outcome)
+        if instead is not None:
+            return instead
         ids = self._reach_ib(order)
         if self._asked('crash') == 'after_send':
             os._exit(CRASH_STATUS)
         if outcome == 'lost':
             return SubmitResult(SubmitOutcome.UNKNOWN, note='no acknowledgment in time')
+        if self._asked('pause'):
+            self._pause()
         return SubmitResult(SubmitOutcome.ACKNOWLEDGED, ids)
 
+    def _pause(self) -> None:
+        """Wait, after an order was acknowledged, until the test says to go on."""
+        (self._folder / PAUSED).touch()
+        deadline = time.monotonic() + _PAUSE_SECONDS
+        while not (self._folder / RESUME).exists():
+            if time.monotonic() > deadline:
+                os._exit(CRASH_STATUS)
+            time.sleep(0.02)
+
     def stop(self) -> None:
-        """Forget the batch."""
+        """Forget the batch, unless the control file says stopping fails."""
         self._start = None
+        if read_control(self._folder).get('stop_fails'):
+            message = 'the node did not stop'
+            raise SubmitterError(message)
 
 
 def run_auction(
@@ -203,7 +240,8 @@ def run_auction(
 
     An order fills in full unless `fills` names fewer shares for its
     reference; what does not fill is cancelled by IB. Positions and cash
-    follow the fills.
+    follow the fills. A completed order carries no client id, which is the
+    less helpful of the two things IB may do (design section 4.7).
     """
     path = folder / IB_STATE
     state = load(path)
@@ -232,7 +270,9 @@ def run_auction(
             cash -= sign * filled * price
         status = 'Filled' if filled == order.quantity else 'Cancelled'
         state.completed_orders.append(
-            dataclasses.replace(order, status=status, filled_quantity=filled)
+            dataclasses.replace(
+                order, status=status, filled_quantity=filled, client_id=0
+            )
         )
     state.open_orders = []
     state.summary = dataclasses.replace(state.summary, total_cash=cash)

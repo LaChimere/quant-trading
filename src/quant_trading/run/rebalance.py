@@ -5,6 +5,7 @@ checks and stores the prices, plans the orders, asks the owner, recomputes
 and sends. It reaches the outside only through the ports it is handed.
 """
 
+import subprocess
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC
@@ -73,7 +74,7 @@ from quant_trading.strategy.targets import (
 )
 lazy from quant_trading.broker.port import Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
-lazy from quant_trading.ledger.store import Ledger
+lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.lock import RunLock
@@ -246,6 +247,9 @@ def _download_one(
         for series in (Series.TRADES, Series.ADJUSTED_LAST)
     }
     at = context.now()
+    if not all(bars.values()):
+        message = f'IB returned an empty series for instrument {contract_id}'
+        raise RunStopError(message)
     new = Download(frame(bars[Series.TRADES]), frame(bars[Series.ADJUSTED_LAST]))
     stored = {
         series: snapshots(config.paths.snapshots, contract_id, series)
@@ -573,9 +577,28 @@ def _record(context: Context, client_order_id: str, result: SubmitResult) -> Non
     context.ledger.set_order_state(client_order_id, update, at=context.now())
 
 
+def _submit_one(context: Context, record: OrderRecord) -> SubmitOutcome:
+    """Send one order and write its outcome to the ledger.
+
+    Whatever goes wrong between handing the order over and recording the
+    answer, the order may be at IB, so it is recorded as `submit_unknown`
+    and recovery settles it.
+    """
+    order = NewOrder(record.client_order_id, record.order, record.terms)
+    try:
+        result = context.ports.submitter.submit(order)
+        _record(context, record.client_order_id, result)
+    except Exception as error:  # noqa: BLE001 - any failure here leaves the order's fate unknown
+        note = f'the submit failed: {type(error).__name__}'
+        unknown = SubmitResult(SubmitOutcome.UNKNOWN, note=note)
+        _record(context, record.client_order_id, unknown)
+        return SubmitOutcome.UNKNOWN
+    return result.outcome
+
+
 def _send(context: Context, prepared: _Prepared) -> Ending:
     """Send the planned orders, sells first, until one is not acknowledged."""
-    ledger, submitter = context.ledger, context.ports.submitter
+    ledger = context.ledger
     name = prepared.batch_id
     cutoff = ledger.batch(name).cutoff
     records = ledger.orders(name)
@@ -587,16 +610,11 @@ def _send(context: Context, prepared: _Prepared) -> Ending:
             )
         if ledger.kill_switch_is_set(context.account):
             return Ending(1, f'stopped: the kill switch was set after {sent} orders')
-        order = NewOrder(record.client_order_id, record.order, record.terms)
-        try:
-            result = submitter.submit(order)
-        except SubmitterError as error:
-            result = SubmitResult(SubmitOutcome.UNKNOWN, note=str(error))
-        _record(context, record.client_order_id, result)
-        if result.outcome is not SubmitOutcome.ACKNOWLEDGED:
+        outcome = _submit_one(context, record)
+        if outcome is not SubmitOutcome.ACKNOWLEDGED:
             return Ending(
                 1,
-                f'stopped: order {record.client_order_id} was {result.outcome}; '
+                f'stopped: order {record.client_order_id} was {outcome}; '
                 f'{sent} of {len(records)} orders were acknowledged',
             )
         sent += 1
@@ -616,13 +634,29 @@ def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
             ledger.set_batch_state(
                 name, BatchState.SKIPPED, at=now, note='the cutoff was too near'
             )
-            return Ending(
+            ending = Ending(
                 1, f'skipped: batch {name} was not sent before its cutoff (O6)'
             )
-        ledger.plan_orders(name, at=now)
-        return _send(context, prepared)
-    finally:
+        else:
+            ledger.plan_orders(name, at=now)
+            ending = _send(context, prepared)
+    except BaseException:
+        _stop_quietly(submitter)
+        raise
+    # What was sent stays sent: a submitter that fails to stop changes no status.
+    failure = _stop_quietly(submitter)
+    if failure:
+        return Ending(ending.status, f'{ending.line}; {failure}')
+    return ending
+
+
+def _stop_quietly(submitter: Submitter) -> str:
+    """Stop the submitter and return what went wrong, if anything did."""
+    try:
         submitter.stop()
+    except Exception as error:  # noqa: BLE001 - a failed stop must not hide how the sending ended
+        return f'the submitter did not stop cleanly ({type(error).__name__})'
+    return ''
 
 
 def _stop_batch(context: Context, prepared: _Prepared, reason: str) -> Ending:
@@ -643,6 +677,7 @@ _STOPS = (
     PlanningStopError,
     RunLockLostError,
     SubmitterError,
+    subprocess.TimeoutExpired,
 )
 
 
@@ -654,8 +689,12 @@ def _decide_and_send(context: Context, prepared: _Prepared) -> Ending:
             return Ending(1, f'rejected: batch {name}')
         plan = _recompute(context, prepared)
         return _submit(context, prepared, plan)
+    except subprocess.TimeoutExpired:
+        return _stop_batch(context, prepared, 'a check did not answer in time')
     except _STOPS as error:
         return _stop_batch(context, prepared, str(error))
+    except KeyboardInterrupt:
+        return _stop_batch(context, prepared, 'the run was interrupted')
 
 
 def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:

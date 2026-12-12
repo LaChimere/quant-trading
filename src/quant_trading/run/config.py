@@ -6,6 +6,7 @@ arrive as a float. The file's version and hash go into every batch.
 """
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -32,11 +33,14 @@ LIVE_PORTS = frozenset({4001, 7496})
 _PAPER_ID = re.compile(r'DU[A-Z]?[0-9]+')
 _ACCOUNT = re.compile(r'[A-Za-z0-9]{1,32}')
 _LABEL = re.compile(r'[a-z0-9]{1,12}')
+_AMOUNT = re.compile(r'[0-9]{1,18}(\.[0-9]{1,12})?', re.ASCII)
+_HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9.:-]{0,252}[A-Za-z0-9])?', re.ASCII)
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
 _MAX_PORT = 65535
 _MAX_SECONDS = 24 * 60 * 60
 _MAX_WINDOW = 10_000
 _GIT_SECONDS = 30
+_NO_REPOSITORY = 'not a git repository'
 _ORDER_TERMS = frozenset(
     {('market', 'opening_auction'), ('market', 'day'), ('market_on_close', 'day')}
 )
@@ -172,16 +176,22 @@ class _Table:
             raise ConfigError(message)
         return value
 
-    def amount(self, key: str) -> Decimal:
+    def amount(self, key: str, *, above_zero: bool = False) -> Decimal:
         text: str = self.value(key, str)
+        message = (
+            f'{self._name}.{key} must be an amount written as text in plain '
+            'digits, such as "100000" or "0.005"'
+        )
+        if not _AMOUNT.fullmatch(text):
+            raise ConfigError(message)
         try:
-            return require_amount(f'{self._name}.{key}', Decimal(text))
+            amount = require_amount(f'{self._name}.{key}', Decimal(text))
         except (ArithmeticError, ValueError) as error:
-            message = (
-                f'{self._name}.{key} must be an amount written as text, '
-                'such as "100000" or "0.005"'
-            )
             raise ConfigError(message) from error
+        if above_zero and amount == 0:
+            message = f'{self._name}.{key} must be more than zero'
+            raise ConfigError(message)
+        return amount
 
     def table(self, key: str) -> _Table:
         return _Table(f'{self._name}.{key}', self.value(key, dict))
@@ -220,7 +230,7 @@ def _path(table: _Table, key: str, base: Path) -> Path:
 
 def _gateway(table: _Table) -> Gateway:
     gateway = Gateway(
-        host=table.text('host'),
+        host=table.text('host', _HOST),
         port=table.whole('port', minimum=1, maximum=_MAX_PORT),
         # Client id 0 receives every manual order unasked, and Nautilus refuses
         # a multiple of 1000 (design sections 4.5 and 4.8).
@@ -355,7 +365,7 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
         message = 'strategy.contract_id is not one of the instruments'
         raise ConfigError(message)
     capital = root.table('capital')
-    capital_cap = capital.amount('cap')
+    capital_cap = capital.amount('cap', above_zero=True)
     capital.done()
     limits = _limits(root.table('limits'), listed)
     timing_table = root.table('timing')
@@ -414,19 +424,36 @@ def load_config(path: Path) -> Config:
         raise ConfigError(str(error)) from error
 
 
-def _git(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str] | None:
-    """Run git in a folder; None when git is not installed."""
+def _git(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run git in a folder, in English and without the caller's git variables.
+
+    A `GIT_DIR` or `GIT_WORK_TREE` in the environment would make git answer
+    for another repository than the folder's own.
+    """
     git = shutil.which('git')
     if git is None:
-        return None
-    return subprocess.run(  # noqa: S603 - git itself, with paths from the owner's configuration
-        [git, *arguments],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=_GIT_SECONDS,
-        check=False,
-    )
+        message = (
+            'git is not on the PATH, so the run cannot tell whether its files '
+            'could be committed'
+        )
+        raise ConfigError(message)
+    environment = {
+        name: value for name, value in os.environ.items() if not name.startswith('GIT_')
+    }
+    environment['LC_ALL'] = 'C'
+    try:
+        return subprocess.run(  # noqa: S603 - git itself, with paths from the owner's configuration
+            [git, *arguments],
+            cwd=cwd,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=_GIT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        message = f'git could not be asked about a path: {type(error).__name__}'
+        raise ConfigError(message) from error
 
 
 def _existing(path: Path) -> Path:
@@ -442,31 +469,56 @@ def _existing(path: Path) -> Path:
 def unignored_inside_a_working_copy(path: Path) -> bool:
     """Tell whether a path lies in a git working copy that does not ignore it.
 
-    Such a file could be committed, and the repository is public. A path
-    outside every working copy, and a machine without git, give False.
+    Such a file could be committed, and the repository is public. Only git
+    saying that the folder is in no repository gives False for a path
+    outside one. Git missing, failing for another reason or not answering
+    in time raises `ConfigError`: a check that cannot run does not pass.
     """
     folder = _existing(path)
     inside = _git('rev-parse', '--is-inside-work-tree', cwd=folder)
-    if inside is None or inside.returncode != 0 or inside.stdout.strip() != 'true':
+    answer = inside.stdout.strip()
+    if inside.returncode != 0:
+        if _NO_REPOSITORY in inside.stderr:
+            return False
+        message = f'git could not say whether a path is in a working copy (status {inside.returncode})'
+        raise ConfigError(message)
+    if answer != 'true':
+        # Inside a repository's own `.git` folder: nothing there is committed.
         return False
     ignored = _git('check-ignore', '--quiet', '--', str(path), cwd=folder)
-    return ignored is None or ignored.returncode != 0
+    if ignored.returncode not in {0, 1}:
+        message = (
+            f'git could not say whether a path is ignored (status {ignored.returncode})'
+        )
+        raise ConfigError(message)
+    return ignored.returncode == 1
 
 
 def check_paths_are_private(config_file: Path, config: Config) -> None:
-    """Refuse a configuration, ledger, lock, snapshot or report path git could commit."""
+    """Refuse a configuration, ledger, lock, snapshot or report path git could commit.
+
+    The files the run writes beside the named ones are asked about too:
+    SQLite's journal, and a snapshot while it is being written.
+    """
     paths = config.paths
     named = {
-        'the configuration file': config_file.resolve(),
-        'paths.ledger': paths.ledger,
-        'paths.locks': paths.locks / 'x.lock',
-        'paths.snapshots': paths.snapshots / 'x.parquet',
-        'paths.reports': paths.reports / 'x.md',
+        'the configuration file': [config_file.resolve()],
+        'paths.ledger': [
+            paths.ledger,
+            paths.ledger.with_name(f'{paths.ledger.name}-journal'),
+        ],
+        'paths.locks': [paths.locks / 'x.lock'],
+        'paths.snapshots': [
+            paths.snapshots / 'x.parquet',
+            paths.snapshots / '.writing-x.tmp',
+        ],
+        'paths.reports': [paths.reports / 'x.md'],
     }
-    for name, path in named.items():
-        if unignored_inside_a_working_copy(path):
+    for name, candidates in named.items():
+        if any(unignored_inside_a_working_copy(path) for path in candidates):
             message = (
-                f'{name} is inside a git working copy that does not ignore it; '
-                'move it or add it to .gitignore'
+                f'{name}, or a file the run writes beside it, is inside a git '
+                'working copy that does not ignore it; move it or add its '
+                'folder to .gitignore'
             )
             raise ConfigError(message)

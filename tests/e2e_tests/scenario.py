@@ -4,8 +4,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time as time_module
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -13,19 +15,31 @@ from zoneinfo import ZoneInfo
 from quant_trading.broker.port import AccountSummary
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.ledger.reconcile import ledger_positions
-from quant_trading.ledger.store import Ledger
+from quant_trading.ledger.store import Adjustment, AdjustmentSource, Ledger
 from quant_trading.orders.states import BatchState
 from quant_trading.run.schedule import exchange_sessions
-from tests.e2e_tests.sim import CLOCK, CONTROL, IB_STATE, YAHOO, sent_orders
+from tests.e2e_tests.sim import (
+    CLOCK,
+    CONTROL,
+    IB_STATE,
+    PAUSED,
+    RESUME,
+    YAHOO,
+    sent_orders,
+)
 from tests.simulation.broker import HoursText, SimulatedIb, load, save
 
 ROOT = Path(__file__).resolve().parents[2]
 ET = ZoneInfo('America/New_York')
 ACCOUNT = 'DU0000001'
 SPY = 756733
+QQQ = 320227571
+SYMBOLS = {SPY: 'SPY', QQQ: 'QQQ'}
+CUTOFF_LEAD = timedelta(minutes=2)
 FIRST_BAR = date(2026, 9, 1)
 WINDOW = 5
 CASH = Decimal('50000.00')
+WAIT_SECONDS = 120
 HOURS = HoursText(
     'US/Eastern',
     '20261205:CLOSED;20261206:CLOSED;20261207:0930-20261207:1600;'
@@ -98,6 +112,14 @@ price_tolerance = "0.001"
 period_days = 30
 """
 
+SECOND_INSTRUMENT = f"""\
+[[instruments]]
+contract_id = {QQQ}
+yahoo_symbol = "QQQ"
+nautilus_instrument = "QQQ.NASDAQ"
+
+"""
+
 
 def eastern(day: date, clock: str) -> datetime:
     """Return a moment on a day, given as New York time."""
@@ -140,17 +162,20 @@ class Ran:
 class Scene:
     """One account's files: the simulated IB, the configuration and the ledger."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *, second_instrument: bool = False) -> None:
         """Lay out a scene in an empty folder, with cash and no position."""
         self.folder = folder
         self.sim = folder / 'sim'
         self.sim.mkdir()
         self.config = folder / 'paper.toml'
-        self.config.write_text(
-            CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW), encoding='utf-8'
-        )
+        self.instruments: tuple[int, ...] = (SPY, QQQ) if second_instrument else (SPY,)
+        text = CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW)
+        if second_instrument:
+            text = text.replace('[strategy]', SECOND_INSTRUMENT + '[strategy]')
+        self.config.write_text(text, encoding='utf-8')
         summary = AccountSummary('INDIVIDUAL', 'USD', CASH, CASH, None)
-        save(SimulatedIb([ACCOUNT], summary, hours={SPY: HOURS}), self.sim / IB_STATE)
+        hours: dict[int, HoursText] = dict.fromkeys(self.instruments, HOURS)
+        save(SimulatedIb([ACCOUNT], summary, hours=hours), self.sim / IB_STATE)
 
     # The simulated outside.
 
@@ -174,24 +199,27 @@ class Scene:
         adjusted: dict[date, Decimal] | None = None,
         yahoo: bool = True,
     ) -> None:
-        """Give IB both series with these closes, and yfinance the same closes."""
+        """Give IB both series of every instrument, and yfinance the same closes."""
         state = self.ib
         for series, prices in (
             (Series.TRADES, closes),
             (Series.ADJUSTED_LAST, adjusted or closes),
         ):
-            state.bars[SPY, series] = [
-                Bar(day, close, close, close, close) for day, close in prices.items()
-            ]
+            for contract_id in self.instruments:
+                state.bars[contract_id, series] = [
+                    Bar(day, close, close, close, close)
+                    for day, close in prices.items()
+                ]
         self.change_ib(state)
         answer: dict[str, object] = {
-            'SPY': {
+            SYMBOLS[contract_id]: {
                 'closes': {
                     day.isoformat(): str(close) for day, close in closes.items()
                 },
                 'dividend_days': [],
                 'split_factors': {},
             }
+            for contract_id in self.instruments
         }
         (self.sim / YAHOO).write_text(json.dumps(answer if yahoo else {}))
 
@@ -228,23 +256,69 @@ class Scene:
     def run(self, *arguments: str, answers: str = '') -> Ran:
         """Run the command to its end, typing `answers` when it asks."""
         process = self.start(*arguments or ('run',))
-        output, _ = process.communicate(answers, timeout=120)
+        output, _ = process.communicate(answers, timeout=WAIT_SECONDS)
         return Ran(process.returncode, output)
 
     def start_until_asked(self, *arguments: str) -> subprocess.Popen[str]:
         """Start a run and return once it waits for the owner's approval."""
         process = self.start(*arguments or ('run',))
         assert process.stdout is not None
-        for line in process.stdout:
-            if line.startswith('the report of batch'):
-                return process
-        process.wait(timeout=120)
+        watchdog = threading.Timer(WAIT_SECONDS, process.kill)
+        watchdog.start()
+        try:
+            for line in process.stdout:
+                if line.startswith('the report of batch'):
+                    return process
+        finally:
+            watchdog.cancel()
+        process.wait(timeout=WAIT_SECONDS)
         raise AssertionError('the run ended before it asked for an approval')
+
+    def approve_until_paused(
+        self, batch: str, *arguments: str
+    ) -> subprocess.Popen[str]:
+        """Approve a batch and return once the submitter pauses after an order."""
+        process = self.start_until_asked(*arguments)
+        assert process.stdin is not None
+        process.stdin.write(f'{batch}\n')
+        process.stdin.close()
+        deadline = time_module.monotonic() + WAIT_SECONDS
+        while not (self.sim / PAUSED).exists():
+            assert process.poll() is None, 'the run ended before the submitter paused'
+            assert time_module.monotonic() < deadline, 'the submitter never paused'
+            time_module.sleep(0.02)
+        return process
+
+    def resume(self, process: subprocess.Popen[str]) -> Ran:
+        """Let a paused submitter go on and the run end."""
+        (self.sim / RESUME).touch()
+        assert process.stdout is not None
+        status = process.wait(timeout=WAIT_SECONDS)
+        return Ran(status, process.stdout.read())
+
+    def hold(self, contract_id: int, shares: int, at: datetime) -> None:
+        """Give the account an opening position that the ledger knows of."""
+        state = self.ib
+        state.positions[contract_id] = shares
+        self.change_ib(state)
+        ledger = self.ledger()
+        ledger.record_adjustment(
+            Adjustment(
+                ACCOUNT,
+                at,
+                AdjustmentSource.OWNER,
+                'opening position',
+                contract_id,
+                shares,
+                'invented for the test',
+            )
+        )
+        ledger.close()
 
     @staticmethod
     def answer(process: subprocess.Popen[str], text: str) -> Ran:
         """Type an answer into a waiting run and let it end."""
-        output, _ = process.communicate(text, timeout=120)
+        output, _ = process.communicate(text, timeout=WAIT_SECONDS)
         return Ran(process.returncode, output)
 
     def approve(self, batch: str, *arguments: str) -> Ran:
@@ -261,23 +335,36 @@ class Scene:
         return path.read_text(encoding='utf-8')
 
     def check_rules(self, *, settled: bool = True) -> None:
-        """Check the rules of design section 11 that hold in every scenario."""
+        """Check the rules of design section 11 that hold in every scenario.
+
+        What was sent, and when, comes from the simulated side's own record
+        and the calendar, not from the program's ledger. `settled` adds the
+        two rules that hold once a later run has settled the orders.
+        """
         sent = sent_orders(self.sim)
         references = [line['ref'] for line in sent]
         assert len(references) == len(set(references)), 'an order was sent twice'
+        per_day = [
+            (line['ref'].split('-')[2], line['contract'], line['side']) for line in sent
+        ]
+        assert len(per_day) == len(set(per_day)), 'two orders for a day, contract, side'
         for line in sent:
             if line['side'] == 'sell':
                 assert line['quantity'] <= line['held'], 'a sale exceeded the position'
+            day = date.fromisoformat(
+                '-'.join((line['ref'][9:13], line['ref'][13:15], line['ref'][15:17]))
+            )
+            fill = exchange_sessions(day, day + timedelta(days=10))[1]
+            at = datetime.fromisoformat(line['at'])
+            assert at < fill.opens - CUTOFF_LEAD, 'sent at or after the cutoff'
         ledger = self.ledger()
         try:
             for reference in references:
-                batch = ledger.batch(ledger.order(reference).batch_id)
-                events = ledger.batch_events(batch.batch_id)
-                states = [event.state for event in events]
-                approved = states.index(BatchState.APPROVED)
-                sent_at = states.index(BatchState.SENT)
-                assert approved < sent_at, 'an order was sent without an approval'
-                assert events[sent_at].at < batch.cutoff, 'sent at or after the cutoff'
+                name = ledger.order(reference).batch_id
+                states = [event.state for event in ledger.batch_events(name)]
+                assert states.index(BatchState.APPROVED) < states.index(
+                    BatchState.SENT
+                ), 'an order was sent without an approval'
             if settled:
                 assert ledger.batches(ACCOUNT, BatchState.SENT) == []
                 held = ledger_positions(

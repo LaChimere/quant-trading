@@ -99,7 +99,9 @@ def _session(ledger: Ledger, record: OrderRecord) -> Session:
     return sessions[0]
 
 
-def _listed(record: OrderRecord, orders: tuple[BrokerOrder, ...]) -> list[BrokerOrder]:
+def _listed(
+    record: OrderRecord, orders: tuple[BrokerOrder, ...], *, completed: bool
+) -> list[BrokerOrder]:
     """Return IB's orders that carry one order's reference, checked against it."""
     mine = [order for order in orders if order.order_ref == record.client_order_id]
     for order in mine:
@@ -108,6 +110,12 @@ def _listed(record: OrderRecord, orders: tuple[BrokerOrder, ...]) -> list[Broker
             record.order.side,
         ):
             message = 'IB lists it with another contract or side'
+            raise _OwnerNeededError(message)
+        # IB may report a quantity of zero on a completed order (section 4.8).
+        if order.quantity != record.order.quantity and (
+            not completed or order.quantity
+        ):
+            message = 'IB lists it with another quantity'
             raise _OwnerNeededError(message)
     return mine
 
@@ -119,6 +127,10 @@ def _store_fills(ledger: Ledger, record: OrderRecord, records: IbRecords) -> int
             continue
         if execution.side != record.order.side:
             message = f'execution {execution.execution_id} is on the other side'
+            raise _OwnerNeededError(message)
+        # A combo order would fill per leg (section 8.4); the MVP has none.
+        if execution.contract_id != record.order.contract_id:
+            message = f'execution {execution.execution_id} is in another contract'
             raise _OwnerNeededError(message)
         fill = Fill(
             execution.execution_id,
@@ -141,14 +153,28 @@ def _store_fills(ledger: Ledger, record: OrderRecord, records: IbRecords) -> int
         raise _OwnerNeededError(str(error)) from error
 
 
-def _ids(orders: list[BrokerOrder]) -> IbIds | None:
-    """Return the ids IB's record gives an order, if it gives any."""
-    for order in orders:
+def _ids(
+    record: OrderRecord, still_open: list[BrokerOrder], completed: list[BrokerOrder]
+) -> IbIds | None:
+    """Return the ids IB's record gives an order, if it gives any.
+
+    A client id of zero on a completed order means IB did not say: ib_async
+    leaves it at zero when the message has no such field. The client id then
+    comes from an open row, or is the one the ledger already holds. Without
+    any, no ids are stored by this run.
+    """
+    said = [order.client_id for order in still_open]
+    said += [order.client_id for order in completed if order.client_id]
+    client_id = said[0] if said else record.client_id
+    if client_id is None:
+        return None
+    listed = still_open + completed
+    for order in listed:
         if order.perm_id:
-            return IbIds(order.client_id, f'PERM-{order.perm_id}')
-    for order in orders:
+            return IbIds(client_id, f'PERM-{order.perm_id}')
+    for order in listed:
         if order.order_id:
-            return IbIds(order.client_id, str(order.order_id))
+            return IbIds(client_id, str(order.order_id))
     return None
 
 
@@ -156,8 +182,8 @@ def _evidence(
     ledger: Ledger, record: OrderRecord, records: IbRecords, now: datetime
 ) -> tuple[IbEvidence, IbIds | None]:
     """Build what IB's records show about one unfinished order."""
-    still_open = _listed(record, records.open_orders)
-    completed = _listed(record, records.completed_orders)
+    still_open = _listed(record, records.open_orders, completed=False)
+    completed = _listed(record, records.completed_orders, completed=True)
     if len({order.perm_id for order in still_open + completed if order.perm_id}) > 1:
         message = 'IB holds more than one permanent id under its reference'
         raise _OwnerNeededError(message)
@@ -190,7 +216,7 @@ def _evidence(
         fill_session_covered=covered,
         merged_fill_quantity=merged,
     )
-    return evidence, _ids(still_open + completed)
+    return evidence, _ids(record, still_open, completed)
 
 
 def _recover(

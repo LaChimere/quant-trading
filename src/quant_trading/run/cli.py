@@ -6,6 +6,9 @@ hands over simulated ones. Nothing here chooses between them.
 """
 
 import argparse
+import os
+import sqlite3
+import subprocess
 from typing import Protocol
 lazy from collections.abc import Sequence
 lazy from pathlib import Path
@@ -32,6 +35,7 @@ lazy from quant_trading.run.rebalance import Ports
 RUN = 'run'
 SETTLE = 'settle'
 USAGE = 2
+_OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
 
 
@@ -117,6 +121,25 @@ def _open_ledger(path: Path) -> Ledger:
     return Ledger.create(path)
 
 
+def _failure(error: Exception) -> str:
+    """Describe a failure in one line that holds no path, and so no account id."""
+    if isinstance(error, OSError):
+        return f'{type(error).__name__}: {error.strerror or "no detail"}'
+    if isinstance(error, sqlite3.Error | subprocess.TimeoutExpired):
+        return type(error).__name__
+    return str(error)
+
+
+_FAILURES = (
+    BrokerError,
+    RunLockLostError,
+    ValueError,
+    OSError,
+    sqlite3.Error,
+    subprocess.TimeoutExpired,
+)
+
+
 def _under_lock(
     config: Config,
     ports: Ports,
@@ -127,8 +150,8 @@ def _under_lock(
     """Open the ledger and run the command; the caller holds the run lock."""
     try:
         ledger = _open_ledger(config.paths.ledger)
-    except (ValueError, OSError) as error:
-        return Ending(1, f'stopped: the ledger cannot be opened: {error}')
+    except (ValueError, OSError, sqlite3.Error) as error:
+        return Ending(1, f'stopped: the ledger cannot be opened: {_failure(error)}')
     try:
         context = Context(config, ports, ledger, lock, console)
         if arguments.command == SETTLE:
@@ -136,8 +159,8 @@ def _under_lock(
         return rebalance(context, _manual(arguments.manual_target))
     except ConfigError as error:
         return Ending(USAGE, f'usage: {error}')
-    except (BrokerError, RunLockLostError, ValueError, OSError) as error:
-        return Ending(1, f'stopped: {error}')
+    except _FAILURES as error:
+        return Ending(1, f'stopped: {_failure(error)}')
     finally:
         ledger.close()
 
@@ -152,13 +175,23 @@ def _command(
         ports = build_ports(config, arguments.command)
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')
-    for folder in (config.paths.locks, config.paths.snapshots, config.paths.reports):
-        folder.mkdir(parents=True, exist_ok=True)
     try:
+        for folder in (
+            config.paths.locks,
+            config.paths.snapshots,
+            config.paths.reports,
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
         lock = RunLock.acquire(lock_path(config.paths.locks, config.account))
     except RunLockHeldError as error:
         holder = 'another process' if error.pid is None else f'process {error.pid}'
         return Ending(1, f"stopped: {holder} holds the account's run lock")
+    except OSError as error:
+        return Ending(
+            1,
+            "stopped: a folder of the configuration or the run lock's file cannot "
+            f'be used: {_failure(error)}',
+        )
     try:
         return _under_lock(config, ports, console, lock, arguments)
     finally:
@@ -177,6 +210,13 @@ def main(
     """
     arguments = _parser().parse_args(list(argv))
     console = StreamConsole(stdin, stdout)
-    ending = _command(arguments, build_ports, console)
+    # The ledger, the reports and the snapshots hold cash and positions.
+    os.umask(_OWNER_ONLY)
+    try:
+        ending = _command(arguments, build_ports, console)
+    except KeyboardInterrupt:
+        ending = Ending(1, 'stopped: interrupted; the next run settles what was left')
+    except Exception as error:  # noqa: BLE001 - every ending has one line and a status
+        ending = Ending(1, f'stopped: {type(error).__name__}')
     console.say(ending.line)
     return ending.status

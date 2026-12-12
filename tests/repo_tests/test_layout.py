@@ -67,16 +67,50 @@ def test_no_source_file_is_hidden():
     assert hidden == []
 
 
+_DYNAMIC = frozenset({'import_module', '__import__'})
+
+
+def _package(path: Path) -> list[str]:
+    """Return the dotted package a source file is in, for its relative imports."""
+    for source_dir in SOURCE_DIRS:
+        root = ROOT / source_dir
+        if path.is_relative_to(root):
+            parts = list(path.relative_to(root).parent.parts)
+            return parts if source_dir == 'src' else [source_dir, *parts]
+    return []
+
+
 def _imports(path: Path) -> set[str]:
-    """Return every module a file imports, with the names taken from a package."""
+    """Return every module a file imports, with the names taken from a package.
+
+    A relative import is resolved against the file's package, and a module
+    named as text to `importlib.import_module` or `__import__` counts too.
+    """
     found: set[str] = set()
+    package = _package(path)
     for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            found.add(node.module)
-            found.update(f'{node.module}.{alias.name}' for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package[: len(package) - node.level + 1] if node.level else []
+            module = '.'.join([*base, *([node.module] if node.module else [])])
+            found.add(module)
+            found.update(f'{module}.{alias.name}' for alias in node.names)
+        elif isinstance(node, ast.Call):
+            found.update(_named_as_text(node))
     return found
+
+
+def _named_as_text(call: ast.Call) -> set[str]:
+    """Return the module a call imports by name, when the name is written out."""
+    called = call.func
+    name = (
+        called.attr if isinstance(called, ast.Attribute) else getattr(called, 'id', '')
+    )
+    first = call.args[0] if call.args else None
+    if name in _DYNAMIC and isinstance(first, ast.Constant):
+        return {str(first.value)}
+    return set()
 
 
 JOINING_MODULES = frozenset(
@@ -131,6 +165,9 @@ def test_the_import_reader_sees_every_way_of_importing():
         'import sqlite3\nimport quant_trading.ledger.store as s\n'
         'from quant_trading import ledger\nfrom quant_trading.ledger.store import Fill\n'
         '# quant_trading.ledger in a comment is not an import\n'
+        'from ..simulation import broker\nfrom . import test_layout\n'
+        'import importlib\nimportlib.import_module("quant_trading.orders.states")\n'
+        '__import__("json")\n'
     )
     probe = ROOT / 'tests' / 'repo_tests' / '_probe_imports.txt'
     probe.write_text(code, encoding='utf-8')
@@ -141,3 +178,5 @@ def test_the_import_reader_sees_every_way_of_importing():
 
     assert {'sqlite3', 'quant_trading.ledger.store', 'quant_trading.ledger'} <= found
     assert 'quant_trading.ledger.store.Fill' in found
+    assert {'tests.simulation.broker', 'tests.repo_tests.test_layout'} <= found
+    assert {'quant_trading.orders.states', 'json'} <= found
