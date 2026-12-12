@@ -118,6 +118,7 @@ JOINING_MODULES = frozenset(
         'run/cli.py',
         'run/kill_cli.py',
         'run/rebalance.py',
+        'run/resolve.py',
         'run/settle.py',
     }
 )
