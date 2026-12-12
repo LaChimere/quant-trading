@@ -58,18 +58,22 @@ The owner starts a rebalance with one command and one configuration file per
 account (design section 4.7):
 
 ```sh
+uv run --locked python -m quant_trading status --config config/paper.toml
 uv run --locked python -m quant_trading settle --config config/paper.toml
 uv run --locked python -m quant_trading run --config config/paper.toml
 uv run --locked python -m quant_trading resolve --config config/paper.toml \
     --order <client order id> --state expired --filled 0 --evidence "<where you saw it>"
 ```
 
-`settle` brings the ledger in line with IB's records and reconciles. `run` does that
+`status` shows what the ledger holds for the account: unfinished orders with their
+ids, open differences, the kill switch and who holds the run lock. It changes nothing and
+asks IB nothing. Its last line starts with `status: nothing blocks a new batch` or
+`status: blocked:`. Its output is for your own screen: do not paste it in a public place. `settle` brings the ledger in line with IB's records and reconciles. `run` does that
 first, then prepares a batch, writes its report, asks for the approval and sends.
 `resolve` records how an order ended when IB's records cannot settle it and it
 blocks the account; it asks before it writes, and what it writes stays.
 On a configuration whose mode is `live`, `run` and `resolve` are refused with status 2.
-`settle` runs there, and so do `kill`, `cancel` and `clear` below, which only cancel.
+`status` and `settle` run there, and so do `kill`, `cancel` and `clear` below, which only cancel.
 Fills older than a day are read from a Flex query, which the owner creates once;
 design section 4.10 lists the steps and the exact fields to tick. Its query id and token go into `QT_FLEX_QUERY_ID`
 and `QT_FLEX_TOKEN`, in the environment or a git-ignored `.env`. Without them the

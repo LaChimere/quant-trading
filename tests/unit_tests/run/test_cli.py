@@ -91,6 +91,48 @@ def test_resolve_on_a_live_account_is_refused_like_run(tmp_path: Path):
     assert list(tmp_path.iterdir()) == [config]
 
 
+def test_status_runs_on_a_live_account_without_a_gateway(tmp_path: Path):
+    """It reads the ledger only, so nothing about a live account is at risk."""
+    ran = program('status', '--config', str(live(tmp_path, 9)))
+
+    assert (ran.returncode, ran.stderr) == (0, '')
+    assert ran.stdout.splitlines() == [
+        'mode: live',
+        'run lock: free',
+        'ledger: none yet',
+        (
+            'status: nothing blocks a new batch; whether one is due, by the day and '
+            'the clock, is not judged'
+        ),
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['live.toml']
+
+
+def test_a_reader_that_has_gone_does_not_change_the_exit_status(tmp_path: Path):
+    """As in `status | head -1`: the lines are dropped and the status is the command's."""
+    started = subprocess.Popen(  # noqa: S603 - this interpreter and the program itself
+        [
+            sys.executable,
+            '-m',
+            'quant_trading',
+            'status',
+            '--config',
+            str(live(tmp_path, 9)),
+        ],
+        cwd=ROOT / 'src',
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert started.stdout is not None
+    assert started.stderr is not None
+    started.stdout.close()
+
+    assert started.wait(timeout=120) == 0
+    assert started.stderr.read() == ''
+    started.stderr.close()
+
+
 def test_settle_is_named_as_allowed_on_a_live_account(tmp_path: Path):
     """It only reads IB; here it gets as far as the Gateway, which is not there."""
     ran = program('settle', '--config', str(live(tmp_path, 9)))

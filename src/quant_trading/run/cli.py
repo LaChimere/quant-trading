@@ -21,7 +21,7 @@ from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
 from quant_trading.orders.states import OrderState
-from quant_trading.run import kill_cli
+from quant_trading.run import kill_cli, status
 from quant_trading.run.config import (
     ConfigError,
     check_paths_are_private,
@@ -55,6 +55,7 @@ _INTERRUPTED = {
     ),
     kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
     kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
+    status.STATUS: 'stopped: interrupted; nothing was changed',
 }
 
 
@@ -139,6 +140,10 @@ def _parser() -> argparse.ArgumentParser:
             )
         if name == RESOLVE:
             _resolve_arguments(command)
+    shown = commands.add_parser(
+        status.STATUS, help='show what the ledger and the run lock say of the account'
+    )
+    shown.add_argument('--config', required=True, type=Path)
     for name, summary in (
         (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
         (kill_cli.CANCEL, 'cancel one order of the program'),
@@ -270,6 +275,9 @@ def _command(
     console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
+    if arguments.command == status.STATUS:
+        # It reads the ledger and asks who holds the lock; it needs no port.
+        return Ending(*status.command(arguments, console))
     if arguments.command in kill_cli.COMMANDS:
         # These read the configuration and take the run lock themselves:
         # `kill` ends the run that holds the lock, and waits for nothing.
