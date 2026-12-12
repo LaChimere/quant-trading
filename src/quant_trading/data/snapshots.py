@@ -18,7 +18,7 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
-lazy from collections.abc import Sequence
+lazy from collections.abc import Mapping, Sequence
 
 lazy import polars as pl
 lazy import pyarrow as pa
@@ -262,9 +262,26 @@ def read_snapshot(path: Path) -> pl.DataFrame:
         )
     except TypeError as error:
         raise SnapshotError(str(error)) from error
+    return _frame(columns)
+
+
+def _frame(columns: Mapping[str, Sequence[object]]) -> pl.DataFrame:
+    """Return checked columns as the one frame every reader of a series takes."""
     price = pl.Decimal(_PRICE_DIGITS, PRICE_PLACES)
     return pl.DataFrame(
-        columns, schema={'day': pl.Date, **dict.fromkeys(_COLUMNS[1:], price)}
+        dict(columns), schema={'day': pl.Date, **dict.fromkeys(_COLUMNS[1:], price)}
+    )
+
+
+def frame(bars: Sequence[Bar]) -> pl.DataFrame:
+    """Return a download as `read_snapshot` would return it once stored.
+
+    The run checks a download before it stores it, and a download that fails
+    is never stored. The bars pass the checks they would pass when written.
+    """
+    rows = _rows(list(bars))
+    return _frame(
+        {name: [row[index] for row in rows] for index, name in enumerate(_COLUMNS)}
     )
 
 

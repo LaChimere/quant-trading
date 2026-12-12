@@ -32,10 +32,11 @@ src/quant_trading/
 ├── strategy/    # signals and target positions
 ├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
 ├── ledger/      # the SQLite ledger and its comparison with IB's records
-└── run/         # the run lock and the rebalance schedule
+└── run/         # the run and settle commands, the run lock and the schedule
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
+├── e2e_tests/          # whole rebalances as processes against the simulated IB
 ├── paper_tests/        # commands run against the paper account
 ├── simulation/         # simulated stand-ins for IB, used by the tests
 └── repo_tests/         # checks of the repository itself
@@ -49,6 +50,24 @@ uv run --locked pytest
 
 GitHub Actions runs the gate and the tests on every pull request
 (`.github/workflows/ci.yml`).
+
+## Run
+
+The owner starts a rebalance with one command and one configuration file per
+account (design section 4.7):
+
+```sh
+uv run --locked python -m quant_trading settle --config config/paper.toml
+uv run --locked python -m quant_trading run --config config/paper.toml
+```
+
+`settle` brings the ledger in line with IB's records and reconciles. `run` does that
+first, then prepares a batch, writes its report, asks for the approval and sends.
+`run` ends with status 2 until the order submitter and the yfinance reader are
+built. The configuration file, the ledger, the snapshots and the reports must be
+in folders that git ignores, such as `config/` and `reports/`; the run refuses any
+that git could commit. The keys of the file are listed in design section 4.7, and
+`tests/e2e_tests/scenario.py` holds a complete file with invented values.
 
 ## Paper tests
 

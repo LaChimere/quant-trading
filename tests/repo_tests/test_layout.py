@@ -79,17 +79,47 @@ def _imports(path: Path) -> set[str]:
     return found
 
 
-def test_only_the_ledger_package_knows_the_ledger_and_sqlite():
-    """Signals, targets, orders and data stay usable without the ledger, as in a backtest."""
+JOINING_MODULES = frozenset(
+    {
+        '__main__.py',
+        'run/cli.py',
+        'run/ports.py',
+        'run/rebalance.py',
+        'run/settle.py',
+    }
+)
+"""The run command's modules, which join the packages and so may use the ledger."""
+
+
+def test_only_the_ledger_package_and_the_run_command_know_the_ledger_and_sqlite():
+    """Signals, targets, orders and data stay usable without the ledger, as in a backtest.
+
+    The run lock, the schedule, the configuration and the reports stay free
+    of it too; only the modules that join everything into a run are exempt.
+    """
     package = ROOT / 'src' / 'quant_trading'
     offenders = sorted(
         path.relative_to(ROOT).as_posix()
         for path in package.rglob('*.py')
         if 'ledger' not in path.relative_to(package).parts
+        and path.relative_to(package).as_posix() not in JOINING_MODULES
         and any(
             name == 'sqlite3' or name.startswith('quant_trading.ledger')
             for name in _imports(path)
         )
+    )
+
+    assert offenders == []
+    assert all((package / name).is_file() for name in JOINING_MODULES)
+
+
+def test_the_program_never_imports_its_tests():
+    """Simulated ports are handed over by a test's own command, never chosen in `src`."""
+    package = ROOT / 'src' / 'quant_trading'
+    offenders = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in package.rglob('*.py')
+        if any(name == 'tests' or name.startswith('tests.') for name in _imports(path))
     )
 
     assert offenders == []

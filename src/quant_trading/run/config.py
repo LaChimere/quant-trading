@@ -1,0 +1,472 @@
+"""Read one account's configuration file (design section 4.7).
+
+One TOML file per account, every value required and none with a default in
+the code. Amounts and rates are written as text, because a TOML number would
+arrive as a float. The file's version and hash go into every batch.
+"""
+
+import hashlib
+import re
+import shutil
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, cast
+
+from quant_trading.broker.port import require_years
+from quant_trading.common.checks import (
+    require_amount,
+    require_contract_id,
+    require_shares,
+)
+from quant_trading.data.checks import CheckLimits
+from quant_trading.orders.planning import Limits
+from quant_trading.run.schedule import Frequency
+
+LIVE_PORTS = frozenset({4001, 7496})
+"""The usual ports of a live Gateway and a live TWS; refused in paper mode."""
+_PAPER_ID = re.compile(r'DU[A-Z]?[0-9]+')
+_ACCOUNT = re.compile(r'[A-Za-z0-9]{1,32}')
+_LABEL = re.compile(r'[a-z0-9]{1,12}')
+_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
+_MAX_PORT = 65535
+_MAX_SECONDS = 24 * 60 * 60
+_MAX_WINDOW = 10_000
+_GIT_SECONDS = 30
+_ORDER_TERMS = frozenset(
+    {('market', 'opening_auction'), ('market', 'day'), ('market_on_close', 'day')}
+)
+"""The order types without a limit price, as the ledger names them (D9, D5)."""
+
+
+class ConfigError(ValueError):
+    """A configuration the run refuses. The message never holds the account id."""
+
+
+class Mode(StrEnum):
+    """Which kind of account the file is for."""
+
+    PAPER = 'paper'
+    LIVE = 'live'
+
+
+@dataclass(frozen=True, slots=True)
+class Gateway:
+    """Where IB Gateway listens and the one client id every step uses."""
+
+    host: str
+    port: int
+    client_id: int
+    connect_seconds: int
+    request_seconds: int
+
+
+@dataclass(frozen=True, slots=True)
+class Paths:
+    """Where the run keeps its files; all absolute."""
+
+    ledger: Path
+    """The ledger file."""
+    locks: Path
+    snapshots: Path
+    reports: Path
+
+
+@dataclass(frozen=True, slots=True)
+class Instrument:
+    """One instrument the program may trade."""
+
+    contract_id: int
+    yahoo_symbol: str
+    nautilus_instrument: str
+    """The instrument id the Nautilus node knows it by, such as SPY.ARCA."""
+
+
+@dataclass(frozen=True, slots=True)
+class Strategy:
+    """The one moving-average strategy of the MVP (D14)."""
+
+    strategy_id: str
+    contract_id: int
+    window: int
+    frequency: Frequency
+    order_type: str
+    time_in_force: str
+    """Both as the ledger names them; the run builds the order terms from them."""
+
+
+@dataclass(frozen=True, slots=True)
+class Timing:
+    """The waits and margins of sections 4.3 and 4.5."""
+
+    cutoff_lead: timedelta
+    send_margin: timedelta
+    acknowledgment_timeout: timedelta
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    """One account's configuration."""
+
+    version: int
+    file_hash: str
+    """The SHA-256 of the file's bytes."""
+    mode: Mode
+    account: str
+    label: str
+    gateway: Gateway
+    paths: Paths
+    instruments: tuple[Instrument, ...]
+    strategy: Strategy
+    capital_cap: Decimal
+    limits: Limits
+    timing: Timing
+    history_years: int
+    check_limits: CheckLimits
+    flex_period_days: int
+
+    def instrument(self, contract_id: int) -> Instrument:
+        """Return a configured instrument."""
+        for instrument in self.instruments:
+            if instrument.contract_id == contract_id:
+                return instrument
+        message = f'instrument {contract_id} is not in the configuration'
+        raise ConfigError(message)
+
+
+class _Table:
+    """One table of the file; reading a key removes it, so leftovers can be refused."""
+
+    def __init__(self, name: str, values: object) -> None:
+        if not isinstance(values, dict):
+            message = f'[{name}] must be a table'
+            raise ConfigError(message)
+        self._name = name
+        self._values = dict(cast('dict[str, Any]', values))
+
+    def value(self, key: str, kind: type) -> Any:
+        if key not in self._values:
+            message = f'{self._name}.{key} is missing; every value is required'
+            raise ConfigError(message)
+        value = self._values.pop(key)
+        if type(value) is not kind:
+            message = f'{self._name}.{key} must be {_KINDS[kind]}'
+            raise ConfigError(message)
+        return value
+
+    def text(self, key: str, pattern: re.Pattern[str] | None = None) -> str:
+        value: str = self.value(key, str)
+        if not value or (pattern is not None and not pattern.fullmatch(value)):
+            message = f'{self._name}.{key} is not of the expected form'
+            raise ConfigError(message)
+        return value
+
+    def whole(self, key: str, *, minimum: int, maximum: int) -> int:
+        value: int = self.value(key, int)
+        if not minimum <= value <= maximum:
+            message = f'{self._name}.{key} must be from {minimum} to {maximum}'
+            raise ConfigError(message)
+        return value
+
+    def amount(self, key: str) -> Decimal:
+        text: str = self.value(key, str)
+        try:
+            return require_amount(f'{self._name}.{key}', Decimal(text))
+        except (ArithmeticError, ValueError) as error:
+            message = (
+                f'{self._name}.{key} must be an amount written as text, '
+                'such as "100000" or "0.005"'
+            )
+            raise ConfigError(message) from error
+
+    def table(self, key: str) -> _Table:
+        return _Table(f'{self._name}.{key}', self.value(key, dict))
+
+    def tables(self, key: str) -> list[_Table]:
+        rows: list[Any] = self.value(key, list)
+        if not rows:
+            message = f'{self._name}.{key} needs at least one entry'
+            raise ConfigError(message)
+        return [_Table(f'{self._name}.{key}', row) for row in rows]
+
+    def done(self) -> None:
+        if self._values:
+            message = (
+                f'{self._name} has unknown keys: {", ".join(sorted(self._values))}'
+            )
+            raise ConfigError(message)
+
+
+_KINDS: dict[type, str] = {
+    str: 'text',
+    int: 'a whole number',
+    dict: 'a table',
+    list: 'a list of tables',
+}
+
+
+def _seconds(table: _Table, key: str) -> timedelta:
+    return timedelta(seconds=table.whole(key, minimum=0, maximum=_MAX_SECONDS))
+
+
+def _path(table: _Table, key: str, base: Path) -> Path:
+    path = Path(table.text(key)).expanduser()
+    return (path if path.is_absolute() else base / path).resolve()
+
+
+def _gateway(table: _Table) -> Gateway:
+    gateway = Gateway(
+        host=table.text('host'),
+        port=table.whole('port', minimum=1, maximum=_MAX_PORT),
+        # Client id 0 receives every manual order unasked, and Nautilus refuses
+        # a multiple of 1000 (design sections 4.5 and 4.8).
+        client_id=table.whole('client_id', minimum=1, maximum=2**31 - 1),
+        connect_seconds=table.whole('connect_seconds', minimum=1, maximum=600),
+        request_seconds=table.whole('request_seconds', minimum=1, maximum=600),
+    )
+    table.done()
+    if gateway.client_id % 1000 == 0:
+        message = 'gateway.client_id must not be a multiple of 1000'
+        raise ConfigError(message)
+    return gateway
+
+
+def _strategy(table: _Table) -> Strategy:
+    try:
+        frequency = Frequency(table.text('frequency'))
+    except ValueError as error:
+        message = 'strategy.frequency must be daily or weekly'
+        raise ConfigError(message) from error
+    strategy = Strategy(
+        strategy_id=table.text('id', _NAME),
+        contract_id=require_contract_id(
+            'strategy.contract_id', table.value('contract_id', int)
+        ),
+        window=table.whole('window', minimum=1, maximum=_MAX_WINDOW),
+        frequency=frequency,
+        order_type=table.text('order_type'),
+        time_in_force=table.text('time_in_force'),
+    )
+    table.done()
+    if (strategy.order_type, strategy.time_in_force) not in _ORDER_TERMS:
+        message = (
+            'strategy.order_type and strategy.time_in_force must be one of: '
+            + ', '.join(f'{kind} with {force}' for kind, force in sorted(_ORDER_TERMS))
+        )
+        raise ConfigError(message)
+    return strategy
+
+
+def _limits(table: _Table, instruments: frozenset[int]) -> Limits:
+    limits = Limits(
+        instruments=instruments,
+        per_order_cap=table.amount('per_order_cap'),
+        precautionary_limit=table.amount('precautionary_limit'),
+        max_orders=require_shares(
+            'limits.max_orders', table.value('max_orders', int), minimum=1
+        ),
+        minimum_trade_value=table.amount('minimum_trade_value'),
+        cash_buffer_rate=table.amount('cash_buffer_rate'),
+        manual_buy_cap=table.amount('manual_buy_cap'),
+    )
+    table.done()
+    return limits
+
+
+def _data(table: _Table) -> tuple[int, CheckLimits]:
+    years = require_years(table.value('history_years', int))
+    limits = CheckLimits(
+        largest_daily_move=table.amount('largest_daily_move'),
+        rescale_tolerance=table.amount('rescale_tolerance'),
+        smallest_overlap=table.whole('smallest_overlap', minimum=1, maximum=10**6),
+        largest_dividend_yield=table.amount('largest_dividend_yield'),
+        price_tolerance=table.amount('price_tolerance'),
+    )
+    table.done()
+    return years, limits
+
+
+def _instruments(rows: list[_Table]) -> tuple[Instrument, ...]:
+    instruments: list[Instrument] = []
+    for row in rows:
+        contract_id = require_contract_id(
+            'instruments.contract_id', row.value('contract_id', int)
+        )
+        instruments.append(
+            Instrument(
+                contract_id,
+                row.text('yahoo_symbol', _NAME),
+                row.text('nautilus_instrument', _NAME),
+            )
+        )
+        row.done()
+    if len({instrument.contract_id for instrument in instruments}) != len(instruments):
+        message = 'instruments names one contract id twice'
+        raise ConfigError(message)
+    return tuple(instruments)
+
+
+def _check_paper(account: str, gateway: Gateway) -> None:
+    """Apply the checks of design section 9.1 that the file alone can answer."""
+    if not _PAPER_ID.fullmatch(account):
+        message = (
+            'in paper mode account.id must be a paper account id: '
+            'DU, at most one capital letter, then digits'
+        )
+        raise ConfigError(message)
+    if gateway.port in LIVE_PORTS:
+        message = f'in paper mode gateway.port must not be a live port, {gateway.port}'
+        raise ConfigError(message)
+
+
+def _build(root: _Table, base: Path, file_hash: str) -> Config:
+    version = root.whole('version', minimum=1, maximum=2**31 - 1)
+    try:
+        mode = Mode(root.text('mode'))
+    except ValueError as error:
+        message = 'mode must be paper or live'
+        raise ConfigError(message) from error
+    account_table = root.table('account')
+    account = account_table.text('id', _ACCOUNT)
+    label = account_table.text('label', _LABEL)
+    account_table.done()
+    if label == account.lower():
+        message = 'account.label must not be the account id'
+        raise ConfigError(message)
+    gateway = _gateway(root.table('gateway'))
+    if mode is Mode.PAPER:
+        _check_paper(account, gateway)
+    paths_table = root.table('paths')
+    paths = Paths(
+        ledger=_path(paths_table, 'ledger', base),
+        locks=_path(paths_table, 'locks', base),
+        snapshots=_path(paths_table, 'snapshots', base),
+        reports=_path(paths_table, 'reports', base),
+    )
+    paths_table.done()
+    instruments = _instruments(root.tables('instruments'))
+    strategy = _strategy(root.table('strategy'))
+    listed = frozenset(instrument.contract_id for instrument in instruments)
+    if strategy.contract_id not in listed:
+        message = 'strategy.contract_id is not one of the instruments'
+        raise ConfigError(message)
+    capital = root.table('capital')
+    capital_cap = capital.amount('cap')
+    capital.done()
+    limits = _limits(root.table('limits'), listed)
+    timing_table = root.table('timing')
+    timing = Timing(
+        cutoff_lead=_seconds(timing_table, 'cutoff_lead_seconds'),
+        send_margin=_seconds(timing_table, 'send_margin_seconds'),
+        acknowledgment_timeout=_seconds(timing_table, 'acknowledgment_timeout_seconds'),
+    )
+    timing_table.done()
+    history_years, check_limits = _data(root.table('data'))
+    flex = root.table('flex')
+    flex_period_days = flex.whole('period_days', minimum=1, maximum=366)
+    flex.done()
+    root.done()
+    return Config(
+        version=version,
+        file_hash=file_hash,
+        mode=mode,
+        account=account,
+        label=label,
+        gateway=gateway,
+        paths=paths,
+        instruments=instruments,
+        strategy=strategy,
+        capital_cap=capital_cap,
+        limits=limits,
+        timing=timing,
+        history_years=history_years,
+        check_limits=check_limits,
+        flex_period_days=flex_period_days,
+    )
+
+
+def load_config(path: Path) -> Config:
+    """Read and check a configuration file.
+
+    Relative paths in it are taken from the file's own folder. A missing or
+    unknown key, a value of the wrong kind and limits that contradict each
+    other all raise `ConfigError`.
+    """
+    try:
+        raw = path.read_bytes()
+        values = tomllib.loads(raw.decode('utf-8'))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        message = f'the configuration file cannot be read: {type(error).__name__}'
+        raise ConfigError(message) from error
+    try:
+        return _build(
+            _Table('configuration', values),
+            path.resolve().parent,
+            hashlib.sha256(raw).hexdigest(),
+        )
+    except ConfigError:
+        raise
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from error
+
+
+def _git(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str] | None:
+    """Run git in a folder; None when git is not installed."""
+    git = shutil.which('git')
+    if git is None:
+        return None
+    return subprocess.run(  # noqa: S603 - git itself, with paths from the owner's configuration
+        [git, *arguments],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_SECONDS,
+        check=False,
+    )
+
+
+def _existing(path: Path) -> Path:
+    """Return the nearest folder that exists at or above a path."""
+    folder = path
+    while not folder.is_dir():
+        if folder.parent == folder:
+            break
+        folder = folder.parent
+    return folder
+
+
+def unignored_inside_a_working_copy(path: Path) -> bool:
+    """Tell whether a path lies in a git working copy that does not ignore it.
+
+    Such a file could be committed, and the repository is public. A path
+    outside every working copy, and a machine without git, give False.
+    """
+    folder = _existing(path)
+    inside = _git('rev-parse', '--is-inside-work-tree', cwd=folder)
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != 'true':
+        return False
+    ignored = _git('check-ignore', '--quiet', '--', str(path), cwd=folder)
+    return ignored is None or ignored.returncode != 0
+
+
+def check_paths_are_private(config_file: Path, config: Config) -> None:
+    """Refuse a configuration, ledger, lock, snapshot or report path git could commit."""
+    paths = config.paths
+    named = {
+        'the configuration file': config_file.resolve(),
+        'paths.ledger': paths.ledger,
+        'paths.locks': paths.locks / 'x.lock',
+        'paths.snapshots': paths.snapshots / 'x.parquet',
+        'paths.reports': paths.reports / 'x.md',
+    }
+    for name, path in named.items():
+        if unignored_inside_a_working_copy(path):
+            message = (
+                f'{name} is inside a git working copy that does not ignore it; '
+                'move it or add it to .gitignore'
+            )
+            raise ConfigError(message)

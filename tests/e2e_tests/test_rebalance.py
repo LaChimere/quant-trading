@@ -1,0 +1,515 @@
+"""Whole rebalances as real processes against the simulated IB (design section 11, layer 2).
+
+Each run is `python -m tests.e2e_tests.command`, which calls the program's
+own `main` with simulated ports. The weeks used: evaluation on Friday
+2026-12-04 with the fill on Monday 2026-12-07, and evaluation on Friday
+2026-12-11 with the fill on Monday 2026-12-14.
+"""
+
+import dataclasses
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+import pytest
+
+from quant_trading.orders.states import BatchState, OrderState
+from tests.e2e_tests.scenario import (
+    ACCOUNT,
+    SPY,
+    Scene,
+    eastern,
+    falling_week,
+    rising,
+)
+from tests.e2e_tests.sim import CRASH_STATUS, run_auction, sent_orders
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from quant_trading.broker.port import BrokerExecution
+
+FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
+NEXT_FRIDAY, NEXT_SATURDAY = date(2026, 12, 11), date(2026, 12, 12)
+NEXT_MONDAY = date(2026, 12, 14)
+BATCH = 'qt-paper-20261204-1'
+ORDER = f'{BATCH}-1'
+SHARES = 46
+"""20,000 of capital at 430.00 with a buffer of 0.5%, rounded down."""
+OPEN = Decimal('431.00')
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> Scene:
+    """Set a scene on the Saturday after a rising week: the rule says buy."""
+    scene = Scene(tmp_path)
+    scene.set_closes(rising(FRIDAY))
+    scene.set_clock(eastern(SATURDAY, '12:00'))
+    return scene
+
+
+def order_state(scene: Scene, reference: str = ORDER) -> tuple[OrderState | None, int]:
+    """Return an order's state and filled quantity from the ledger."""
+    ledger = scene.ledger()
+    try:
+        record = ledger.order(reference)
+        return record.state, record.filled_quantity
+    finally:
+        ledger.close()
+
+
+def batch_state(scene: Scene, batch: str = BATCH) -> BatchState:
+    """Return a batch's state from the ledger."""
+    ledger = scene.ledger()
+    try:
+        return ledger.batch(batch).state
+    finally:
+        ledger.close()
+
+
+def open_market(
+    scene: Scene, day: date = MONDAY, *, fills: dict[str, int] | None = None
+) -> None:
+    """Run the opening auction of a day and move the clock to its noon."""
+    run_auction(scene.sim, at=eastern(day, '09:30'), price=OPEN, fills=fills)
+    scene.set_clock(eastern(day, '12:00'))
+
+
+def test_a_buy_and_a_sell_are_each_closed_by_a_later_run(scene: Scene):
+    """The first scenario of layer 2: two weeks, each sent in one run and settled in a later one."""
+    sent = scene.approve(BATCH)
+    assert (sent.status, sent.last_line) == (
+        0,
+        f'sent: batch {BATCH}, 1 orders acknowledged',
+    )
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
+
+    resting = scene.run()
+    assert resting.status == 1
+    assert 'rests at IB' in resting.last_line
+
+    open_market(scene)
+    settled = scene.run()
+    assert settled.status == 0
+    assert f'closed batch {BATCH}' in settled.output
+    assert 'has passed' in settled.last_line
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert batch_state(scene) is BatchState.CLOSED
+    scene.check_rules()
+
+    scene.set_closes(falling_week(rising(FRIDAY), NEXT_FRIDAY))
+    scene.set_clock(eastern(NEXT_SATURDAY, '12:00'))
+    sell = 'qt-paper-20261211-1'
+    assert scene.approve(sell).status == 0
+    assert '| sell | 46 |' in scene.report(sell)
+    assert 'days compared with the last snapshot' in scene.report(sell)
+    open_market(scene, NEXT_MONDAY)
+    assert scene.run().status == 0
+    assert order_state(scene, f'{sell}-1') == (OrderState.FILLED, SHARES)
+    assert scene.ib.positions == {SPY: 0}
+    scene.check_rules()
+    assert [line['side'] for line in sent_orders(scene.sim)] == ['buy', 'sell']
+
+
+def test_a_week_without_orders_asks_nothing_and_keeps_its_report(scene: Scene):
+    """A batch without an order ends as no_orders with a report and no question."""
+    scene.set_closes(falling_week(rising(date(2026, 11, 27)), FRIDAY))
+
+    ran = scene.run()
+
+    assert ran.status == 0
+    assert ran.last_line.startswith(f'nothing to do: batch {BATCH} has no order')
+    assert 'approve' not in ran.output
+    assert batch_state(scene) is BatchState.NO_ORDERS
+    assert 'not above' in scene.report(BATCH)
+    assert sent_orders(scene.sim) == []
+
+
+@pytest.mark.parametrize('answer', ['no\n', '', 'yes\n', 'qt-paper-20261204-2\n'])
+def test_anything_but_the_batch_id_rejects(scene: Scene, answer: str):
+    """Only the batch id approves; another text and the end of input reject."""
+    ran = scene.run(answers=answer)
+
+    assert ran.status == 1
+    assert ran.last_line == f'rejected: batch {BATCH}'
+    assert batch_state(scene) is BatchState.REJECTED
+    assert 'rejected at' in scene.report(BATCH)
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_run_after_the_cutoff_prepares_no_batch(scene: Scene):
+    """At the moment of the cutoff the rebalance is skipped (O6)."""
+    scene.set_clock(eastern(MONDAY, '09:28'))
+
+    ran = scene.run()
+
+    assert ran.status == 0
+    assert 'has passed, so no batch is prepared' in ran.last_line
+    ledger = scene.ledger()
+    assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+    ledger.close()
+
+
+def test_an_approval_too_near_the_cutoff_sends_nothing(scene: Scene):
+    """An approval expires: within the send margin of the cutoff the batch is skipped."""
+    scene.set_clock(eastern(MONDAY, '09:00'))
+    waiting = scene.start_until_asked()
+    scene.set_clock(eastern(MONDAY, '09:27:45'))
+
+    ran = scene.answer(waiting, f'{BATCH}\n')
+
+    assert ran.status == 1
+    assert ran.last_line.startswith(f'skipped: batch {BATCH}')
+    assert batch_state(scene) is BatchState.SKIPPED
+    assert sent_orders(scene.sim) == []
+
+
+def test_an_account_that_changed_after_the_approval_stops_the_batch(scene: Scene):
+    """Step f recomputes from a second reading and refuses a difference."""
+    waiting = scene.start_until_asked()
+    state = scene.ib
+    state.positions[SPY] = 10
+    scene.change_ib(state)
+
+    ran = scene.answer(waiting, f'{BATCH}\n')
+
+    assert ran.status == 1
+    assert 'differ from the approved ones' in ran.last_line
+    assert batch_state(scene) is BatchState.STOPPED
+    assert 'differ from the approved ones' in scene.report(BATCH)
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_position_the_ledger_does_not_know_stops_new_batches(scene: Scene):
+    """A reconciliation difference is recorded once and stops every run until it is closed."""
+    state = scene.ib
+    state.positions[SPY] = 10
+    scene.change_ib(state)
+
+    first, second = scene.run(), scene.run()
+
+    assert (first.status, second.status) == (1, 1)
+    assert 'the ledger holds 0 and IB holds 10' in first.output
+    assert first.last_line == 'stopped: a reconciliation difference is open'
+    ledger = scene.ledger()
+    assert len(ledger.open_differences(ACCOUNT)) == 1
+    assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+    ledger.close()
+
+
+def test_a_run_ended_before_sending_never_sends_its_order(scene: Scene):
+    """The crash drill, first half: planned and never sent is never resent."""
+    scene.control(crash='before_send')
+    assert scene.approve(BATCH).status == CRASH_STATUS
+    assert order_state(scene) == (OrderState.PLANNED, 0)
+    scene.control()
+
+    again = scene.run()
+    assert again.status == 1
+    assert f'unfinished: {ORDER} is submit_unknown' in again.output
+
+    open_market(scene)
+    later = scene.run()
+    # Without the Flex query nothing covers the session of an order IB never saw.
+    assert later.status == 1
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert sent_orders(scene.sim) == []
+    scene.check_rules(settled=False)
+
+
+def test_a_run_ended_after_sending_is_settled_from_ibs_record(scene: Scene):
+    """The crash drill, second half: the order is at IB and recovery finds it there."""
+    scene.control(crash='after_send')
+    assert scene.approve(BATCH).status == CRASH_STATUS
+    assert order_state(scene) == (OrderState.PLANNED, 0)
+    scene.control()
+
+    again = scene.run()
+    assert again.status == 1
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
+    ledger = scene.ledger()
+    assert ledger.order(ORDER).venue_order_id == 'PERM-900001'
+    ledger.close()
+
+    open_market(scene)
+    assert scene.run().status == 0
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert len(sent_orders(scene.sim)) == 1
+    scene.check_rules()
+
+
+def test_the_kill_switch_stops_a_run_until_it_is_cleared(scene: Scene):
+    """With the flag set the next run sends nothing; after clearing it proceeds."""
+    assert scene.run('settle').status == 0
+    ledger = scene.ledger()
+    now = eastern(SATURDAY, '11:00')
+    ledger.set_kill_switch(ACCOUNT, is_set=True, reason='drill', at=now)
+    ledger.close()
+
+    stopped = scene.run()
+    assert (stopped.status, stopped.last_line) == (1, 'stopped: the kill switch is set')
+    assert sent_orders(scene.sim) == []
+
+    ledger = scene.ledger()
+    ledger.set_kill_switch(ACCOUNT, is_set=False, reason='drill over', at=now)
+    ledger.close()
+    assert scene.approve(BATCH).status == 0
+    assert len(sent_orders(scene.sim)) == 1
+
+
+def test_the_kill_switch_set_after_the_approval_stops_the_batch(scene: Scene):
+    """The flag is read again when the orders would be planned."""
+    waiting = scene.start_until_asked()
+    ledger = scene.ledger()
+    ledger.set_kill_switch(
+        ACCOUNT, is_set=True, reason='drill', at=eastern(SATURDAY, '12:00')
+    )
+    ledger.close()
+
+    ran = scene.answer(waiting, f'{BATCH}\n')
+
+    assert ran.status == 1
+    assert batch_state(scene) is BatchState.STOPPED
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_partial_fill_ends_expired_with_what_filled(scene: Scene):
+    """A shortfall is not chased: the order ends expired with its fills."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene, fills={ORDER: 20})
+
+    assert scene.run().status == 0
+
+    assert order_state(scene) == (OrderState.EXPIRED, 20)
+    assert batch_state(scene) is BatchState.CLOSED
+    scene.check_rules()
+
+
+def test_an_order_that_did_not_fill_ends_expired_and_owes_no_flex_comparison(
+    scene: Scene,
+):
+    """A batch without a fill has nothing to compare with the Flex query."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene, fills={ORDER: 0})
+
+    assert scene.run().status == 0
+
+    assert order_state(scene) == (OrderState.EXPIRED, 0)
+    ledger = scene.ledger()
+    assert ledger.batches_owing_flex(ACCOUNT) == []
+    ledger.close()
+    scene.check_rules()
+
+
+def test_a_corrected_fill_counts_once(scene: Scene):
+    """A correction is the same execution again and does not double the fill."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    state = scene.ib
+    first: BrokerExecution = state.executions[0]
+    state.executions.append(
+        dataclasses.replace(
+            first,
+            execution_id=first.execution_id.removesuffix('.01') + '.02',
+            price=OPEN + Decimal('0.25'),
+        )
+    )
+    scene.change_ib(state)
+
+    assert scene.run().status == 0
+
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    ledger = scene.ledger()
+    assert len(ledger.fills(ORDER)) == 2
+    ledger.close()
+    scene.check_rules()
+
+
+def test_a_denied_order_is_final_and_the_week_is_not_sent_again(scene: Scene):
+    """A denial is final at once, and a sent week is not prepared a second time."""
+    scene.control(outcome='denied')
+    denied = scene.approve(BATCH)
+    assert denied.status == 1
+    assert f'order {ORDER} was denied' in denied.last_line
+    assert order_state(scene) == (OrderState.DENIED, 0)
+    scene.control()
+
+    again = scene.run()
+
+    assert again.status == 0
+    assert f'batch {BATCH} was already sent' in again.last_line
+    assert batch_state(scene) is BatchState.CLOSED
+    assert sent_orders(scene.sim) == []
+    scene.check_rules()
+
+
+def test_an_order_without_an_acknowledgment_is_found_at_ib_by_the_next_run(
+    scene: Scene,
+):
+    """submit_unknown is settled by recovery, not by the run that sent."""
+    scene.control(outcome='lost')
+    lost = scene.approve(BATCH)
+    assert lost.status == 1
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
+    scene.control()
+
+    assert scene.run().status == 1
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
+    open_market(scene)
+    assert scene.run().status == 0
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert len(sent_orders(scene.sim)) == 1
+    scene.check_rules()
+
+
+def test_a_node_that_does_not_start_stops_the_batch_and_a_rerun_prepares_another(
+    scene: Scene,
+):
+    """No order was planned, so a rerun before the cutoff may prepare a new batch."""
+    scene.control(start_fails=True)
+    failed = scene.approve(BATCH)
+    assert failed.status == 1
+    assert batch_state(scene) is BatchState.STOPPED
+    scene.control()
+
+    second = 'qt-paper-20261204-2'
+    assert scene.approve(second).status == 0
+
+    assert batch_state(scene, second) is BatchState.SENT
+    assert [line['ref'] for line in sent_orders(scene.sim)] == [f'{second}-1']
+
+
+def test_a_failed_data_check_writes_a_run_report_and_stores_nothing(scene: Scene):
+    """A failed download is never stored and never becomes a baseline."""
+    closes = rising(FRIDAY)
+    closes[FRIDAY] = closes[FRIDAY] * 2
+    scene.set_closes(closes)
+
+    ran = scene.run()
+
+    assert ran.status == 1
+    assert 'a data check failed' in ran.last_line
+    state = scene.folder / 'state'
+    assert list((state / 'snapshots').iterdir()) == []
+    (report,) = (state / 'reports').iterdir()
+    assert 'jump' in report.read_text(encoding='utf-8')
+    ledger = scene.ledger()
+    assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+    ledger.close()
+
+
+@pytest.mark.parametrize(('answer', 'status'), [('yes', 0), ('no', 1)])
+def test_a_new_dividend_step_without_yfinance_waits_for_the_owner(
+    scene: Scene, answer: str, status: int
+):
+    """The owner is asked before the snapshots are stored, and the answer is kept."""
+    closes = rising(FRIDAY)
+    adjusted = {
+        day: close
+        if day == FRIDAY
+        else (close * Decimal('0.99')).quantize(Decimal('0.000001'))
+        for day, close in closes.items()
+    }
+    scene.set_closes(closes, adjusted=adjusted, yahoo=False)
+
+    ran = scene.run(answers=f'{answer}\n{BATCH}\n')
+
+    assert ran.status == status
+    ledger = scene.ledger()
+    (confirmation,) = ledger.confirmations(ACCOUNT)
+    assert confirmation.confirmed is (answer == 'yes')
+    assert confirmation.day == FRIDAY
+    batches = ledger.batches_on(ACCOUNT, FRIDAY)
+    ledger.close()
+    if answer == 'yes':
+        assert 'Confirmed by the owner' in scene.report(BATCH)
+    else:
+        assert batches == []
+        assert list((scene.folder / 'state' / 'snapshots').iterdir()) == []
+
+
+def test_a_fill_session_ib_lists_as_closed_stops_the_batch(scene: Scene):
+    """The calendar check: no order is sent when IB disagrees about the fill session."""
+    state = scene.ib
+    hours = state.hours[SPY]
+    state.hours[SPY] = dataclasses.replace(
+        hours,
+        liquid_hours=hours.liquid_hours.replace(
+            '20261207:0930-20261207:1600', '20261207:CLOSED'
+        ),
+    )
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert 'IB lists 2026-12-07 as closed' in ran.last_line
+    assert batch_state(scene) is BatchState.STOPPED
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_second_run_stops_while_the_first_holds_the_run_lock(scene: Scene):
+    """One run per account at a time."""
+    waiting = scene.start_until_asked()
+
+    second = scene.run()
+    first = scene.answer(waiting, 'no\n')
+
+    assert second.status == 1
+    assert f"process {waiting.pid} holds the account's run lock" in second.last_line
+    assert first.last_line == f'rejected: batch {BATCH}'
+
+
+def test_a_manual_target_takes_any_session_and_is_marked(scene: Scene):
+    """The owner's target replaces the rule's and the batch says so (O7)."""
+    tuesday = date(2026, 12, 8)
+    scene.set_closes(rising(tuesday))
+    scene.set_clock(eastern(tuesday, '17:00'))
+    batch = 'qt-paper-20261208-1'
+
+    ran = scene.approve(batch, 'run', '--manual-target', f'{SPY}=3')
+
+    assert ran.status == 0
+    assert 'manual, set by the owner' in scene.report(batch)
+    ledger = scene.ledger()
+    assert ledger.batch(batch).manual
+    assert ledger.batch(batch).fill_session == tuesday + timedelta(days=1)
+    assert [target.strategy_id for target in ledger.targets(batch)] == ['manual']
+    ledger.close()
+    assert [line['quantity'] for line in sent_orders(scene.sim)] == [3]
+
+
+def test_a_manual_buy_above_its_cap_is_blocked_and_shown(scene: Scene):
+    """A blocked order is left out, listed with its reason, and not asked about."""
+    ran = scene.run('run', '--manual-target', f'{SPY}=10')
+
+    assert ran.status == 0
+    assert batch_state(scene) is BatchState.NO_ORDERS
+    assert 'not under the manual buy cap' in scene.report(BATCH)
+
+
+def test_settle_closes_what_is_finished_and_prepares_nothing(scene: Scene):
+    """The settle command does step a and stops there."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    scene.set_clock(eastern(NEXT_SATURDAY, '12:00'))
+    scene.set_closes(rising(NEXT_FRIDAY))
+
+    ran = scene.run('settle')
+
+    assert (ran.status, ran.last_line) == (0, 'settled: nothing is left open')
+    assert batch_state(scene) is BatchState.CLOSED
+    ledger = scene.ledger()
+    assert ledger.batches_on(ACCOUNT, NEXT_FRIDAY) == []
+    ledger.close()
+
+
+def test_wrong_usage_and_configuration_end_with_status_two(scene: Scene):
+    """Status 2 is for usage and configuration, before anything is touched."""
+    unknown = scene.run('run', '--manual-target', '999=1')
+    scene.config.write_text(scene.config.read_text() + '\n[extra]\nkey = 1\n')
+    extra = scene.run()
+
+    assert (unknown.status, extra.status) == (2, 2)
+    assert unknown.last_line.startswith('usage: instrument 999')
+    assert 'unknown keys: extra' in extra.last_line
