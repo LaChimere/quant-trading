@@ -4,16 +4,21 @@ import io
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from quant_trading.ledger.store import Ledger
+from quant_trading.run import kill_cli
 from quant_trading.run.cli import PortsFactory, PortsNotBuiltError, main
+from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from tests.e2e_tests.scenario import ACCOUNT, CONFIG, SPY, WINDOW
 from tests.e2e_tests.sim import FileClock, FileYahoo, ScenarioSubmitter
 from tests.simulation.broker import SimulatedBroker
+from tests.simulation.canceller import SimulatedCanceller
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -21,6 +26,7 @@ if TYPE_CHECKING:
     from quant_trading.run.config import Config
 
 ROOT = Path(__file__).resolve().parents[3]
+NOW = datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
 
 
 def program(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -94,12 +100,26 @@ class Screen:
     def __init__(self) -> None:
         """Start with nothing typed and nothing shown."""
         self.stdin, self.stdout = io.StringIO(), io.StringIO()
+        self.command: tuple[str, ...] = ('settle',)
+        self.opened: list[int] = []
+
+    def kill_ports(self, config: Config) -> KillPorts:
+        """Hand over a canceller that fails as soon as it is used."""
+
+        def open_canceller(client_id: int) -> SimulatedCanceller:
+            self.opened.append(client_id)
+            return SimulatedCanceller(
+                Path('/nonexistent/ib.json'), config.account, client_id=client_id
+            )
+
+        return KillPorts(open_canceller, lambda: NOW)
 
     def run(self, config: Path, ports: PortsFactory) -> int:
         """Run `settle` in this process and return its status."""
         return main(
-            ['settle', '--config', str(config)],
+            [*self.command, '--config', str(config)],
             ports,
+            self.kill_ports,
             stdin=self.stdin,
             stdout=self.stdout,
         )
@@ -195,3 +215,114 @@ def test_a_read_that_fails_under_the_lock_ends_with_one_line(config: Path):
     assert screen.shown.startswith('stopped: ')
     assert screen.shown.count('\n') == 1
     assert '/nonexistent' not in screen.shown
+
+
+def test_the_kill_switchs_commands_take_their_arguments(tmp_path: Path):
+    """`clear` needs a reason and `cancel` an order; `kill` needs neither."""
+    config = str(tmp_path / 'absent.toml')
+
+    no_reason = program('clear', '--config', config)
+    no_order = program('cancel', '--config', config)
+    kill = program('kill', '--config', config)
+
+    assert (no_reason.returncode, no_order.returncode, kill.returncode) == (2, 2, 2)
+    assert '--reason' in no_reason.stderr
+    assert '--order' in no_order.stderr
+    assert kill.stdout == (
+        'usage: the configuration file cannot be read: FileNotFoundError\n'
+    )
+
+
+def test_the_real_kill_ports_build_a_canceller_per_client_id(config: Path):
+    """The program's own canceller is ib_async's, on the configured Gateway."""
+    code = (
+        'import sys\n'
+        'import quant_trading.__main__ as program\n'
+        'from quant_trading.run.config import load_config\n'
+        'from pathlib import Path\n'
+        'ports = program._kill_ports(load_config(Path(sys.argv[1])))\n'
+        'canceller = ports.open_canceller(23)\n'
+        'print(type(canceller).__name__, ports.now().tzinfo)\n'
+        "print(sorted(name for name in sys.modules if 'nautilus' in name))\n"
+    )
+
+    ran = subprocess.run(  # noqa: S603 - this interpreter and a fixed script
+        [sys.executable, '-c', code, str(config)],
+        cwd=ROOT / 'src',
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert (ran.returncode, ran.stdout, ran.stderr) == (
+        0,
+        'IbCanceller UTC\n[]\n',
+        '',
+    )
+
+
+def test_the_waits_of_the_kill_switch_follow_the_acknowledgment_timeout(config: Path):
+    """Two lists are that far apart, and the tool gives up after four of them."""
+    from quant_trading.run.config import load_config
+
+    timing = kill_cli.timing(load_config(config))
+
+    assert (timing.quiet_seconds, timing.limit_seconds) == (10, 40)
+    assert (timing.term_seconds, timing.lock_seconds, timing.poll_seconds) == (5, 10, 1)
+
+
+def test_a_ledger_that_is_not_one_ends_the_kill_with_one_line(config: Path):
+    """Nothing is signalled or cancelled, and the file's path is not shown."""
+    ledger = config.parent / 'state' / 'ledger.sqlite'
+    ledger.parent.mkdir()
+    ledger.write_text('not a database')
+    screen = Screen()
+    screen.command = ('kill',)
+
+    assert screen.run(config, simulated) == 1
+
+    assert screen.shown.startswith('stopped: the ledger cannot be opened: ')
+    assert screen.shown.count('\n') == 1
+    assert str(config.parent) not in screen.shown
+    assert screen.opened == []
+
+
+def test_clear_reports_a_gateway_it_cannot_reach_and_keeps_the_flag(config: Path):
+    """The simulated IB's file is missing; the flag stays and one status ends it."""
+    path = config.parent / 'state' / 'ledger.sqlite'
+    path.parent.mkdir()
+    ledger = Ledger.create(path)
+    ledger.set_kill_switch(ACCOUNT, is_set=True, reason='drill', at=NOW)
+    ledger.close()
+    screen = Screen()
+    screen.command = ('clear', '--reason', 'checked')
+
+    assert screen.run(config, simulated) == 1
+
+    assert screen.shown.splitlines()[-1].startswith('stopped: ')
+    assert '/nonexistent' not in screen.shown
+    ledger = Ledger.open(path)
+    assert ledger.kill_switch_is_set(ACCOUNT) is True
+    ledger.close()
+
+
+def test_an_interrupted_kill_says_what_may_be_left(config: Path):
+    """Ctrl-C ends with one line that does not claim the orders are cancelled."""
+    path = config.parent / 'state' / 'ledger.sqlite'
+    path.parent.mkdir()
+    Ledger.create(path).close()
+    screen = Screen()
+    screen.command = ('kill',)
+
+    def interrupted(config: Config) -> KillPorts:
+        del config
+        raise KeyboardInterrupt
+
+    screen.kill_ports = interrupted
+
+    assert screen.run(config, simulated) == 1
+    assert screen.shown == (
+        'stopped: interrupted; the kill switch may be set and orders may still '
+        'be working\n'
+    )

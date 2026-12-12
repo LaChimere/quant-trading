@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import override
 
 from quant_trading.run.cli import main
+from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from tests.e2e_tests.sim import (
     CRASH_STATUS,
@@ -22,6 +23,7 @@ from tests.e2e_tests.sim import (
     read_control,
 )
 from tests.simulation.broker import SimulatedBroker, SimulatedIb
+from tests.simulation.canceller import SimulatedCanceller
 lazy from quant_trading.data.snapshots import Bar, Series
 lazy from quant_trading.run.config import Config
 
@@ -81,7 +83,15 @@ def run(argv: list[str]) -> int:
             FileClock(folder),
         )
 
-    return main(argv[1:], ports, stdin=sys.stdin, stdout=sys.stdout)
+    def kill_ports(config: Config) -> KillPorts:
+        return KillPorts(
+            open_canceller=lambda client_id: SimulatedCanceller(
+                folder / IB_STATE, config.account, client_id=client_id
+            ),
+            now=FileClock(folder).now,
+        )
+
+    return main(argv[1:], ports, kill_ports, stdin=sys.stdin, stdout=sys.stdout)
 
 
 if __name__ == '__main__':

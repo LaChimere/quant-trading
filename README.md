@@ -69,6 +69,22 @@ in folders that git ignores, such as `config/` and `reports/`; the run refuses a
 that git could commit. The keys of the file are listed in design section 4.7, and
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
 
+The kill switch has three commands with the same configuration file (design section
+4.4):
+
+```sh
+uv run --locked python -m quant_trading kill --config config/paper.toml --reason "why"
+uv run --locked python -m quant_trading cancel --config config/paper.toml --order <client order id>
+uv run --locked python -m quant_trading clear --config config/paper.toml --reason "why"
+```
+
+`kill` sets the account's flag, ends a run that is under way and cancels every order of
+the program that IB lists. It needs IB Gateway logged in. Its last line says whether it
+is confirmed that no program order is working; when it is not, cancel by hand as the
+design's manual fallback says. `cancel` takes back one order without setting the flag.
+`clear` clears the flag only when IB lists no program order and the ledger has none
+left to settle.
+
 ## Paper tests
 
 These are commands run against the **paper** account (design section 9.1). The owner

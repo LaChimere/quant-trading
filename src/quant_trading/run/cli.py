@@ -1,4 +1,6 @@
-"""The command line of the run: `run` and `settle` (design section 4.7).
+"""The command line: `run` and `settle` (design section 4.7), and the kill switch's.
+
+`kill`, `cancel` and `clear` are in `quant_trading.run.kill_cli` (section 4.4).
 
 `main` takes the function that builds the ports, so that
 `quant_trading.__main__` hands over the real ones and a test's own command
@@ -17,6 +19,7 @@ lazy from typing import TextIO
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
+from quant_trading.run import kill_cli
 from quant_trading.run.config import (
     ConfigError,
     check_paths_are_private,
@@ -30,6 +33,7 @@ from quant_trading.run.lock import (
 )
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
 lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
 
 RUN = 'run'
@@ -37,6 +41,17 @@ SETTLE = 'settle'
 USAGE = 2
 _OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
+
+
+_INTERRUPTED = {
+    RUN: 'stopped: interrupted; the next run settles what was left',
+    kill_cli.KILL: (
+        'stopped: interrupted; the kill switch may be set and orders may still '
+        'be working'
+    ),
+    kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
+    kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
+}
 
 
 class PortsNotBuiltError(RuntimeError):
@@ -103,6 +118,22 @@ def _parser() -> argparse.ArgumentParser:
                 type=_manual_target,
                 metavar='<contract id>=<shares>',
                 help="replace the rule's target with the owner's (O7)",
+            )
+    for name, summary in (
+        (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
+        (kill_cli.CANCEL, 'cancel one order of the program'),
+        (kill_cli.CLEAR, 'clear the kill switch when nothing of the program is open'),
+    ):
+        command = commands.add_parser(name, help=summary)
+        command.add_argument('--config', required=True, type=Path)
+        if name == kill_cli.CANCEL:
+            command.add_argument('--order', required=True, metavar='<client order id>')
+        else:
+            command.add_argument(
+                '--reason',
+                required=name == kill_cli.CLEAR,
+                default='',
+                help='kept in the ledger with the kill switch',
             )
     return parser
 
@@ -173,12 +204,20 @@ def _under_lock(
 
 
 def _command(
-    arguments: argparse.Namespace, build_ports: PortsFactory, console: StreamConsole
+    arguments: argparse.Namespace,
+    build_ports: PortsFactory,
+    build_kill_ports: KillPortsFactory,
+    console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
     try:
         config = load_config(arguments.config)
         check_paths_are_private(arguments.config, config)
+        if arguments.command in kill_cli.COMMANDS:
+            # These take the run lock themselves: `kill` ends the run that holds it.
+            return Ending(
+                *kill_cli.command(arguments, config, build_kill_ports, console)
+            )
         ports = build_ports(config, arguments.command)
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')
@@ -206,7 +245,12 @@ def _command(
 
 
 def main(
-    argv: Sequence[str], build_ports: PortsFactory, *, stdin: TextIO, stdout: TextIO
+    argv: Sequence[str],
+    build_ports: PortsFactory,
+    build_kill_ports: KillPortsFactory,
+    *,
+    stdin: TextIO,
+    stdout: TextIO,
 ) -> int:
     """Run one command and return its exit status.
 
@@ -220,9 +264,9 @@ def main(
     # The ledger, the reports and the snapshots hold cash and positions.
     os.umask(_OWNER_ONLY)
     try:
-        ending = _command(arguments, build_ports, console)
+        ending = _command(arguments, build_ports, build_kill_ports, console)
     except KeyboardInterrupt:
-        ending = Ending(1, 'stopped: interrupted; the next run settles what was left')
+        ending = Ending(1, _INTERRUPTED.get(arguments.command, _INTERRUPTED[RUN]))
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status
         ending = Ending(1, f'stopped: {type(error).__name__}')
     console.say(ending.line)

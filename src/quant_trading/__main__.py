@@ -9,8 +9,14 @@ import sys
 from datetime import UTC, datetime
 lazy from datetime import date
 
-from quant_trading.broker.ib import Connection, IbBroker, quiet_ib_logging
+from quant_trading.broker.ib import (
+    Connection,
+    IbBroker,
+    IbCanceller,
+    quiet_ib_logging,
+)
 from quant_trading.run.cli import RUN, PortsNotBuiltError, main
+from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
 lazy from quant_trading.data.checks import Yahoo
@@ -44,6 +50,28 @@ class _NoYahoo:
         return None
 
 
+def _connection(config: Config, client_id: int) -> Connection:
+    """Return the settings of a connection to the configured Gateway."""
+    gateway = config.gateway
+    quiet_ib_logging()
+    return Connection(
+        host=gateway.host,
+        port=gateway.port,
+        client_id=client_id,
+        account=config.account,
+        connect_seconds=float(gateway.connect_seconds),
+        request_seconds=float(gateway.request_seconds),
+    )
+
+
+def _kill_ports(config: Config) -> KillPorts:
+    """Build what the kill switch's commands work with (section 4.4)."""
+    return KillPorts(
+        open_canceller=lambda client_id: IbCanceller(_connection(config, client_id)),
+        now=_SystemClock().now,
+    )
+
+
 def _ports(config: Config, command: str) -> Ports:
     """Build the real ports, refusing a command whose ports do not exist yet."""
     if command == RUN:
@@ -52,16 +80,7 @@ def _ports(config: Config, command: str) -> Ports:
             'built yet; settle works'
         )
         raise PortsNotBuiltError(message)
-    gateway = config.gateway
-    quiet_ib_logging()
-    connection = Connection(
-        host=gateway.host,
-        port=gateway.port,
-        client_id=gateway.client_id,
-        account=config.account,
-        connect_seconds=float(gateway.connect_seconds),
-        request_seconds=float(gateway.request_seconds),
-    )
+    connection = _connection(config, config.gateway.client_id)
     clock = _SystemClock()
     submitter = _NodeOnDemand(config, connection, clock)
     return Ports(IbBroker(connection), submitter, _NoYahoo(), clock)
@@ -113,4 +132,6 @@ class _NodeOnDemand:
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:], _ports, stdin=sys.stdin, stdout=sys.stdout))
+    sys.exit(
+        main(sys.argv[1:], _ports, _kill_ports, stdin=sys.stdin, stdout=sys.stdout)
+    )
