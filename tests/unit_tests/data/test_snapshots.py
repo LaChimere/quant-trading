@@ -19,6 +19,7 @@ from quant_trading.data.snapshots import (
     Series,
     SnapshotError,
     closes,
+    frame,
     parse_name,
     read_snapshot,
     snapshots,
@@ -83,6 +84,15 @@ def test_a_snapshot_reads_back_exactly_as_written(tmp_path: Path):
     assert frame.rows() == [(b.day, b.open, b.high, b.low, b.close) for b in WEEK]
     assert str(frame.get_column('close').to_list()[-1]) == '513.000001'
     assert closes(frame) == [(b.day, b.close) for b in WEEK]
+
+
+def test_a_download_as_a_frame_is_what_reading_it_back_gives(tmp_path: Path):
+    """The run checks a download before storing it, on the frame it would read back."""
+    reference = write(tmp_path)
+
+    assert frame(WEEK).equals(read_snapshot(reference.path))
+    with pytest.raises(SnapshotError, match='at least one bar'):
+        frame([])
 
 
 def test_the_file_is_named_by_instrument_series_download_time_and_hash(tmp_path: Path):
