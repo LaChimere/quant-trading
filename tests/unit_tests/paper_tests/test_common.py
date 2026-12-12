@@ -43,7 +43,7 @@ def test_settings_come_from_the_environment_and_only_the_host_has_a_default():
     assert settings_from(ENV | {'QT_IB_HOST': 'gateway.test'}).host == 'gateway.test'
 
 
-@pytest.mark.parametrize('account', ['DU1234567', 'DUK000001'])
+@pytest.mark.parametrize('account', ['DU1234567', 'DUX000001'])
 def test_a_paper_id_may_have_one_letter_after_du(account: str):
     """IB issues paper ids of both forms."""
     assert settings_from(ENV | {'QT_IB_ACCOUNT': account}).account == account
@@ -69,10 +69,15 @@ def test_a_missing_setting_stops_the_command(missing: str):
         'I123',
         'DU123\n',
         'DU',
-        'DUK',
-        'DUk123',
-        'DUKK123',
-        'UK123456',
+        'DUX',
+        'DUx123',
+        'DUXX123',
+        'UX123456',
+        'DU1X23',
+        'DUX12x',
+        'DUX123\n',
+        'DUÉ123',
+        'DU１２３',
     ],
 )
 def test_an_account_id_that_does_not_look_like_a_paper_id_stops_the_command(
@@ -82,6 +87,7 @@ def test_an_account_id_that_does_not_look_like_a_paper_id_stops_the_command(
     with pytest.raises(PaperOnlyError) as refused:
         settings_from(ENV | {'QT_IB_ACCOUNT': account})
 
+    assert 'capital letter' in str(refused.value)
     assert account == 'DU' or account.strip() not in str(refused.value)
 
 
