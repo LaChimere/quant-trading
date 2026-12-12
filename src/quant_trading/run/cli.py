@@ -20,6 +20,7 @@ lazy from typing import TextIO
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
+from quant_trading.orders.states import OrderState
 from quant_trading.run import kill_cli
 from quant_trading.run.config import (
     ConfigError,
@@ -33,12 +34,14 @@ from quant_trading.run.lock import (
     lock_path,
 )
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
+from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
 
 RUN = 'run'
 SETTLE = 'settle'
+RESOLVE = 'resolve'
 USAGE = 2
 _OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
@@ -122,6 +125,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, summary in (
         (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
         (SETTLE, 'only settle what earlier runs left'),
+        (RESOLVE, 'record how an order ended that IB cannot settle'),
     ):
         command = commands.add_parser(name, help=summary)
         command.add_argument('--config', required=True, type=Path)
@@ -133,6 +137,8 @@ def _parser() -> argparse.ArgumentParser:
                 metavar='<contract id>=<shares>',
                 help="replace the rule's target with the owner's (O7)",
             )
+        if name == RESOLVE:
+            _resolve_arguments(command)
     for name, summary in (
         (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
         (kill_cli.CANCEL, 'cancel one order of the program'),
@@ -151,6 +157,35 @@ def _parser() -> argparse.ArgumentParser:
                 help='kept in the ledger with the kill switch',
             )
     return parser
+
+
+def _resolve_arguments(command: argparse.ArgumentParser) -> None:
+    """Add what the owner says of one order: its id, outcome, shares and evidence."""
+    command.add_argument('--order', required=True, metavar='<client order id>')
+    command.add_argument(
+        '--state', required=True, choices=[state.value for state in OUTCOMES]
+    )
+    command.add_argument(
+        '--filled',
+        required=True,
+        type=_shares,
+        metavar='<shares>',
+        help='all shares the order filled',
+    )
+    command.add_argument(
+        '--evidence',
+        required=True,
+        metavar='<text>',
+        help='where the owner saw it; it is stored with the order',
+    )
+
+
+def _shares(text: str) -> int:
+    """Read a whole number of shares."""
+    if not (text.isascii() and text.isdigit()) or int(text) > MAX_SHARES:
+        message = f'{text!r} is not a whole number of shares'
+        raise argparse.ArgumentTypeError(message)
+    return int(text)
 
 
 def _manual(pairs: list[tuple[int, int]] | None) -> dict[int, int] | None:
@@ -209,6 +244,16 @@ def _under_lock(
         context = Context(config, ports, ledger, lock, console)
         if arguments.command == SETTLE:
             return settle_only(context)
+        if arguments.command == RESOLVE:
+            return resolve(
+                context,
+                Resolution(
+                    arguments.order,
+                    OrderState(arguments.state),
+                    arguments.filled,
+                    arguments.evidence,
+                ),
+            )
         return rebalance(context, _manual(arguments.manual_target))
     except ConfigError as error:
         return Ending(USAGE, f'usage: {error}')

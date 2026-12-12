@@ -170,7 +170,7 @@ class _Prepared:
     manual: bool
 
 
-def _say_settled(console: Console, settled: Settled) -> None:
+def say_settled(console: Console, settled: Settled) -> None:
     """Show what step a did, one line per fact."""
     for batch in settled.stopped_batches:
         console.say(f'stopped batch {batch}: its run ended before sending')
@@ -184,7 +184,7 @@ def _say_settled(console: Console, settled: Settled) -> None:
         console.say(f'open difference: {line}')
 
 
-def _settled_ending(settled: Settled) -> Ending | None:
+def settled_ending(settled: Settled) -> Ending | None:
     """Return how a run ends on what step a left, or None when the account is free."""
     if settled.needs_owner:
         return Ending(1, 'stopped: an order needs an owner resolution')
@@ -207,8 +207,8 @@ def settle_only(context: Context) -> Ending:
         )
     finally:
         context.ports.broker.disconnect()
-    _say_settled(context.console, settled)
-    return _settled_ending(settled) or Ending(0, 'settled: nothing is left open')
+    say_settled(context.console, settled)
+    return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 
 
 def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Ending:
@@ -742,8 +742,8 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     """Run steps a to g over an open connection."""
     ledger = context.ledger
     settled = settle(ledger, context.account, context.ports.broker, context.now())
-    _say_settled(context.console, settled)
-    ending = _settled_ending(settled)
+    say_settled(context.console, settled)
+    ending = settled_ending(settled)
     if ending is not None:
         return ending
     if ledger.kill_switch_is_set(context.account):
