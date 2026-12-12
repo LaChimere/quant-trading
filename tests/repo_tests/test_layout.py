@@ -120,6 +120,7 @@ JOINING_MODULES = frozenset(
         'run/rebalance.py',
         'run/resolve.py',
         'run/settle.py',
+        'run/status.py',
     }
 )
 """The run command's modules, which join the packages and so may use the ledger."""

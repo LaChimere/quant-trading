@@ -22,6 +22,7 @@ from quant_trading.ledger.store import (
     Confirmation,
     IbIds,
     Ledger,
+    LedgerBusyError,
     LedgerError,
     NewBatch,
     NewOrder,
@@ -1705,3 +1706,67 @@ def test_two_processes_cannot_both_send_a_batch_on_one_account(tmp_path: Path):
     assert len(ledger.batches(ACCOUNT, BatchState.SENT)) == 1
     assert len(ledger.unfinished_orders(ACCOUNT)) == 1
     ledger.close()
+
+
+def test_a_ledger_opened_read_only_reads_and_refuses_every_write(tmp_path: Path):
+    """The `status` command reads this way; SQLite itself refuses a change."""
+    path = tmp_path / 'ledger.sqlite'
+    writable = Ledger.create(path)
+    writable.create_batch(new_batch(), at=NOW)
+    writable.close()
+
+    reader = Ledger.open_read_only(path)
+    try:
+        with reader.snapshot():
+            assert reader.batch('b1').state is BatchState.PREPARED
+            assert not reader.blocks(ACCOUNT)
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            reader.open_difference(ACCOUNT, 'invented', at=NOW)
+    finally:
+        reader.close()
+
+
+def test_a_missing_or_foreign_file_is_refused_read_only_too(tmp_path: Path):
+    """As `open` refuses them, and no file is made."""
+    missing = tmp_path / 'ledger.sqlite'
+    foreign = tmp_path / 'other.sqlite'
+    sqlite3.connect(foreign).close()
+
+    for path in (missing, foreign):
+        with pytest.raises(LedgerError):
+            Ledger.open_read_only(path)
+
+    assert not missing.exists()
+
+
+def test_a_ledger_held_by_a_writer_is_busy_to_a_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Busy is not broken: the reader says which of the two it met."""
+    path = tmp_path / 'ledger.sqlite'
+    Ledger.create(path).close()
+    monkeypatch.setattr(ledger_module, 'BUSY_SECONDS', 0.1)
+    writer = sqlite3.connect(path, isolation_level=None)
+    try:
+        writer.execute('BEGIN EXCLUSIVE')
+        with pytest.raises(LedgerBusyError):
+            Ledger.open_read_only(path)
+    finally:
+        writer.close()
+
+
+def test_what_blocks_an_account_is_counted_in_one_place(ledger: Ledger):
+    """An unfinished order, an open difference and the kill switch, each by itself."""
+    assert not ledger.blocks(ACCOUNT)
+    ledger.open_difference(ACCOUNT, 'invented', at=NOW)
+
+    blocks = ledger.blocks(ACCOUNT)
+
+    assert (blocks.unfinished_orders, blocks.open_differences, blocks.kill_switch) == (
+        0,
+        1,
+        False,
+    )
+    assert blocks
+    assert ledger.account_is_blocked(ACCOUNT)
+    assert not ledger.blocks(OTHER_ACCOUNT)

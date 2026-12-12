@@ -146,7 +146,19 @@ class _NodeOnDemand:
             self._built.stop()
 
 
+def _leave(status: int) -> None:
+    """End the process with the command's status, also when nobody reads its lines.
+
+    A reader that has gone, as in `... | head -1`, would otherwise make the
+    interpreter's last flush fail and end the process with a status of its
+    own. What is left unwritten is dropped instead.
+    """
+    try:
+        sys.stdout.flush()
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    sys.exit(status)
+
+
 if __name__ == '__main__':
-    sys.exit(
-        main(sys.argv[1:], _ports, _kill_ports, stdin=sys.stdin, stdout=sys.stdout)
-    )
+    _leave(main(sys.argv[1:], _ports, _kill_ports, stdin=sys.stdin, stdout=sys.stdout))

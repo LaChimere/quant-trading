@@ -755,8 +755,14 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     ending = settled_ending(settled)
     if ending is not None:
         return ending
-    if ledger.kill_switch_is_set(context.account):
+    blocks = ledger.blocks(context.account)
+    if blocks.kill_switch:
         return Ending(1, 'stopped: the kill switch is set')
+    if blocks:
+        # Step a found the account clean; the ledger is asked all the same.
+        return Ending(
+            1, 'stopped: the ledger holds an unfinished order or an open difference'
+        )
     window = _find_rebalance(context, manual=manual is not None)
     if isinstance(window, Ending):
         return window
