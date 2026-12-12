@@ -25,7 +25,12 @@ _CONNECT_SECONDS = 10
 
 def load_settings() -> Settings:
     """Read the settings from the environment, with a git-ignored `.env` beneath it."""
-    return settings_from({**read_dotenv(ROOT / '.env'), **os.environ})
+    try:
+        kept = read_dotenv(ROOT / '.env')
+    except (OSError, UnicodeDecodeError) as error:
+        message = f'the .env file cannot be read ({type(error).__name__})'
+        raise PaperOnlyError(message) from None
+    return settings_from({**kept, **os.environ})
 
 
 def confirm(
