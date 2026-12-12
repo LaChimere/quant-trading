@@ -35,7 +35,7 @@ src/quant_trading/
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
-├── paper_tests/        # commands the owner runs against the paper account
+├── paper_tests/        # commands run against the paper account
 └── repo_tests/         # checks of the repository itself
 ```
 
@@ -50,9 +50,10 @@ GitHub Actions runs the gate and the tests on every pull request
 
 ## Paper tests
 
-These are commands the owner runs with IB Gateway logged in to the **paper** account
-(design section 9.1). pytest and CI never run them, and none of the three below sends
-an order. Before running them:
+These are commands run against the **paper** account (design section 9.1). The owner
+logs IB Gateway in; the owner or the agent then runs them, and the steps below are
+written for whoever does. pytest and CI never run them, and none of the three below
+sends an order. Before running them:
 
 1. In IB Gateway's API settings, turn on **Read-Only API**. That setting, not these
    commands, is what refuses an order.
@@ -80,8 +81,9 @@ uv run --locked python -m tests.paper_tests.hours show
 
 Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
 The facts hold no account id, order or amount. A command that cannot go on prints one
-line starting with `stopped:` and nothing else. Tell the agent what was printed in
-words, including a `stopped:` line; do not share the files, tracebacks or screenshots.
+line starting with `stopped:` and nothing else. If the owner ran it: tell the agent what
+was printed in words, including a `stopped:` line; do not share the files, tracebacks
+or screenshots.
 Run `history daily` again on a later day and once more after SPY's next ex-dividend
 date: how the answers change is what matters most.
 
@@ -90,7 +92,9 @@ date: how the answers change is what matters most.
 `moo` sends **one share of SPY** to the paper account as a market-on-open order and
 checks whether it survives a disconnect. Turn the Gateway's Read-Only API setting
 **off** for `place`, `cancel` and `sell`. Each asks for a yes before anything is sent,
-showing the last four characters of the account id, and only at a terminal.
+showing the last four characters of the account id, and only at a terminal. The agent
+answers through a pseudo-terminal, and only a question that is word for word the
+expected one (design section 9.1).
 
 1. After the close, or on a weekend:
 
@@ -109,7 +113,7 @@ uv run --locked python -m tests.paper_tests.moo check
 ```
 
    If `check` stops because the Gateway did not answer, turn Read-Only API off and
-   run it again; tell me that this happened.
+   run it again; note that this happened.
 
 3. Either take the order back before the open:
 

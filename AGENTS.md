@@ -37,8 +37,15 @@ test and verify without asking again. These stay with the owner:
 - Departing from a design decision, and any choice between approaches that differ
   in behavior, scope, cost, data safety or long-term maintenance. Present the
   options with their trade-offs in a table, and recommend only when asked.
-- The brokerage. Do not log in or place orders. The owner runs anything that
-  needs the brokerage login, including the tests in design section 9.
+- The live brokerage account. Do not place, change or cancel an order in it; the
+  owner runs anything that touches it. The owner also does every login, paper
+  included: never enter the brokerage password or a second factor, and never
+  start a login. Once the owner has logged IB Gateway in to the paper account,
+  the agent runs the paper commands of design section 9.1 itself, order stages
+  included (owner, 2026-12-12). It answers an order stage's question with yes
+  only when the question is the expected one for the paper account, stops if
+  anything suggests the Gateway is logged in to a live account, and does not
+  change `QT_IB_PORT` or `QT_IB_ACCOUNT` without the owner.
 - Accounts, keys, purchases, paid data and heavy installs. List what is needed
   and what it costs first. Secrets reach the code only through environment
   variables or a git-ignored `.env`.
@@ -68,8 +75,8 @@ local worktree.
 - Agent instructions live in this file. Do not add `CLAUDE.md`.
 - Research notes, experiment scripts and raw data stay out of the repository.
   Tests that need the owner's paper login are not experiments: they are kept and
-  rerun, and live in `tests/paper_tests/`. They are commands that
-  the owner runs (design section 9.1), are never collected by pytest or run in CI, carry no account information, read account ids and keys only
+  rerun, and live in `tests/paper_tests/`. They are commands
+  (design section 9.1) that are run against the paper account, are never collected by pytest or run in CI, carry no account information, read account ids and keys only
   from environment variables or git-ignored local configuration, and write their
   output to a git-ignored directory.
 - Source code is grouped into packages under `src/quant_trading/` by what it is
