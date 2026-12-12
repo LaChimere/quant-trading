@@ -9,7 +9,11 @@ longer takes back. All values are invented.
 from dataclasses import replace
 lazy from pathlib import Path
 
-from quant_trading.broker.port import BrokerError, ListedOrder
+from quant_trading.broker.port import (
+    MAX_CANCELS_PER_CONNECTION,
+    BrokerError,
+    ListedOrder,
+)
 from tests.simulation.broker import CANCEL, CONNECT, LIST_ORDERS, load, save
 lazy from tests.simulation.broker import SimulatedIb
 
@@ -31,8 +35,8 @@ class SimulatedCanceller:
         self._account = account
         self._client_id = client_id
         self._connected = False
-        self._listed: set[tuple[str, int, int]] = set()
-        self._cancelled = False
+        self._listed: list[ListedOrder] = []
+        self._cancels = 0
 
     def _state(self, call: str) -> SimulatedIb:
         """Load the state for one call, failing as the real canceller fails."""
@@ -65,23 +69,20 @@ class SimulatedCanceller:
     def disconnect(self) -> None:
         """Close the connection; does nothing when there is none."""
         self._connected = False
-        self._listed = set()
-        self._cancelled = False
+        self._listed = []
+        self._cancels = 0
 
     def listed_orders(self) -> list[ListedOrder]:
         """Return every open order of the state file, of every client."""
-        if self._cancelled:
+        if self._cancels:
             message = (
                 'a cancel was sent on this connection; the open orders can '
                 'be read again only on a new one'
             )
             raise BrokerError(message)
-        self._listed = set()
+        self._listed = []
         orders = self._state(LIST_ORDERS).open_orders
-        self._listed = {
-            (order.order_ref, order.client_id, order.order_id) for order in orders
-        }
-        return [
+        self._listed = [
             ListedOrder(
                 order.order_ref,
                 order.perm_id or None,
@@ -91,6 +92,7 @@ class SimulatedCanceller:
             )
             for order in orders
         ]
+        return list(self._listed)
 
     def cancel(self, order: ListedOrder) -> None:
         """Take a cancel for one order of the last list, as the script says."""
@@ -101,14 +103,21 @@ class SimulatedCanceller:
                 'placed with, by its order id'
             )
             raise BrokerError(message)
-        if (order.order_ref, order.client_id, order.order_id) not in self._listed:
+        # The whole record must be the listed one, as with the real canceller.
+        if order not in self._listed:
             message = 'the order to cancel was not in the last list of open orders'
+            raise BrokerError(message)
+        if self._cancels >= MAX_CANCELS_PER_CONNECTION:
+            message = (
+                f'{MAX_CANCELS_PER_CONNECTION} cancels were sent on this '
+                'connection; the rest need a new one'
+            )
             raise BrokerError(message)
         answer = state.cancellations.get(order.order_ref, TAKE_BACK)
         if answer not in ANSWERS:
             message = f'{answer!r} is not an answer of the simulated canceller'
             raise ValueError(message)
-        self._cancelled = True
+        self._cancels += 1
         state.cancels_received.append(order.order_ref)
         for held in list(state.open_orders):
             if (held.order_ref, held.client_id, held.order_id) != (

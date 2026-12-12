@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, override
 import pytest
 
 from quant_trading.broker.port import (
+    MAX_CANCELS_PER_CONNECTION,
     AccountSummary,
     BrokerError,
     BrokerOrder,
@@ -543,8 +545,12 @@ def test_a_cancel_the_ledger_cannot_record_is_sent_all_the_same(world: World):
     assert report.cancels_sent == (f'{BATCH}-1', f'{BATCH}-2')
     assert world.open_refs() == []
     assert world.cancel_requested() == []
-    # The looks after the first had nothing to record, so no problem is left.
-    assert report.confirmed is True
+    # What the ledger does not hold is not confirmed, whatever later looks show.
+    assert report.confirmed is False
+    assert report.problem == (
+        f'the ledger record of the cancel of {BATCH}-1: OSError; '
+        f'the ledger record of the cancel of {BATCH}-2: OSError'
+    )
 
 
 def test_an_order_that_fills_while_its_cancel_is_on_the_way_is_simply_gone(
@@ -918,3 +924,133 @@ def test_naming_an_order_that_is_final_cancels_nothing_unless_ib_lists_it(world:
     )
     assert world.cancel_requested() == []
     assert world.open_refs() == []
+
+
+@dataclass(frozen=True)
+class Held:
+    """An order as a made-up ledger holds it."""
+
+    client_order_id: str
+    batch_id: str = BATCH
+    state: OrderState | None = OrderState.SUBMITTED
+
+
+class Recording:
+    """A made-up ledger that holds many orders and notes what is recorded."""
+
+    def __init__(self, orders: int) -> None:
+        """Hold that many submitted orders of the batch."""
+        self.held = [Held(f'{BATCH}-{n}') for n in range(1, orders + 1)]
+        self.recorded: list[str] = []
+
+    def set_kill_switch(
+        self, account: str, *, is_set: bool, reason: str, at: datetime
+    ) -> None:
+        """Take the flag and keep nothing of it."""
+
+    def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
+        """Return the held orders, whatever the account."""
+        del account
+        return self.held
+
+    def record_cancel_request(self, client_order_id: str, *, at: datetime) -> None:
+        """Note the order a cancel was recorded for."""
+        del at
+        self.recorded.append(client_order_id)
+
+
+def test_a_cancel_is_recorded_only_when_this_connection_can_send_it(world: World):
+    """The orders past a connection's cap wait, unrecorded, for the next look."""
+    count = MAX_CANCELS_PER_CONNECTION + 5
+    world.ib(*(listed(n) for n in range(1, count + 1)))
+    ledger = Recording(count)
+    at_once = kill.Timing(
+        term_seconds=5, lock_seconds=0.2, quiet_seconds=5, limit_seconds=0,
+        poll_seconds=1,
+    )  # fmt: skip
+
+    first = kill.cancel_orders(ACCOUNT, CLIENT, ledger, at_once, world.tools)
+
+    assert len(first.cancels_sent) == MAX_CANCELS_PER_CONNECTION
+    assert ledger.recorded == list(first.cancels_sent)
+    assert first.problem == ''
+    assert len(world.open_refs()) == 5
+
+    second = kill.cancel_orders(ACCOUNT, CLIENT, ledger, TIMING, world.tools)
+
+    assert len(ledger.recorded) == count
+    assert world.open_refs() == []
+    assert second.quiet is True
+
+
+def test_the_cancelling_goes_on_until_the_time_limit_however_many_looks(world: World):
+    """No count of looks ends it early; the limit does."""
+    world.batch(1)
+    world.ib(listed(1), **{f'{BATCH}-1': TOO_LATE})
+    fine = kill.Timing(
+        term_seconds=5, lock_seconds=0.2, quiet_seconds=5, limit_seconds=30,
+        poll_seconds=0.01,
+    )  # fmt: skip
+
+    report = kill.cancel_orders(ACCOUNT, CLIENT, world.ledger, fine, world.tools)
+
+    assert world.clock.at >= 30
+    assert len(world.connections) > 1000
+    assert report.still_listed == (f'{BATCH}-1',)
+
+
+def test_the_last_wait_is_cut_to_the_time_that_is_left(world: World):
+    """A long poll does not carry the tool past its limit."""
+    world.batch(1)
+    world.ib(listed(1), **{f'{BATCH}-1': TOO_LATE})
+    slow = kill.Timing(
+        term_seconds=5, lock_seconds=0.2, quiet_seconds=5, limit_seconds=30,
+        poll_seconds=29,
+    )  # fmt: skip
+
+    kill.cancel_orders(ACCOUNT, CLIENT, world.ledger, slow, world.tools)
+
+    assert world.clock.at == 30
+
+
+def test_a_disconnect_that_fails_does_not_end_the_kill(world: World):
+    """It is noted, and the look after it goes on as usual."""
+    world.batch(1)
+    world.ib(listed(1))
+    failed: list[int] = []
+
+    class Clinging(SimulatedCanceller):
+        @override
+        def disconnect(self) -> None:
+            super().disconnect()
+            if not failed:
+                failed.append(1)
+                message = 'the socket was already gone'
+                raise RuntimeError(message)
+
+    def open_canceller(client_id: int) -> Canceller:
+        return Clinging(world.state_path, ACCOUNT, client_id=client_id)
+
+    report = kill.cancel_orders(
+        ACCOUNT, CLIENT, world.ledger, TIMING, world.tools_with(open_canceller)
+    )
+
+    assert failed == [1]
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert report.confirmed is True
+
+
+def test_the_flag_stays_when_no_canceller_can_be_opened(world: World):
+    """An error from the socket is reported, not raised, and the list is not known."""
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='drill', at=NOW)
+
+    def open_canceller(client_id: int) -> Canceller:
+        raise ConnectionRefusedError(client_id)
+
+    report = kill.clear(
+        ACCOUNT, CLIENT, 'checked', world.ledger, world.lock_path, TIMING,
+        world.tools_with(open_canceller),
+    )  # fmt: skip
+
+    assert report == kill.ClearReport(False, None, (), 'ConnectionRefusedError')  # noqa: FBT003
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True

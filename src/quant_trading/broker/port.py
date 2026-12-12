@@ -141,6 +141,13 @@ class ListedOrder:
     """IB's own word, or an empty text when IB sent none."""
 
 
+MAX_CANCELS_PER_CONNECTION = 20
+"""How many cancels one connection sends; the rest need a new connection.
+
+ib_async queues what exceeds its pacing, and a disconnect drops the queue
+unseen, so a connection must stay well below it."""
+
+
 class Canceller(Protocol):
     """Cancel open orders of one account, under one client id (design section 4.4).
 

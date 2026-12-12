@@ -20,7 +20,7 @@ lazy from collections.abc import Callable, Sequence
 lazy from datetime import datetime
 lazy from pathlib import Path
 
-from quant_trading.broker.port import BrokerError
+from quant_trading.broker.port import MAX_CANCELS_PER_CONNECTION, BrokerError
 from quant_trading.orders.states import UNFINISHED_ORDER_STATES, OrderState
 from quant_trading.run.lock import (
     MAX_WAIT_SECONDS,
@@ -30,7 +30,6 @@ from quant_trading.run.lock import (
 )
 lazy from quant_trading.broker.port import Canceller, ListedOrder
 
-MAX_ROUNDS = 1000
 _UNSETTLED = frozenset({OrderState.PLANNED, OrderState.SUBMIT_UNKNOWN})
 _NO_LOCK = 'the run lock is held by a process that could not be ended'
 NO_REASON = 'no reason given'
@@ -217,6 +216,8 @@ class _Cancelling:
         self.sent: list[str] = []
         self.problems: list[str] = []
         """What failed during the last look."""
+        self.unrecorded: list[str] = []
+        """Cancels the ledger could not record; kept over every look."""
         self._asked: set[tuple[str, int | None, int | None]] = set()
 
     def _wanted(self) -> Callable[[str], bool]:
@@ -262,16 +263,22 @@ class _Cancelling:
         except (BrokerError, OSError) as error:
             self._problem(f'client id {client_id}', error)
             return None
+        orders: list[ListedOrder] | None = None
         try:
             orders = [o for o in canceller.listed_orders() if wanted(o.order_ref)]
+            # A connection sends only so many cancels; the orders beyond are
+            # neither recorded nor sent now and wait for the next look.
+            left = MAX_CANCELS_PER_CONNECTION
             for order in orders:
-                if order.client_id == client_id:
-                    self._cancel(canceller, order)
+                if left and order.client_id == client_id:
+                    left -= self._cancel(canceller, order)
         except (BrokerError, OSError) as error:
             self._problem(f'client id {client_id}', error)
-            return None
-        finally:
+            orders = None
+        try:
             canceller.disconnect()
+        except Exception as error:  # noqa: BLE001 - a failed goodbye must not end the kill
+            self._problem(f'the disconnect of client id {client_id}', error)
         return orders
 
     def _problem(self, where: str, error: Exception) -> None:
@@ -279,15 +286,15 @@ class _Cancelling:
         text = str(error) if isinstance(error, BrokerError) else type(error).__name__
         self.problems.append(f'{where}: {text}')
 
-    def _cancel(self, canceller: Canceller, order: ListedOrder) -> None:
-        """Record a cancel in the ledger, then send it.
+    def _cancel(self, canceller: Canceller, order: ListedOrder) -> int:
+        """Record a cancel in the ledger, then send it; return how many were tried.
 
         An order is asked for once; a cancel that could not be sent is tried
         again at the next look.
         """
         key = (order.order_ref, order.client_id, order.order_id)
         if key in self._asked or order.order_id is None:
-            return
+            return 0
         try:
             states = {
                 held.client_order_id: held.state
@@ -300,16 +307,20 @@ class _Cancelling:
                     order.order_ref, at=self._tools.now()
                 )
         except Exception as error:  # noqa: BLE001 - the cancel matters more than its record
-            self._problem(
-                f'the ledger record of the cancel of {order.order_ref}', error
+            note = (
+                f'the ledger record of the cancel of {order.order_ref}: '
+                f'{type(error).__name__}'
             )
+            if note not in self.unrecorded:
+                self.unrecorded.append(note)
         try:
             canceller.cancel(order)
         except BrokerError as error:
             self._problem(f'the cancel of {order.order_ref}', error)
-            return
+            return 1
         self._asked.add(key)
         self.sent.append(order.order_ref)
+        return 1
 
 
 def cancel_orders(
@@ -333,7 +344,7 @@ def cancel_orders(
     quiet_since: float | None = None
     listed: list[ListedOrder] | None = None
     quiet = False
-    for _ in range(MAX_ROUNDS):
+    while True:
         listed = cancelling.look()
         moment = tools.monotonic()
         if listed or listed is None or cancelling.problems:
@@ -343,9 +354,10 @@ def cancel_orders(
         elif moment - quiet_since >= timing.quiet_seconds:
             quiet = True
             break
-        if moment - started >= timing.limit_seconds:
+        left = timing.limit_seconds - (moment - started)
+        if left <= 0:
             break
-        tools.sleep(timing.poll_seconds)
+        tools.sleep(min(timing.poll_seconds, left))
     unsettled = tuple(
         order.client_order_id
         for order in ledger.account_orders(account)
@@ -358,7 +370,7 @@ def cancel_orders(
         ),
         unsettled=unsettled,
         quiet=quiet,
-        problem='; '.join(cancelling.problems),
+        problem='; '.join([*cancelling.unrecorded, *cancelling.problems]),
     )
 
 
@@ -425,7 +437,8 @@ class ClearReport:
     """Whether the kill switch was cleared, and what stood in the way."""
 
     cleared: bool
-    still_listed: tuple[str, ...]
+    still_listed: tuple[str, ...] | None
+    """The program orders IB listed, or None when IB could not be asked."""
     unsettled: tuple[str, ...]
     problem: str
 
@@ -451,10 +464,10 @@ def clear(
         unsettled = tuple(
             order.client_order_id for order in orders if order.state in _UNSETTLED
         )
-        canceller = tools.open_canceller(client_id)
-        listed: tuple[str, ...] = ()
+        listed: tuple[str, ...] | None = None
         problem = ''
         try:
+            canceller = tools.open_canceller(client_id)
             canceller.connect()
             try:
                 listed = tuple(
@@ -465,10 +478,12 @@ def clear(
             finally:
                 canceller.disconnect()
         except BrokerError as error:
+            listed = None
             problem = str(error)
         except OSError as error:
+            listed = None
             problem = type(error).__name__
-        cleared = not (listed or unsettled or problem)
+        cleared = listed == () and not unsettled
         if cleared:
             ledger.set_kill_switch(
                 account, is_set=False, reason=reason or NO_REASON, at=tools.now()

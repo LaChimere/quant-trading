@@ -8,6 +8,7 @@ import pytest
 
 from quant_trading.broker.ib import IbCanceller
 from quant_trading.broker.port import (
+    MAX_CANCELS_PER_CONNECTION,
     AccountSummary,
     BrokerError,
     BrokerOrder,
@@ -243,3 +244,37 @@ def test_after_a_cancel_the_list_is_read_only_on_a_new_connection(tmp_path: Path
     canceller.disconnect()
     canceller.connect()
     assert len(canceller.listed_orders()) == 2
+
+
+def test_a_cancel_must_name_the_whole_listed_record(tmp_path: Path):
+    """As with the real canceller, an order id alone is not enough."""
+    path = tmp_path / 'ib.json'
+    canceller = connected(path)
+    canceller.listed_orders()
+
+    with pytest.raises(BrokerError, match='not in the last list'):
+        canceller.cancel(ListedOrder('qt-sim-1-1', 900009, 12, 17, 'Submitted'))
+
+    assert load(path).cancels_received == []
+
+
+def test_one_connection_takes_only_so_many_cancels(tmp_path: Path):
+    """The cap is the port's, so the simulated canceller holds it too."""
+    path = tmp_path / 'ib.json'
+    count = MAX_CANCELS_PER_CONNECTION + 1
+    orders = [
+        BrokerOrder(f'qt-sim-1-{n}', 900000 + n, n, 17, SPY, Side.BUY, 1,
+                    'MKT', 'OPG', 'Submitted', 0)
+        for n in range(1, count + 1)
+    ]  # fmt: skip
+    save(SimulatedIb([ACCOUNT], SUMMARY, open_orders=orders), path)
+    canceller = SimulatedCanceller(path, ACCOUNT, client_id=17)
+    canceller.connect()
+    listed = canceller.listed_orders()
+
+    for order in listed[:-1]:
+        canceller.cancel(order)
+    with pytest.raises(BrokerError, match='the rest need a new one'):
+        canceller.cancel(listed[-1])
+
+    assert len(load(path).cancels_received) == MAX_CANCELS_PER_CONNECTION

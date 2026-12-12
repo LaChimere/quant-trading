@@ -32,6 +32,7 @@ lazy from ib_async import (
 
 from quant_trading.broker.hours import HoursError, parse_hours
 from quant_trading.broker.port import (
+    MAX_CANCELS_PER_CONNECTION,
     AccountFigure,
     AccountSummary,
     BrokerError,
@@ -486,16 +487,6 @@ class IbBroker:
     def trading_hours(self, contract_id: int) -> TradingHours:
         """Ask IB for an instrument's contract details and read its hours."""
         return hours_from(self._details(contract_id)[1])
-
-
-MAX_CANCELS_PER_CONNECTION = 20
-"""How many cancels one connection sends.
-
-ib_async sends at most 45 messages a second and queues the rest; a
-disconnect drops what is still queued, without a word. Staying well below
-that leaves nothing in the queue. The orders beyond it are cancelled over
-the next connection.
-"""
 
 
 class IbCanceller:
