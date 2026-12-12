@@ -26,6 +26,7 @@ Layout:
 
 ```text
 src/quant_trading/
+├── broker/      # what the program reads from IB, through ib_async
 ├── common/      # checks and bounds shared by the other packages
 ├── data/        # snapshots of the price series
 ├── strategy/    # signals and target positions
@@ -36,6 +37,7 @@ tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
 ├── paper_tests/        # commands run against the paper account
+├── simulation/         # simulated stand-ins for IB, used by the tests
 └── repo_tests/         # checks of the repository itself
 ```
 
@@ -52,7 +54,7 @@ GitHub Actions runs the gate and the tests on every pull request
 
 These are commands run against the **paper** account (design section 9.1). The owner
 logs IB Gateway in; the owner or the agent then runs them, and the steps below are
-written for whoever does. pytest and CI never run them, and none of the three below
+written for whoever does. pytest and CI never run them, and none of the four below
 sends an order. Before running them:
 
 1. In IB Gateway's API settings, turn on **Read-Only API**. That setting, not these
@@ -78,6 +80,13 @@ uv run --locked python -m tests.paper_tests.history daily
 ```bash
 uv run --locked python -m tests.paper_tests.hours show
 ```
+
+```bash
+uv run --locked python -m tests.paper_tests.reads all
+```
+
+`reads all` runs every read the program itself will use (design section 4.8) and names
+the ones that failed in `failed_reads`.
 
 Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
 The facts hold no account id, order or amount. A command that cannot go on prints one

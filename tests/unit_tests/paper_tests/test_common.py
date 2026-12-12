@@ -551,7 +551,9 @@ def test_the_history_command_asks_for_both_series_and_reports_them(
         '2026-12-11',
         1,
     )
-    assert '600' not in written.read_text()
+    # The time of the run is left out: at 16:00 UTC it holds the digits of the price.
+    facts = {name: fact for name, fact in report.items() if name != 'at'}
+    assert '600' not in json.dumps(facts)
     assert json.loads(capsys.readouterr().out) == report
 
 
