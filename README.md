@@ -113,7 +113,7 @@ uv run --locked python -m tests.paper_tests.moo check
 ```
 
    If `check` stops because the Gateway did not answer, turn Read-Only API off and
-   run it again; tell me that this happened.
+   run it again; note that this happened.
 
 3. Either take the order back before the open:
 
