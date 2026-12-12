@@ -38,8 +38,8 @@ class AccountFigure(StrEnum):
 class AccountSummary:
     """The account's figures in its base currency, as IB reports them now.
 
-    Which figure the run takes as the net value and which as the cash is the
-    run's choice (design section 4.7, open).
+    The net value is IB's `NetLiquidation` and the cash its `TotalCashValue`
+    (design section 4.8). `SettledCash` is read for the report only.
     """
 
     account_type: str | None
@@ -49,6 +49,16 @@ class AccountSummary:
     net_liquidation: Decimal
     total_cash: Decimal
     settled_cash: Decimal
+
+    @property
+    def net_value(self) -> Decimal:
+        """Return the account's net value, which sizes the capital (section 4.2)."""
+        return self.net_liquidation
+
+    @property
+    def cash(self) -> Decimal:
+        """Return the cash the pre-trade checks and reconciliation use."""
+        return self.total_cash
 
 
 @dataclass(frozen=True, slots=True)

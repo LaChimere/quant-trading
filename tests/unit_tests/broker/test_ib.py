@@ -422,6 +422,7 @@ def test_reads_the_account_figures_afresh_each_time():
         total_cash=Decimal('50250.75'),
         settled_cash=Decimal('50000.00'),
     )
+    assert (first.net_value, first.cash) == (Decimal('100500.25'), Decimal('50250.75'))
     assert len(gateway.called('reqAccountSummary')) == 2
     assert len(gateway.called('cancelAccountSummary')) == 2
     assert gateway.called('accountSummary')[0] == ((ACCOUNT,), {})

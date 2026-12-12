@@ -75,6 +75,36 @@ class TradingHours:
     trading: Hours
     """IB's trading hours: every session, overnight and extended ones included."""
 
+    def session_mismatch(
+        self, day: date, opens: datetime, closes: datetime
+    ) -> str | None:
+        """Say how IB's liquid hours contradict a session of the calendar, if they do.
+
+        The session agrees when IB's list reaches its day, does not call the
+        day closed, and one liquid span holds the whole of the session. IB
+        does not always list a regular session as a span of its own, so an
+        equal span is not required; a close that IB has earlier than the
+        calendar is caught, and one that IB folds into a longer span is not.
+        Returns None when they agree, and otherwise the reason, for the run
+        to stop on before it sends an order.
+        """
+        if opens.utcoffset() is None or closes.utcoffset() is None:
+            message = 'a session needs its open and close with a time zone'
+            raise ValueError(message)
+        if closes <= opens:
+            message = 'a session must close after it opens'
+            raise ValueError(message)
+        if not self.liquid.reaches(day):
+            return f"IB's hours do not reach {day}"
+        if day in self.liquid.closed_days:
+            return f'IB lists {day} as closed'
+        if self.liquid.span_covering(opens, closes) is None:
+            return (
+                f"no span of IB's liquid hours holds the session of {day}, "
+                f'{opens.isoformat()} to {closes.isoformat()}'
+            )
+        return None
+
 
 def _moment(day: str, time: str, zone: ZoneInfo, entry: str) -> datetime:
     """Return a wall-clock time in the contract's zone, refusing one that is no time."""

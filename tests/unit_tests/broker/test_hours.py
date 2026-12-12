@@ -149,3 +149,82 @@ def test_refuses_a_time_zone_it_does_not_know(zone: str):
     """Refuses a time zone it does not know."""
     with pytest.raises(HoursError, match='time zone'):
         parse_hours(zone, LIQUID, TRADING)
+
+
+def test_a_session_inside_a_liquid_span_agrees():
+    """A session inside a liquid span agrees."""
+    hours = parse_hours('US/Eastern', LIQUID, TRADING)
+    utc = ZoneInfo('UTC')
+
+    assert hours.session_mismatch(date(2026, 12, 14), at(14, 9, 30), at(14, 16)) is None
+    # The calendar gives its sessions in UTC.
+    assert (
+        hours.session_mismatch(
+            date(2026, 12, 15),
+            datetime(2026, 12, 15, 14, 30, tzinfo=utc),
+            datetime(2026, 12, 15, 21, 0, tzinfo=utc),
+        )
+        is None
+    )
+    # Friday's session is folded into a longer span, which still holds it.
+    assert hours.session_mismatch(date(2026, 12, 18), at(18, 9, 30), at(18, 16)) is None
+
+
+def test_a_day_ib_calls_closed_is_a_mismatch():
+    """A day IB calls closed is a mismatch."""
+    text = '20261224:0930-20261224:1300;20261225:CLOSED;20261228:0930-20261228:1600'
+    hours = parse_hours('US/Eastern', text, text)
+
+    reason = hours.session_mismatch(date(2026, 12, 25), at(25, 9, 30), at(25, 16))
+
+    assert reason == 'IB lists 2026-12-25 as closed'
+
+
+def test_an_early_close_the_calendar_lacks_is_a_mismatch():
+    """An early close the calendar lacks is a mismatch."""
+    text = '20261224:0930-20261224:1300;20261225:CLOSED'
+    hours = parse_hours('US/Eastern', text, text)
+
+    assert hours.session_mismatch(date(2026, 12, 24), at(24, 9, 30), at(24, 13)) is None
+    reason = hours.session_mismatch(date(2026, 12, 24), at(24, 9, 30), at(24, 16))
+
+    assert reason is not None
+    assert 'no span' in reason
+
+
+def test_a_day_past_the_list_or_missing_from_it_is_a_mismatch():
+    """A day past the list or missing from it is a mismatch."""
+    hours = parse_hours('US/Eastern', LIQUID, TRADING)
+    gap = '20261214:0930-20261214:1600;20261216:0930-20261216:1600'
+
+    assert (
+        hours.session_mismatch(date(2026, 12, 21), at(21, 9, 30), at(21, 16))
+        == "IB's hours do not reach 2026-12-21"
+    )
+    assert (
+        hours.session_mismatch(date(2026, 12, 11), at(11, 9, 30), at(11, 16))
+        == "IB's hours do not reach 2026-12-11"
+    )
+    reason = parse_hours('US/Eastern', gap, gap).session_mismatch(
+        date(2026, 12, 15), at(15, 9, 30), at(15, 16)
+    )
+    assert reason is not None
+    assert 'no span' in reason
+
+
+def test_an_earlier_open_than_ib_lists_is_a_mismatch():
+    """An earlier open than IB lists is a mismatch."""
+    hours = parse_hours('US/Eastern', LIQUID, TRADING)
+
+    assert hours.session_mismatch(date(2026, 12, 14), at(14, 9), at(14, 16)) is not None
+
+
+def test_a_session_that_is_not_one_is_refused():
+    """A session that is not one is refused."""
+    hours = parse_hours('US/Eastern', LIQUID, TRADING)
+    naive = datetime(2026, 12, 14, 9, 30)  # noqa: DTZ001 - the refused case
+
+    with pytest.raises(ValueError, match='time zone'):
+        hours.session_mismatch(date(2026, 12, 14), naive, at(14, 16))
+    with pytest.raises(ValueError, match='close after'):
+        hours.session_mismatch(date(2026, 12, 14), at(14, 16), at(14, 9, 30))
