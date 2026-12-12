@@ -326,3 +326,27 @@ def test_an_interrupted_kill_says_what_may_be_left(config: Path):
         'stopped: interrupted; the kill switch may be set and orders may still '
         'be working\n'
     )
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        ('kill',),
+        ('cancel', '--order', 'qt-live-20261204-1'),
+        ('clear', '--reason', 'checked'),
+    ],
+)
+def test_the_kill_switchs_commands_are_never_refused_for_a_live_account(
+    tmp_path: Path, command: tuple[str, ...]
+):
+    """They only cancel. Each gets as far as the ledger, which this account has none of."""
+    text = CONFIG.format(account='U7654321', spy=SPY, window=WINDOW)
+    config = tmp_path / 'live.toml'
+    config.write_text(text.replace('mode = "paper"', 'mode = "live"'))
+
+    ran = program(*command, '--config', str(config))
+
+    assert (ran.returncode, ran.stderr) == (1, '')
+    assert ran.stdout == (
+        'stopped: there is no ledger, so no order of the program is known\n'
+    )
