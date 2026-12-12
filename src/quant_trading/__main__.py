@@ -3,19 +3,26 @@
 Design section 4.7. The submitter is the Nautilus node of section 4.9, given
 the same clock as the run. A `run` on a live account is refused here until
 the controls that design section 6 lists before the first live run are in
-place; `settle`, which sends nothing, works on both.
+place; `settle`, which sends nothing, works on both, and so do the kill
+switch's `kill`, `cancel` and `clear` (section 4.4), which only cancel.
 """
 
 import sys
 from datetime import UTC, datetime
 
-from quant_trading.broker.ib import Connection, IbBroker, quiet_ib_logging
+from quant_trading.broker.ib import (
+    Connection,
+    IbBroker,
+    IbCanceller,
+    quiet_ib_logging,
+)
 from quant_trading.data.yahoo import YfinanceSource
 from quant_trading.run.cli import SETTLE, PortsNotBuiltError, main
 from quant_trading.run.config import Mode
+from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
-lazy from quant_trading.run.config import Config
+lazy from quant_trading.run.config import Config, KillConfig
 lazy from quant_trading.submit.nautilus import (
     NautilusSubmitter,
     NodeSettings,
@@ -27,9 +34,12 @@ LIVE_COMMANDS = frozenset({SETTLE})
 """The commands that may run on a live account: each is named here on purpose.
 
 Whatever is not listed is refused there, so a new command that can send an
-order is refused until someone decides otherwise. `settle` only reads IB. A
-command that only cancels, such as the kill switch, belongs here too: the
-emergency stop must never be refused on a live account.
+order is refused until someone decides otherwise. `settle` only reads IB.
+
+The kill switch's `kill`, `cancel` and `clear` are not in this list and need
+not be: they only cancel, they have a factory of their own, `_kill_ports`,
+which asks no mode, and so this gate never sees them. The emergency stop
+must never be refused on a live account.
 """
 
 _NODE_START_SECONDS = 60.0
@@ -45,6 +55,31 @@ class _SystemClock:
         return datetime.now(UTC)
 
 
+def _connection(config: Config | KillConfig, client_id: int) -> Connection:
+    """Return the settings of a connection to the configured Gateway."""
+    gateway = config.gateway
+    quiet_ib_logging()
+    return Connection(
+        host=gateway.host,
+        port=gateway.port,
+        client_id=client_id,
+        account=config.account,
+        connect_seconds=float(gateway.connect_seconds),
+        request_seconds=float(gateway.request_seconds),
+    )
+
+
+def _kill_ports(config: KillConfig) -> KillPorts:
+    """Build what the kill switch's commands work with (section 4.4).
+
+    Paper or live alike: these commands send no order.
+    """
+    return KillPorts(
+        open_canceller=lambda client_id: IbCanceller(_connection(config, client_id)),
+        now=_SystemClock().now,
+    )
+
+
 def _ports(config: Config, command: str) -> Ports:
     """Build the real ports, refusing in a live account all but the named commands."""
     if config.mode is Mode.LIVE and command not in LIVE_COMMANDS:
@@ -54,16 +89,7 @@ def _ports(config: Config, command: str) -> Ports:
             f'place; enabled there: {", ".join(sorted(LIVE_COMMANDS))}'
         )
         raise PortsNotBuiltError(message)
-    gateway = config.gateway
-    quiet_ib_logging()
-    connection = Connection(
-        host=gateway.host,
-        port=gateway.port,
-        client_id=gateway.client_id,
-        account=config.account,
-        connect_seconds=float(gateway.connect_seconds),
-        request_seconds=float(gateway.request_seconds),
-    )
+    connection = _connection(config, config.gateway.client_id)
     clock = _SystemClock()
     submitter = _NodeOnDemand(config, connection, clock)
     return Ports(IbBroker(connection), submitter, YfinanceSource(), clock)
@@ -115,4 +141,6 @@ class _NodeOnDemand:
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:], _ports, stdin=sys.stdin, stdout=sys.stdout))
+    sys.exit(
+        main(sys.argv[1:], _ports, _kill_ports, stdin=sys.stdin, stdout=sys.stdout)
+    )
