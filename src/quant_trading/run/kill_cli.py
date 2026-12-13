@@ -171,8 +171,9 @@ def _kill(arguments: Namespace, work: _Work) -> tuple[int, str]:
             'stopped: the kill switch is set and IB lists no program order, but '
             'the ledger holds orders that are not settled; run settle, then clear'
         )
+    # Read again: when something failed, the flag itself may be what failed.
     return 1, (
-        'stopped: the kill switch is set, but it is not confirmed that no '
+        f'stopped: {_flag(work)}, but it is not confirmed that no '
         f'program order is working; {_FALLBACK}'
     )
 
@@ -214,6 +215,10 @@ def _cancel(arguments: Namespace, work: _Work) -> tuple[int, str]:
 
 
 def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
+    # The mark is taken before the flag is read, and the clearing clears only
+    # that record: a kill that comes after this line, also while the command
+    # waits for the run lock, is kept.
+    mark = work.ledger.kill_switch_mark(work.account)
     if not work.ledger.kill_switch_is_set(work.account):
         return 0, 'the kill switch was not set; nothing was changed'
     try:
@@ -225,6 +230,7 @@ def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
             work.lock,
             work.timing,
             work.tools,
+            mark=mark,
         )
     except OSError as error:
         return 1, f'stopped: {_no_lock(error)}; the kill switch stays set'

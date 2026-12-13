@@ -325,6 +325,21 @@ def test_a_clearing_that_began_before_a_kill_leaves_its_flag(world: World):
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
 
 
+def test_a_clearing_clears_only_the_record_its_caller_saw(world: World):
+    """The command saw the first kill; a second one before the lock is kept."""
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='first', at=NOW)
+    seen = world.ledger.kill_switch_mark(ACCOUNT)
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='second', at=NOW)
+
+    report = kill.clear(
+        ACCOUNT, CLIENT, 'all clear', world.ledger, world.lock_path, TIMING,
+        world.tools, mark=seen,
+    )  # fmt: skip
+
+    assert not report.cleared
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
 def test_a_flag_that_cannot_be_set_again_does_not_hold_the_cancels_back(world: World):
     """The ledger is busy when kill looks again: the order is cancelled, nothing confirmed."""
     world.batch(1)
@@ -833,6 +848,8 @@ def test_a_run_that_may_not_be_signalled_is_reported_and_the_cancels_are_still_t
     assert report.confirmed is False
     assert report.cancels_sent == (f'{BATCH}-1',)
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+    # Two records: the flag, and one more that outdates any clearing's mark.
+    assert world.ledger.kill_switch_mark(ACCOUNT) == 2
 
 
 def test_a_holder_that_is_gone_before_the_signal_is_fine(
