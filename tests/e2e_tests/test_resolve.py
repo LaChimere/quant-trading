@@ -447,6 +447,38 @@ def test_an_order_ib_settles_during_the_question_is_settled_by_ib(scene: Scene):
     assert order_state(scene) == (OrderState.FILLED, SHARES)
 
 
+def test_evidence_that_changes_during_the_question_leaves_the_order(scene: Scene):
+    """IB shows a fill under another permanent id after the question: the answer is void."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    shown = scene.ib
+    hidden = scene.ib
+    hidden.completed_orders.clear()
+    hidden.executions.clear()
+    scene.change_ib(hidden)
+    waiting = scene.start_until_asked(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+    shown.executions = [
+        dataclasses.replace(execution, perm_id=execution.perm_id + 1)
+        for execution in shown.executions
+    ]
+    scene.change_ib(shown)
+
+    ran = scene.answer(waiting, f'{ORDER}\n')
+
+    assert (ran.status, ran.last_line) == (
+        1,
+        (
+            f'stopped: order {ORDER} was left as it is, because since the question '
+            "IB's records say: IB holds more than one permanent id under its "
+            'reference; look at it and resolve again'
+        ),
+    )
+    assert order_state(scene)[0] not in {OrderState.EXPIRED, OrderState.FILLED}
+
+
 def test_an_order_that_appears_at_ib_during_the_question_is_left(scene: Scene):
     """The owner may take any time to answer, so IB is read again after the answer."""
     waiting = waiting_at_the_question(scene)

@@ -430,6 +430,7 @@ class IbBroker:
             wrapper = ib.wrapper
             keep = wrapper.accountSummary
             answered: set[int] = set()
+            types: set[str] = set()
 
             def keep_own(
                 reqId: int,  # noqa: N803 - ib_async's name
@@ -441,6 +442,8 @@ class IbBroker:
                 live = wrapper.subscriptions.account_summary()
                 if live is not None and live.reqId == reqId:
                     answered.add(reqId)
+                    if tag == _ACCOUNT_TYPE_TAG and account == self._connection.account:
+                        types.add(value)
                     keep(reqId, account, tag, value, currency)
 
             wrapper.acctSummary.clear()
@@ -465,6 +468,10 @@ class IbBroker:
                     'the account summary was asked for again while it was read, '
                     'so its figures are not from one answer'
                 )
+                raise BrokerError(message)
+            if len(types) > 1:
+                # ib_async keeps one row per tag and currency: the last one.
+                message = 'IB reports more than one account type for the account'
                 raise BrokerError(message)
             return rows
 
@@ -499,10 +506,23 @@ class IbBroker:
         ]
 
     def completed_orders(self) -> list[BrokerOrder]:
-        """Ask IB for the completed orders it still lists, manual ones included."""
-        trades = self._ask(
-            'the completed orders', lambda ib: ib.reqCompletedOrders(apiOnly=False)
-        )
+        """Ask IB for the completed orders it still lists, manual ones included.
+
+        ib_async keeps a record per permanent id and, for an order it has a
+        record of, copies only the status of a later answer onto it. The
+        records that earlier completed-order answers left are dropped first,
+        so the quantities are those of this answer.
+        """
+
+        def request(ib: IB) -> list[Trade]:
+            wrapper = ib.wrapper
+            for perm_id, kept in list(wrapper.permId2Trade.items()):
+                if kept.serverOrder is None:
+                    del wrapper.permId2Trade[perm_id]
+                    wrapper.trades.pop(perm_id, None)
+            return ib.reqCompletedOrders(apiOnly=False)
+
+        trades = self._ask('the completed orders', request)
         return completed_from(trades, self._connection.account)
 
     def executions(self) -> list[BrokerExecution]:

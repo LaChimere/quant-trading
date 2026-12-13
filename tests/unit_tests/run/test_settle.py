@@ -301,6 +301,22 @@ def test_a_cancel_seen_before_the_fill_session_settles_at_once(
     assert desk.ledger.batches_owing_flex(ACCOUNT) == []
 
 
+def test_an_execution_with_another_permanent_id_than_the_ledger_holds_is_not_stored(
+    desk: Desk,
+):
+    """The order is gone from IB's lists; the ledger still knows its permanent id."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{RESTING.perm_id}'
+    desk.ib.open_orders = []
+    desk.ib.executions = [dataclasses.replace(EXECUTION, perm_id=RESTING.perm_id + 1)]
+
+    (needs_owner,) = desk.settle(AFTER)
+
+    assert 'more than one permanent id' in needs_owner
+    assert desk.ledger.fills(REF) == []
+
+
 @pytest.mark.parametrize(
     ('change', 'says'),
     [

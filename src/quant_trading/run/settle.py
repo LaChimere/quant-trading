@@ -404,6 +404,10 @@ def _require_agreement(done: BrokerOrder, merged: int, quantity: int) -> None:
         raise _OwnerNeededError(message)
 
 
+_PERMANENT = 'PERM-'
+"""How a venue order id starts when it is IB's permanent id (section 4.1)."""
+
+
 def _ids(
     record: OrderRecord, still_open: list[BrokerOrder], completed: list[BrokerOrder]
 ) -> IbIds | None:
@@ -422,7 +426,7 @@ def _ids(
     listed = still_open + completed
     for order in listed:
         if order.perm_id:
-            return IbIds(client_id, f'PERM-{order.perm_id}')
+            return IbIds(client_id, f'{_PERMANENT}{order.perm_id}')
     for order in listed:
         if order.order_id:
             return IbIds(client_id, str(order.order_id))
@@ -444,6 +448,9 @@ def _evidence(
         for execution in records.executions
         if execution.order_ref == record.client_order_id and execution.perm_id
     }
+    known = record.venue_order_id or ''
+    if known.startswith(_PERMANENT):
+        permanent.add(int(known.removeprefix(_PERMANENT)))
     if len(permanent) > 1:
         message = 'IB holds more than one permanent id under its reference'
         raise _OwnerNeededError(message)

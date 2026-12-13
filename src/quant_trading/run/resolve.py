@@ -141,6 +141,15 @@ def _record(context: Context, resolution: Resolution, record: OrderRecord) -> st
     return ''
 
 
+def _reason(needs_owner: list[str], name: str) -> str:
+    """Return why recovery sent one order to the owner, or an empty text."""
+    for line in needs_owner:
+        order, _, reason = line.partition(': ')
+        if order == name:
+            return reason
+    return ''
+
+
 def _resolve(context: Context, resolution: Resolution) -> Ending:
     """Recover, check that only the owner can settle the order, ask and record."""
     ledger, broker, name = (
@@ -150,7 +159,9 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     _order(context, name)
     records = read_records(broker)
-    recover(ledger, context.account, records, context.reading())
+    asked_with = _reason(
+        recover(ledger, context.account, records, context.reading())[0], name
+    )
     record = _order(context, name)
     if record.state is None:
         return Ending(1, f'stopped: order {name} was never planned for sending')
@@ -173,13 +184,22 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
     records = read_records(broker)
-    recover(ledger, context.account, records, context.reading())
+    since = _reason(
+        recover(ledger, context.account, records, context.reading())[0], name
+    )
     record = _order(context, name)
     if record.state in FINAL_ORDER_STATES:
         return Ending(
             0,
             f'nothing to resolve: since the question IB settled order {name} as '
             f'{record.state} with {record.filled_quantity} filled',
+        )
+    if since and since != asked_with:
+        # The owner answered without this evidence; the answer is not recorded.
+        return Ending(
+            1,
+            f'stopped: order {name} was left as it is, because since the '
+            f"question IB's records say: {since}; look at it and resolve again",
         )
     reason = can_still_fill(ledger, record, records, context.now())
     if reason:
