@@ -186,11 +186,12 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         message = 'the Flex report has a trade whose side the program does not know'
         raise FlexError(message)
     shares = _number(row, 'quantity')
-    # Whole before the sign is applied: the product is rounded to 28 digits.
-    quantity = shares * sign
     contract = _number(row, 'conid')
     price = _number(row, 'price')
-    whole = shares == shares.to_integral_value() and quantity > 0
+    # Judged on the number as written: arithmetic on it rounds to 28 digits.
+    whole = shares == shares.to_integral_value() and (shares > 0) == (sign > 0)
+    whole = whole and shares != 0
+    quantity = abs(int(shares)) if whole else 0
     if not (whole and contract == contract.to_integral_value() and contract > 0):
         # IB shows a buy's shares above zero and a sell's below (inferred).
         message = (
@@ -219,7 +220,7 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         order_ref=reference or '',
         contract_id=int(contract),
         side=side,
-        quantity=int(quantity),
+        quantity=quantity,
         price=price,
         at=at,
         day=day,
@@ -286,11 +287,18 @@ def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
     """Read the statement's executions, each once and inside the period."""
     (section,) = statement.findall('TradeConfirms')
     rows = list(section)
-    if any(row.tag != 'TradeConfirm' for row in rows) or rows != list(
-        statement.iter('TradeConfirm')
+    named_alike = [
+        element
+        for element in statement.iter()
+        if element.tag.rpartition('}')[2] == 'TradeConfirm'
+    ]
+    if (
+        any(row.tag != 'TradeConfirm' or len(row) for row in rows)
+        or named_alike != rows
     ):
-        # A row of another name, or one that sits elsewhere, could be a trade
-        # the program does not read; the section would then pass for empty.
+        # A row of another name, in a namespace, inside another row or
+        # outside the section could be a trade the program does not read;
+        # the section would then pass for empty, or for smaller than it is.
         message = (
             'the Flex report holds a row that is not a trade confirmation of '
             'its one section'

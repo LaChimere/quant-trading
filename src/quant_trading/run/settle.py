@@ -729,6 +729,15 @@ def _withheld(
             'it holds a trade in an instrument of the batch on its fill session '
             "under a reference that is none of the ledger's orders for them"
         )
+    names = {order.client_order_id for order in ledger.orders(batch.batch_id)}
+    if any(
+        trade.order_ref in names and trade.day != batch.fill_session
+        for trade in report.trades
+    ):
+        return (
+            "it holds a trade under the reference of one of the batch's orders "
+            'on another day than its fill session'
+        )
     if any(one.short for one in found) and flex_proof(ledger, batch.account) is None:
         return f'it shows fewer shares than the ledger counts, and {UNPROVEN}'
     return ''

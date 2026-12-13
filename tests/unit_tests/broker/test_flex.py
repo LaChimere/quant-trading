@@ -154,12 +154,38 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
         row().replace('<TradeConfirm ', '<TradeConfirm xmlns="urn:invented" '),
         row() + '<Note />',
         f'<Group>{row()}</Group>',
+        row().replace('/>', f'>{row(execID="0000e0d5.6596b4c2.01.01")}</TradeConfirm>'),
+        row().replace(
+            '/>',
+            '><TradeConfirm xmlns="urn:invented" /></TradeConfirm>',
+        ),
     ],
 )
 def test_a_row_of_another_name_or_place_refuses_the_whole_report(rows: str):
     """It could be a trade the program does not read; the section is not empty then."""
     with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
         read(rows)
+
+
+@pytest.mark.parametrize('namespace', ['', ' xmlns="urn:invented"'])
+def test_a_trade_confirmation_outside_the_section_refuses_the_whole_report(
+    namespace: str,
+):
+    """Beside an empty section it would pass for a report without trades."""
+    outside = row().replace('<TradeConfirm ', f'<TradeConfirm{namespace} ')
+    body = statement().replace('</FlexStatement>', f'{outside}</FlexStatement>')
+
+    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+        parse_report(response(body), ACCOUNT)
+
+
+def test_shares_are_read_to_the_last_digit():
+    """A whole number longer than the decimal context's 28 digits is not rounded."""
+    shares = '12345678901234567890123456789'
+
+    (trade,) = read(row(quantity=shares)).trades
+
+    assert trade.quantity == int(shares)
 
 
 def test_an_order_reference_is_read_as_it_is_written():
