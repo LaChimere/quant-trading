@@ -511,6 +511,91 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
         broker.account_summary()
 
 
+@pytest.mark.parametrize('kinds', [('LIVE', 'INDIVIDUAL'), ('INDIVIDUAL', 'LIVE')])
+def test_two_account_types_in_one_answer_are_refused(
+    monkeypatch: pytest.MonkeyPatch, kinds: tuple[str, str]
+):
+    """ib_async keeps the last row of a tag, so the read must see both as they arrive."""
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del group, tags
+        rows = [('AccountType', kind, '') for kind in kinds]
+        rows += [('NetLiquidation', '100', 'USD'), ('TotalCashValue', '100', 'USD')]
+        for tag, amount, currency in rows:
+            ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, currency)
+        ib.wrapper.accountSummaryEnd(request_id)
+
+    ib = offline_client(monkeypatch, respond)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='more than one account type'):
+        broker.account_summary()
+
+
+def test_a_completed_order_read_again_has_the_quantities_of_the_second_answer():
+    """ib_async's own wrapper, offline: it would keep the first answer's record."""
+    wrapper = IB().wrapper
+    filled = iter([Decimal(0), Decimal(3)])
+
+    class Replaying(FakeGateway):
+        @override
+        def reqCompletedOrders(self, **named: Any) -> Any:
+            del named
+            order = completed_trade(filledQuantity=next(filled)).order
+            wrapper.completedOrder(
+                Contract(conId=SPY), order, OrderState(completedStatus='Filled')
+            )
+            return [wrapper.permId2Trade[order.permId]]
+
+    gateway = Replaying()
+    gateway.wrapper = wrapper
+    broker = IbBroker(CONNECTION, gateway=cast('IB', gateway))
+    broker.connect()
+
+    first, second = broker.completed_orders(), broker.completed_orders()
+
+    assert [order.filled_quantity for order in first + second] == [0, 3]
+
+
+def test_an_open_order_message_during_the_completed_request_refuses_the_order():
+    """ib_async's own wrapper, offline: the open-order message comes after the completed one."""
+    wrapper = IB().wrapper
+
+    class Replaying(FakeGateway):
+        @override
+        def reqCompletedOrders(self, **named: Any) -> Any:
+            del named
+            order = completed_trade().order
+            wrapper.completedOrder(
+                Contract(conId=SPY), order, OrderState(completedStatus='Filled')
+            )
+            resting = open_trade().order
+            wrapper.openOrder(
+                resting.orderId,
+                Contract(conId=SPY),
+                resting,
+                OrderState(status='Submitted'),
+            )
+            return [wrapper.permId2Trade[order.permId]]
+
+    gateway = Replaying()
+    gateway.wrapper = wrapper
+    broker = IbBroker(CONNECTION, gateway=cast('IB', gateway))
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='seen as open'):
+        broker.completed_orders()
+
+
+def test_two_account_types_for_one_account_are_refused():
+    """A paper check that read the first of them could pass a live account."""
+    rows = [*SUMMARY, value('AccountType', 'LIVE', 'BASE')]
+
+    with pytest.raises(BrokerError, match='more than one account type'):
+        summary_from(rows, ACCOUNT)
+
+
 def offline_client(monkeypatch: pytest.MonkeyPatch, respond: Any) -> IB:
     """Return ib_async's own client with its sending replaced, connected to nothing."""
     ib = IB()

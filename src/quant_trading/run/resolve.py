@@ -7,6 +7,7 @@ records as every run does, so that an order IB can settle is settled by IB
 and not by the owner, and it refuses an order that may still fill.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 
 from quant_trading.ledger.store import OrderUpdate
@@ -19,12 +20,14 @@ from quant_trading.run.rebalance import (
     Context,
     Ending,
     RunStopError,
+    connect,
     say_settled,
     settled_ending,
 )
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.settle import can_still_fill, read_records, recover, settle
 lazy from quant_trading.ledger.store import OrderRecord
+lazy from quant_trading.run.settle import IbRecords
 
 OUTCOMES = (OrderState.FILLED, OrderState.CANCELLED, OrderState.EXPIRED)
 """The states the owner may record; they are the ones IB's record gives."""
@@ -140,6 +143,31 @@ def _record(context: Context, resolution: Resolution, record: OrderRecord) -> st
     return ''
 
 
+def _reason(needs_owner: list[str], name: str) -> str:
+    """Return why recovery sent one order to the owner, or an empty text."""
+    for line in needs_owner:
+        order, _, reason = line.partition(': ')
+        if order == name:
+            return reason
+    return ''
+
+
+def _shown(records: IbRecords, name: str) -> tuple[object, ...]:
+    """Return what IB's completed orders and executions show under one reference.
+
+    Counted and without their order: one more copy of a row is a change, a
+    reordering is not. The open list is left out: an order that appears
+    there is judged by `can_still_fill`, with a line of its own.
+    """
+    completed = Counter(
+        order for order in records.completed_orders if order.order_ref == name
+    )
+    executions = Counter(
+        execution for execution in records.executions if execution.order_ref == name
+    )
+    return completed, executions
+
+
 def _resolve(context: Context, resolution: Resolution) -> Ending:
     """Recover, check that only the owner can settle the order, ask and record."""
     ledger, broker, name = (
@@ -149,7 +177,10 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     _order(context, name)
     records = read_records(broker)
-    recover(ledger, context.account, records, context.reading())
+    asked_with = (
+        _reason(recover(ledger, context.account, records, context.reading())[0], name),
+        _shown(records, name),
+    )
     record = _order(context, name)
     if record.state is None:
         return Ending(1, f'stopped: order {name} was never planned for sending')
@@ -171,7 +202,28 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
         return Ending(1, f'stopped: order {name} was left as it is')
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
-    reason = can_still_fill(ledger, record, read_records(broker), context.now())
+    records = read_records(broker)
+    since = (
+        _reason(recover(ledger, context.account, records, context.reading())[0], name),
+        _shown(records, name),
+    )
+    record = _order(context, name)
+    if record.state in FINAL_ORDER_STATES:
+        context.console.say(
+            f'nothing to resolve: since the question IB settled order {name} as '
+            f'{record.state} with {record.filled_quantity} filled'
+        )
+        return _settled(context)
+    if since != asked_with:
+        # The owner answered without this evidence; the answer is not recorded.
+        says = f' and say: {since[0]}' if since[0] else ''
+        return Ending(
+            1,
+            f'stopped: order {name} was left as it is, because since the '
+            f"question IB's records of it changed{says}; look at them and "
+            'resolve again',
+        )
+    reason = can_still_fill(ledger, record, records, context.now())
     if reason:
         return Ending(
             1,
@@ -185,14 +237,21 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     if unwritten:
         context.console.say(f'note: {unwritten}')
-    settled = settle(ledger, context.account, broker, context.reading())
+    return _settled(context)
+
+
+def _settled(context: Context) -> Ending:
+    """Settle as `settle` does: reconcile and close what is finished."""
+    settled = settle(
+        context.ledger, context.account, context.ports.broker, context.reading()
+    )
     say_settled(context.console, settled)
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 
 
 def resolve(context: Context, resolution: Resolution) -> Ending:
     """Run the `resolve` command for one order."""
-    context.ports.broker.connect()
+    connect(context)
     try:
         return _resolve(context, resolution)
     finally:

@@ -73,7 +73,7 @@ from quant_trading.strategy.targets import (
 )
 from quant_trading.submit.port import NodeStart, Outcome, SubmitResult, SubmitterError
 lazy from quant_trading.broker.flex import FlexSource
-lazy from quant_trading.broker.port import Broker, BrokerOrder
+lazy from quant_trading.broker.port import AccountSummary, Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
@@ -209,7 +209,7 @@ def settled_ending(settled: Settled) -> Ending | None:
 
 def settle_only(context: Context) -> Ending:
     """Run step a alone: the `settle` command."""
-    context.ports.broker.connect()
+    connect(context)
     try:
         settled = settle(
             context.ledger, context.account, context.ports.broker, context.reading()
@@ -389,6 +389,39 @@ _CURRENCY = 'USD'
 """The currency of every price and limit: the instruments are US ETFs (section 1)."""
 
 
+def _require_paper_type(context: Context, summary: AccountSummary) -> None:
+    """Stop when the configuration says paper and IB's account type reads as live."""
+    kind = summary.account_type
+    if (
+        context.config.mode is Mode.PAPER
+        and kind is not None
+        and _LIVE_TYPE_WORD in kind.upper()
+    ):
+        message = (
+            'the configuration says paper and IB reports an account type that '
+            'reads as live'
+        )
+        raise RunStopError(message)
+
+
+def connect(context: Context) -> None:
+    """Connect to IB and make the paper check before anything is read or written.
+
+    Every command that settles calls this, so a paper configuration whose
+    Gateway is logged in to a live account changes nothing in the ledger:
+    not a recovered order, not a closed batch. A live configuration is not
+    asked for its type.
+    """
+    broker = context.ports.broker
+    broker.connect()
+    if context.config.mode is Mode.PAPER:
+        try:
+            _require_paper_type(context, broker.account_summary())
+        except BaseException:
+            broker.disconnect()
+            raise
+
+
 def _read_account(context: Context) -> _AccountRead:
     """Read positions, open orders, cash and net value.
 
@@ -404,17 +437,7 @@ def _read_account(context: Context) -> _AccountRead:
     positions = broker.positions()
     buys, sells = _working(broker.open_orders())
     summary = broker.account_summary()
-    kind = summary.account_type
-    if (
-        context.config.mode is Mode.PAPER
-        and kind is not None
-        and _LIVE_TYPE_WORD in kind.upper()
-    ):
-        message = (
-            'the configuration says paper and IB reports an account type that '
-            'reads as live'
-        )
-        raise RunStopError(message)
+    _require_paper_type(context, summary)
     if summary.currency != _CURRENCY:
         message = (
             f"IB reports the account's figures in {summary.currency}; the prices "
@@ -833,7 +856,7 @@ def rebalance(context: Context, manual: dict[int, int] | None = None) -> Ending:
     """
     for contract_id in manual or {}:
         context.config.instrument(contract_id)
-    context.ports.broker.connect()
+    connect(context)
     try:
         return _rebalance(context, manual)
     finally:
