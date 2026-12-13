@@ -8,7 +8,7 @@ import dataclasses
 import inspect
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
 from ib_async import (
@@ -197,6 +197,8 @@ class FakeGateway:
         self.connected = False
         self.RequestTimeout = 0.0
         self.RaiseRequestErrors = False
+        self.wrapper = IB().wrapper
+        """ib_async's own record of the connection, which the broker clears rows from."""
 
     def _answer(self, name: str, *arguments: Any, **named: Any) -> Any:
         """Record a call and give its canned answer, raising it if it is an error."""
@@ -433,7 +435,154 @@ def test_another_kind_of_error_is_not_swallowed():
         broker.positions()
 
 
+def test_a_filled_quantity_of_an_earlier_read_is_not_kept():
+    """ib_async's own wrapper, offline: the second list has no status message for the order."""
+    ib = IB()
+    order = open_trade(totalQuantity=Decimal(10)).order
+    with_status = iter([True, False])
+
+    def answer() -> list[Trade]:
+        ib.wrapper.openOrder(
+            order.orderId, Contract(conId=SPY), order, OrderState(status='Submitted')
+        )
+        if next(with_status):
+            ib.wrapper.orderStatus(
+                order.orderId,
+                'Submitted',
+                Decimal(3),
+                Decimal(7),
+                Decimal(1),
+                order.permId,
+                0,
+                Decimal(1),
+                order.clientId,
+                '',
+            )
+        return list(ib.wrapper.trades.values())
+
+    class Replaying(FakeGateway):
+        @override
+        def reqAllOpenOrders(self) -> Any:
+            return answer()
+
+    gateway = Replaying()
+    gateway.wrapper = ib.wrapper
+    broker = IbBroker(CONNECTION, gateway=cast('IB', gateway))
+    broker.connect()
+
+    first, second = broker.open_orders(), broker.open_orders()
+
+    assert [order.filled_quantity for order in first + second] == [3, None]
+
+
 # --- account summary ---
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
+    monkeypatch: pytest.MonkeyPatch, *, late: bool
+):
+    """ib_async's own client, offline: the second answer has no cash, and none is read.
+
+    Not from the rows the first request left, and not from a row of the
+    first request that arrives late, while the second is being answered.
+    """
+    answers = iter(
+        [
+            {'NetLiquidation': '1000', 'TotalCashValue': '500'},
+            {'NetLiquidation': '800'},
+        ]
+    )
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del group, tags
+        for tag, amount in next(answers).items():
+            ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, 'USD')
+        if late:
+            ib.wrapper.accountSummary(1, ACCOUNT, 'TotalCashValue', '500', 'USD')
+        ib.wrapper.accountSummaryEnd(request_id)
+
+    ib = offline_client(monkeypatch, respond)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    assert broker.account_summary().cash == Decimal(500)
+    with pytest.raises(BrokerError, match='no single usable TotalCashValue'):
+        broker.account_summary()
+
+
+def offline_client(monkeypatch: pytest.MonkeyPatch, respond: Any) -> IB:
+    """Return ib_async's own client with its sending replaced, connected to nothing."""
+    ib = IB()
+
+    def connect(*arguments: object, **named: object) -> IB:
+        del arguments, named
+        return ib
+
+    def cancel(request_id: int) -> None:
+        del request_id
+
+    monkeypatch.setattr(ib, 'connect', connect)
+    monkeypatch.setattr(ib, 'isConnected', lambda: True)
+    monkeypatch.setattr(ib, 'managedAccounts', lambda: [ACCOUNT])
+    monkeypatch.setattr(ib.client, 'getReqId', iter(range(1, 9)).__next__)
+    monkeypatch.setattr(ib.client, 'reqAccountSummary', respond)
+    monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
+    return ib
+
+
+@pytest.mark.parametrize('second', [{'NetLiquidation': '800'}, {}])
+def test_figures_of_an_earlier_subscription_of_the_same_read_are_not_taken(
+    monkeypatch: pytest.MonkeyPatch, second: dict[str, str]
+):
+    """ib_async subscribes again by itself after lost data; only the last answer counts.
+
+    The first subscription answers in full, the second with the net value
+    alone or with nothing: the cash of the first is not read.
+    """
+    answers = iter([{'NetLiquidation': '1000', 'TotalCashValue': '500'}, second])
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del group, tags
+        rows = next(answers)
+        for tag, amount in rows.items():
+            ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, 'USD')
+        ib.wrapper.accountSummaryEnd(request_id)
+        if len(rows) > 1:
+            ib.reqAccountSummary()
+
+    ib = offline_client(monkeypatch, respond)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='asked for again'):
+        broker.account_summary()
+    assert ib.wrapper.accountSummary.__name__ == 'accountSummary'
+
+
+def test_a_summary_that_fails_puts_ib_asyncs_callback_back(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Also when the cancel fails too; the request's own failure is the one reported."""
+    cancelled: list[int] = []
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del request_id, group, tags
+
+    def cancel(request_id: int) -> None:
+        cancelled.append(request_id)
+        raise BrokenPipeError
+
+    ib = offline_client(monkeypatch, respond)
+    monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
+    connection = dataclasses.replace(CONNECTION, request_seconds=0.05)
+    broker = IbBroker(connection, gateway=ib)
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='did not answer'):
+        broker.account_summary()
+    assert cancelled == [1]
+    assert ib.wrapper.accountSummary.__name__ == 'accountSummary'
 
 
 def test_reads_the_account_figures_afresh_each_time():

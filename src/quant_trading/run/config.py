@@ -47,6 +47,14 @@ _ORDER_TERMS = frozenset(
 )
 """The order types without a limit price, as the ledger names them (D9, D5)."""
 
+NOT_SENT_YET = ('market', 'day')
+"""D5's fallback: a plain market order for the day.
+
+It is sent during the regular session and the run stays until it is final,
+which is not built (section 4.9, reading 15). The file may still name it, so
+that the commands that settle earlier orders run; `run` refuses to send it.
+"""
+
 
 class ConfigError(ValueError):
     """A configuration the run refuses. The message never holds the account id."""
