@@ -148,6 +148,179 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
 
 
 @pytest.mark.parametrize(
+    'rows',
+    [
+        row().replace('<TradeConfirm ', '<Execution '),
+        row().replace('<TradeConfirm ', '<TradeConfirm xmlns="urn:invented" '),
+        row() + '<Note />',
+        f'<Group>{row()}</Group>',
+        row().replace('/>', f'>{row(execID="0000e0d5.6596b4c2.01.01")}</TradeConfirm>'),
+        row().replace(
+            '/>',
+            '><TradeConfirm xmlns="urn:invented" /></TradeConfirm>',
+        ),
+    ],
+)
+def test_a_row_of_another_name_or_place_refuses_the_whole_report(rows: str):
+    """It could be a trade the program does not read; the section is not empty then."""
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
+        read(rows)
+
+
+@pytest.mark.parametrize('namespace', ['', ' xmlns="urn:invented"'])
+def test_a_trade_confirmation_outside_the_section_refuses_the_whole_report(
+    namespace: str,
+):
+    """Beside an empty section it would pass for a report without trades."""
+    outside = row().replace('<TradeConfirm ', f'<TradeConfirm{namespace} ')
+    body = statement().replace('</FlexStatement>', f'{outside}</FlexStatement>')
+
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
+        parse_report(response(body), ACCOUNT)
+
+
+@pytest.mark.parametrize(
+    'body',
+    [
+        statement(f'<![CDATA[{row()}]]>'),
+        statement(row() + 'a trade in words'),
+        statement().replace('<TradeConfirms>', '<TradeConfirms execID="1.01">'),
+        statement().replace(
+            '</FlexStatement>',
+            f'{row().replace("<TradeConfirm ", "<tradeConfirm ")}</FlexStatement>',
+        ),
+        statement().replace('</FlexStatement>', '<Other /></FlexStatement>'),
+        statement().replace('<FlexStatement ', '<FlexStatement execID="1.01" '),
+        statement() + f'<TradeConfirms>{row()}</TradeConfirms>',
+        statement()
+        + statement(row(), account='DU0000002').replace(
+            'accountId="DU0000002" fromDate', f'accountID="{ACCOUNT}" fromDate'
+        ),
+    ],
+)
+def test_a_statement_with_more_than_its_rows_refuses_the_whole_report(body: str):
+    """Text, attributes on the section and elements of any other name could hide a trade."""
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
+        parse_report(response(body), ACCOUNT)
+
+
+def test_a_row_that_names_its_account_in_another_field_refuses_the_report():
+    """In another account's statement it would not be read as this account's trade."""
+    other = statement(row(accountId=None, accountID=ACCOUNT), account='DU0000002')
+
+    with pytest.raises(FlexError, match='lacks the field accountId'):
+        parse_report(response(statement(), other), ACCOUNT)
+
+
+def test_a_processing_instruction_refuses_the_answer():
+    """The parser would drop it, with whatever it carries."""
+    carried = row().replace('<TradeConfirm ', '<?TradeConfirm ').replace('/>', '?>')
+
+    with pytest.raises(FlexError, match='refuses to parse'):
+        read(carried)
+
+
+def test_a_stylesheet_instruction_is_not_the_xml_declaration():
+    """Its name begins like the declaration's and it is refused like any other."""
+    data = b'<?xml-stylesheet type="text/xsl" href="x.xsl"?>' + response(
+        statement(row())
+    )
+
+    with pytest.raises(FlexError, match='refuses to parse'):
+        parse_report(data, ACCOUNT)
+
+
+def test_a_summary_row_for_an_order_without_executions_refuses_the_report():
+    """The order row has no execution id; its order has no execution row either."""
+    summary = row(levelOfDetail='ORDER', execID='', orderID='6', quantity='3')
+
+    with pytest.raises(FlexError, match='does not hold at the execution level'):
+        read(row(), summary)
+
+
+def test_a_refused_layout_says_what_kind_of_thing_is_there():
+    """The owner must tell a setting of the query from a change the program needs."""
+    extra = statement(row()).replace('<FlexStatement ', '<FlexStatement model="x" ')
+
+    with pytest.raises(FlexError, match='the attribute model on FlexStatement'):
+        parse_report(response(extra), ACCOUNT)
+    with pytest.raises(FlexError, match='not the one TradeConfirms'):
+        parse_report(
+            response(statement().replace('</FlexStatement>', '<A /></FlexStatement>')),
+            ACCOUNT,
+        )
+
+
+def test_a_refusal_never_shows_an_attribute_named_like_an_account():
+    """Only a name of letters is shown; anything else is an unusual name."""
+    extra = statement(row()).replace(
+        '<FlexStatement ', f'<FlexStatement {ACCOUNT}="x" '
+    )
+
+    with pytest.raises(FlexError, match='one with an unusual name') as refused:
+        parse_report(response(extra), ACCOUNT)
+
+    assert ACCOUNT not in str(refused.value)
+
+
+def test_two_byte_order_marks_refuse_the_answer():
+    """One before the document is taken; a second is not part of it."""
+    with pytest.raises(FlexError, match='refuses to parse'):
+        parse_report(b'\xef\xbb\xbf' * 2 + response(statement(row())), ACCOUNT)
+
+
+@pytest.mark.parametrize('mark', [b'', b'\xef\xbb\xbf'])
+def test_a_report_may_begin_with_an_xml_declaration(mark: bytes):
+    """The declaration is the one processing instruction that is taken."""
+    data = mark + b'<?xml version="1.0" encoding="UTF-8"?>' + response(statement(row()))
+
+    assert len(parse_report(data, ACCOUNT).trades) == 1
+
+
+@pytest.mark.parametrize('level', ['ORDER', 'SYMBOL_SUMMARY'])
+def test_a_summary_row_for_an_execution_the_report_lacks_refuses_it(level: str):
+    """A second execution written at a summary level would be left unread."""
+    summary = row(levelOfDetail=level, execID='0000e0d5.6596b4c2.01.01')
+
+    with pytest.raises(FlexError, match='does not hold at the execution level'):
+        read(row(), summary)
+
+
+def test_a_trade_of_the_account_in_another_accounts_statement_refuses_the_report():
+    """Beside the account's own empty statement it would pass for no trade at all."""
+    other = statement(row(), account='DU0000002')
+
+    with pytest.raises(FlexError, match='a trade of another account'):
+        parse_report(response(statement(), other), ACCOUNT)
+
+
+def test_a_second_statement_of_the_account_in_a_namespace_refuses_the_report():
+    """It is a statement of the account whatever its namespace, and there must be one."""
+    second = statement(row()).replace(
+        '<FlexStatement ', '<FlexStatement xmlns="urn:invented" '
+    )
+
+    with pytest.raises(FlexError, match='does not hold one statement'):
+        parse_report(response(statement(), second), ACCOUNT)
+
+
+def test_shares_are_read_to_the_last_digit():
+    """A whole number longer than the decimal context's 28 digits is not rounded."""
+    shares = '12345678901234567890123456789'
+
+    (trade,) = read(row(quantity=shares)).trades
+
+    assert trade.quantity == int(shares)
+
+
+def test_an_order_reference_is_read_as_it_is_written():
+    """A space after it makes another reference, which then matches no order."""
+    (trade,) = read(row(orderReference=f'{REF} ')).trades
+
+    assert trade.order_ref == f'{REF} '
+
+
+@pytest.mark.parametrize(
     ('changes', 'said'),
     [
         ({'levelOfDetail': None}, 'lacks the field levelOfDetail'),
@@ -186,6 +359,12 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
         ({'accountId': None}, 'lacks the field accountId'),
         ({'assetCategory': 'OPT'}, 'not in a stock or an ETF'),
         ({'assetCategory': None}, 'lacks the field assetCategory'),
+        ({'orderID': None}, 'lacks the field orderID'),
+        (
+            {'levelOfDetail': 'EXECUTION_DETAIL'},
+            'a level of detail the program does not know',
+        ),
+        ({'quantity': '1.0000000000000000000000000001'}, 'without whole shares'),
     ],
 )
 def test_a_row_that_cannot_be_read_refuses_the_whole_report(
