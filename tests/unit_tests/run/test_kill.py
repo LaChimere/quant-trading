@@ -321,7 +321,7 @@ def test_a_clearing_that_began_before_a_kill_leaves_its_flag(world: World):
     )
 
     assert not report.cleared
-    assert report.problem == 'the kill switch was set again while this looked'
+    assert report.problem == 'another kill-switch record was written while this looked'
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
 
 

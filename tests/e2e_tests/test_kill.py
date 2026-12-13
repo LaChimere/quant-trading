@@ -142,7 +142,10 @@ def test_kill_ends_a_run_between_two_orders_and_says_what_is_not_settled(
     assert [line['ref'] for line in sent_orders(pair.sim)] == [SELL]
 
     kept = pair.run('clear', '--reason', 'too early')
-    assert (kept.status, kept.last_line) == (1, 'stopped: the kill switch stays set')
+    assert (kept.status, kept.last_line) == (
+        1,
+        'stopped: nothing was cleared by this command; the kill switch is set',
+    )
     assert switch_is_set(pair) is True
 
 

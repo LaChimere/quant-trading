@@ -583,7 +583,8 @@ def clear(
         if cleared and not ledger.clear_kill_switch(
             account, mark=mark, reason=reason or NO_REASON, at=tools.now()
         ):
-            # A kill came in while this looked; it does not wait for the lock.
+            # A kill came in while this looked, since it does not wait for
+            # the lock; or another clearing did, and the flag is off already.
             cleared = False
-            problem = 'the kill switch was set again while this looked'
+            problem = 'another kill-switch record was written while this looked'
         return ClearReport(cleared, listed, unsettled, problem)

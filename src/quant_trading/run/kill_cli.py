@@ -168,7 +168,7 @@ def _kill(arguments: Namespace, work: _Work) -> tuple[int, str]:
     if report.quiet and report.still_listed == () and not report.problem:
         # IB lists nothing; only the ledger has orders that a run must settle.
         return 1, (
-            'stopped: the kill switch is set and IB lists no program order, but '
+            f'stopped: {_flag(work)} and IB lists no program order, but '
             'the ledger holds orders that are not settled; run settle, then clear'
         )
     # Read again: when something failed, the flag itself may be what failed.
@@ -237,7 +237,8 @@ def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
     _show(work.screen, report.still_listed, report.unsettled, report.problem)
     if report.cleared:
         return 0, 'kill switch cleared'
-    return 1, 'stopped: the kill switch stays set'
+    # Read, not assumed: another clearing may have cleared it meanwhile.
+    return 1, f'stopped: nothing was cleared by this command; {_flag(work)}'
 
 
 _STEPS = {KILL: _kill, CANCEL: _cancel, CLEAR: _clear}
