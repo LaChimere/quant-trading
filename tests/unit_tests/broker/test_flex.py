@@ -204,6 +204,38 @@ def test_a_statement_with_more_than_its_rows_refuses_the_whole_report(body: str)
         parse_report(response(body), ACCOUNT)
 
 
+def test_a_row_that_names_its_account_in_another_field_refuses_the_report():
+    """In another account's statement it would not be read as this account's trade."""
+    other = statement(row(accountId=None, accountID=ACCOUNT), account='DU0000002')
+
+    with pytest.raises(FlexError, match='lacks the field accountId'):
+        parse_report(response(statement(), other), ACCOUNT)
+
+
+def test_a_processing_instruction_refuses_the_answer():
+    """The parser would drop it, with whatever it carries."""
+    carried = row().replace('<TradeConfirm ', '<?TradeConfirm ').replace('/>', '?>')
+
+    with pytest.raises(FlexError, match='refuses to parse'):
+        read(carried)
+
+
+def test_a_report_may_begin_with_an_xml_declaration():
+    """The declaration is the one processing instruction that is taken."""
+    data = b'<?xml version="1.0" encoding="UTF-8"?>' + response(statement(row()))
+
+    assert len(parse_report(data, ACCOUNT).trades) == 1
+
+
+@pytest.mark.parametrize('level', ['ORDER', 'SYMBOL_SUMMARY'])
+def test_a_summary_row_for_an_execution_the_report_lacks_refuses_it(level: str):
+    """A second execution written at a summary level would be left unread."""
+    summary = row(levelOfDetail=level, execID='0000e0d5.6596b4c2.01.01')
+
+    with pytest.raises(FlexError, match='does not hold at the execution level'):
+        read(row(), summary)
+
+
 def test_a_trade_of_the_account_in_another_accounts_statement_refuses_the_report():
     """Beside the account's own empty statement it would pass for no trade at all."""
     other = statement(row(), account='DU0000002')

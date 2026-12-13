@@ -251,6 +251,10 @@ def _parse(data: bytes) -> ET.Element:
         raise refused from None
     if '<!DOCTYPE' in text or '<!ENTITY' in text:
         raise refused
+    # The parser drops processing instructions, so one could carry what the
+    # layout check then never sees. Only the XML declaration is taken.
+    if text.count('<?') > text.lstrip().startswith('<?xml'):
+        raise refused
     try:
         # No document type is in the text, so it declares no entity.
         return ET.fromstring(text)  # noqa: S314
@@ -308,10 +312,10 @@ def _require_layout(root: ET.Element) -> None:
             raise refused
         plain = plain and not sections[0].attrib
         for row in rows:
-            # A row without an account is refused by name when it is read.
-            named = row.get('accountId')
             plain = plain and row.tag == 'TradeConfirm' and not len(row)
-            if named is not None and named.strip() != owner:
+            # Every row names its account, in every statement: one that
+            # named it in another field could be this account's trade.
+            if plain and _field(row, 'accountId') != owner:
                 message = 'the Flex report holds a trade of another account'
                 raise FlexError(message)
         seen += [statement, sections[0], *rows]
@@ -370,6 +374,19 @@ def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
         raise FlexError(message)
     if len({trade.execution_id for trade in trades}) != len(trades):
         message = 'the Flex report holds an execution id twice'
+        raise FlexError(message)
+    read_ids = {trade.execution_id for trade in trades}
+    if any(
+        (row.get('execID') or '').strip() not in read_ids | {''}
+        for row, trade in zip(rows, read, strict=True)
+        if trade is None
+    ):
+        # A row above the execution level repeats executions; one that names
+        # an execution no execution row has would be a trade left unread.
+        message = (
+            'the Flex report has a summary row for an execution that it does '
+            'not hold at the execution level'
+        )
         raise FlexError(message)
     return trades
 
