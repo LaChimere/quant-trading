@@ -861,11 +861,56 @@ def test_an_open_order_without_a_usable_filled_quantity_stops_the_run(
     assert sent_orders(scene.sim) == []
 
 
-def test_the_report_names_the_order_terms_the_owner_approves(scene: Scene):
+def set_terms(scene: Scene, order_type: str, time_in_force: str) -> None:
+    """Give the scene's configuration other order terms."""
+    text = scene.config.read_text()
+    text = text.replace('order_type = "market"', f'order_type = "{order_type}"')
+    text = text.replace(
+        'time_in_force = "opening_auction"', f'time_in_force = "{time_in_force}"'
+    )
+    scene.config.write_text(text)
+
+
+@pytest.mark.parametrize(
+    ('order_type', 'time_in_force'),
+    [('market', 'opening_auction'), ('market_on_close', 'day')],
+)
+def test_the_report_names_the_order_terms_the_owner_approves(
+    scene: Scene, order_type: str, time_in_force: str
+):
     """An auction order and a close order differ in when they fill; the report says which."""
+    set_terms(scene, order_type, time_in_force)
+
     scene.approve(BATCH)
 
-    assert '- Order terms: market with opening_auction' in scene.report(BATCH)
+    ledger = scene.ledger()
+    try:
+        (order,) = ledger.orders(BATCH)
+    finally:
+        ledger.close()
+    assert (order.terms.order_type, order.terms.time_in_force) == (
+        order_type,
+        time_in_force,
+    )
+    assert f'- Order terms: {order_type} with {time_in_force}' in scene.report(BATCH)
+
+
+def test_a_market_order_for_the_day_is_not_sent_and_earlier_orders_still_settle(
+    scene: Scene,
+):
+    """D5's fallback is not built: `run` refuses it, and `settle` reads the same file."""
+    set_terms(scene, 'market', 'day')
+
+    ran = scene.run()
+    settled = scene.run('settle')
+
+    assert ran.status == 2
+    assert ran.last_line == (
+        'usage: a market order for the day is not sent yet, because the run cannot '
+        'stay until it is final; set strategy.time_in_force to opening_auction'
+    )
+    assert sent_orders(scene.sim) == []
+    assert (settled.status, settled.last_line) == (0, 'settled: nothing is left open')
 
 
 def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):

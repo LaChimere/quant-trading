@@ -435,8 +435,21 @@ class IbBroker:
         return positions_from(rows, self._connection.account)
 
     def open_orders(self) -> list[BrokerOrder]:
-        """Ask IB for the raw open-order list of every client."""
-        trades = self._ask('the open orders', lambda ib: ib.reqAllOpenOrders())
+        """Ask IB for the raw open-order list of every client.
+
+        ib_async keeps a trade per order for the connection, with the status
+        of the last status message. The filled quantities it kept are dropped
+        first, so an order that comes without a status message this time has
+        none, instead of the one an earlier read was given.
+        """
+
+        def request(ib: IB) -> list[Trade]:
+            for kept in ib.wrapper.trades.values():
+                kept.orderStatus.filled = None
+                kept.orderStatus.remaining = None
+            return ib.reqAllOpenOrders()
+
+        trades = self._ask('the open orders', request)
         return [
             order_from(trade, self._connection.account, completed=False)
             for trade in trades

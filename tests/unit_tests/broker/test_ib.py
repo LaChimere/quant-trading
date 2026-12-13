@@ -8,7 +8,7 @@ import dataclasses
 import inspect
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
 from ib_async import (
@@ -433,6 +433,46 @@ def test_another_kind_of_error_is_not_swallowed():
 
     with pytest.raises(KeyError):
         broker.positions()
+
+
+def test_a_filled_quantity_of_an_earlier_read_is_not_kept():
+    """ib_async's own wrapper, offline: the second list has no status message for the order."""
+    ib = IB()
+    order = open_trade(totalQuantity=Decimal(10)).order
+    with_status = iter([True, False])
+
+    def answer() -> list[Trade]:
+        ib.wrapper.openOrder(
+            order.orderId, Contract(conId=SPY), order, OrderState(status='Submitted')
+        )
+        if next(with_status):
+            ib.wrapper.orderStatus(
+                order.orderId,
+                'Submitted',
+                Decimal(3),
+                Decimal(7),
+                Decimal(1),
+                order.permId,
+                0,
+                Decimal(1),
+                order.clientId,
+                '',
+            )
+        return list(ib.wrapper.trades.values())
+
+    class Replaying(FakeGateway):
+        @override
+        def reqAllOpenOrders(self) -> Any:  # noqa: N802 - ib_async's name
+            return answer()
+
+    gateway = Replaying()
+    gateway.wrapper = ib.wrapper
+    broker = IbBroker(CONNECTION, gateway=cast('IB', gateway))
+    broker.connect()
+
+    first, second = broker.open_orders(), broker.open_orders()
+
+    assert [order.filled_quantity for order in first + second] == [3, None]
 
 
 # --- account summary ---

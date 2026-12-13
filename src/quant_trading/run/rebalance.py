@@ -77,7 +77,7 @@ lazy from quant_trading.broker.port import Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
-lazy from quant_trading.run.config import Config, Mode
+lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
@@ -824,6 +824,14 @@ def rebalance(context: Context, manual: dict[int, int] | None = None) -> Ending:
     """
     for contract_id in manual or {}:
         context.config.instrument(contract_id)
+    strategy = context.config.strategy
+    if (strategy.order_type, strategy.time_in_force) == NOT_SENT_YET:
+        return Ending(
+            2,
+            'usage: a market order for the day is not sent yet, because the run '
+            'cannot stay until it is final; set strategy.time_in_force to '
+            'opening_auction',
+        )
     context.ports.broker.connect()
     try:
         return _rebalance(context, manual)
