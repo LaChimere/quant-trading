@@ -220,6 +220,24 @@ def test_a_processing_instruction_refuses_the_answer():
         read(carried)
 
 
+def test_a_stylesheet_instruction_is_not_the_xml_declaration():
+    """Its name begins like the declaration's and it is refused like any other."""
+    data = b'<?xml-stylesheet type="text/xsl" href="x.xsl"?>' + response(
+        statement(row())
+    )
+
+    with pytest.raises(FlexError, match='refuses to parse'):
+        parse_report(data, ACCOUNT)
+
+
+def test_a_summary_row_for_an_order_without_executions_refuses_the_report():
+    """The order row has no execution id; its order has no execution row either."""
+    summary = row(levelOfDetail='ORDER', execID='', orderID='6', quantity='3')
+
+    with pytest.raises(FlexError, match='does not hold at the execution level'):
+        read(row(), summary)
+
+
 def test_a_report_may_begin_with_an_xml_declaration():
     """The declaration is the one processing instruction that is taken."""
     data = b'<?xml version="1.0" encoding="UTF-8"?>' + response(statement(row()))
