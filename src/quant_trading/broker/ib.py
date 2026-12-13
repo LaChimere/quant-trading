@@ -137,6 +137,9 @@ def summary_from(values: Iterable[AccountValue], account: str) -> AccountSummary
         message = "IB reports the account's figures in more than one currency, or none"
         raise BrokerError(message)
     types = [row.value for row in rows if row.tag == _ACCOUNT_TYPE_TAG]
+    if len(set(types)) > 1:
+        message = 'IB reports more than one account type for the account'
+        raise BrokerError(message)
     return AccountSummary(
         account_type=types[0] if types else None,
         currency=currencies.pop(),
@@ -427,6 +430,7 @@ class IbBroker:
             wrapper = ib.wrapper
             keep = wrapper.accountSummary
             answered: set[int] = set()
+            types: set[str] = set()
 
             def keep_own(
                 reqId: int,  # noqa: N803 - ib_async's name
@@ -438,6 +442,8 @@ class IbBroker:
                 live = wrapper.subscriptions.account_summary()
                 if live is not None and live.reqId == reqId:
                     answered.add(reqId)
+                    if tag == _ACCOUNT_TYPE_TAG and account == self._connection.account:
+                        types.add(value)
                     keep(reqId, account, tag, value, currency)
 
             wrapper.acctSummary.clear()
@@ -462,6 +468,10 @@ class IbBroker:
                     'the account summary was asked for again while it was read, '
                     'so its figures are not from one answer'
                 )
+                raise BrokerError(message)
+            if len(types) > 1:
+                # ib_async keeps one row per tag and currency: the last one.
+                message = 'IB reports more than one account type for the account'
                 raise BrokerError(message)
             return rows
 
@@ -496,10 +506,42 @@ class IbBroker:
         ]
 
     def completed_orders(self) -> list[BrokerOrder]:
-        """Ask IB for the completed orders it still lists, manual ones included."""
-        trades = self._ask(
-            'the completed orders', lambda ib: ib.reqCompletedOrders(apiOnly=False)
-        )
+        """Ask IB for the completed orders it still lists, manual ones included.
+
+        ib_async keeps a record per permanent id and, for an order it has a
+        record of, copies only the status of a later answer onto it. The
+        records that earlier completed-order answers left are dropped first,
+        so the quantities are those of this answer.
+        """
+
+        def request(ib: IB) -> list[Trade]:
+            wrapper = ib.wrapper
+
+            def seen_open() -> set[int]:
+                return {
+                    kept.order.permId
+                    for kept in wrapper.trades.values()
+                    if kept.serverOrder is not None
+                }
+
+            before = seen_open()
+            for perm_id, kept in list(wrapper.permId2Trade.items()):
+                if kept.serverOrder is None:
+                    del wrapper.permId2Trade[perm_id]
+                    wrapper.trades.pop(perm_id, None)
+            trades = ib.reqCompletedOrders(apiOnly=False)
+            # An open-order message can also arrive while the request runs.
+            seen = before | seen_open()
+            if any(trade.order.permId in seen for trade in trades):
+                # A record was dropped that hid one an open-order message left.
+                message = (
+                    'IB lists a completed order that this connection has seen '
+                    'as open; its quantities can only be read on a new connection'
+                )
+                raise BrokerError(message)
+            return trades
+
+        trades = self._ask('the completed orders', request)
         return completed_from(trades, self._connection.account)
 
     def executions(self) -> list[BrokerExecution]:

@@ -301,11 +301,86 @@ def test_a_cancel_seen_before_the_fill_session_settles_at_once(
     assert desk.ledger.batches_owing_flex(ACCOUNT) == []
 
 
+def test_an_execution_with_another_permanent_id_than_the_ledger_holds_is_not_stored(
+    desk: Desk,
+):
+    """The order is gone from IB's lists; the ledger still knows its permanent id."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{RESTING.perm_id}'
+    desk.ib.open_orders = []
+    desk.ib.executions = [dataclasses.replace(EXECUTION, perm_id=RESTING.perm_id + 1)]
+
+    (needs_owner,) = desk.settle(AFTER)
+
+    assert 'more than one permanent id' in needs_owner
+    assert desk.ledger.fills(REF) == []
+
+
+def test_a_read_with_only_the_order_id_leaves_the_permanent_id(desk: Desk):
+    """The ledger holds the permanent id; an open row without one changes nothing."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    desk.ib.open_orders = [dataclasses.replace(RESTING, perm_id=0)]
+
+    assert desk.settle(BEFORE) == ()
+
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{RESTING.perm_id}'
+
+
+def test_another_client_id_is_still_refused_when_the_permanent_id_is_held(desk: Desk):
+    """An open row with only the order id, under another client id, needs the owner."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    desk.ib.open_orders = [
+        dataclasses.replace(RESTING, perm_id=0, client_id=RESTING.client_id + 1)
+    ]
+
+    (needs_owner,) = desk.settle(BEFORE)
+
+    assert f'client id {RESTING.client_id}' in needs_owner
+
+
+def test_an_executions_permanent_id_is_kept_for_the_next_run(desk: Desk):
+    """First only an execution names the order's permanent id; later another order's does."""
+    first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
+    desk.ib.open_orders = [dataclasses.replace(RESTING, perm_id=0)]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == str(RESTING.order_id)
+    desk.ib.open_orders = []
+    desk.ib.executions = [dataclasses.replace(first, client_id=RESTING.client_id + 1)]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{EXECUTION.perm_id}'
+    other = EXECUTION.perm_id + 1
+    desk.ib.executions = [
+        dataclasses.replace(
+            EXECUTION, execution_id='0000e0d5.6596b4c2.01.01', quantity=6, perm_id=other
+        )
+    ]
+    desk.ib.completed_orders = [done('Filled', 10, perm_id=other)]
+
+    (needs_owner,) = desk.settle(AFTER)
+
+    assert 'more than one permanent id' in needs_owner
+    assert [fill.execution_id for fill in desk.ledger.fills(REF)] == [
+        first.execution_id
+    ]
+
+
 @pytest.mark.parametrize(
     ('change', 'says'),
     [
         (
             {'open': [RESTING], 'completed': [done('Cancelled', 0, perm_id=900002)]},
+            'more than one permanent id',
+        ),
+        (
+            {
+                'completed': [done('Filled', 10)],
+                'executions': [
+                    dataclasses.replace(EXECUTION, perm_id=EXECUTION.perm_id + 1)
+                ],
+            },
             'more than one permanent id',
         ),
         ({'completed': [done('Filled', 10), done('Filled', 10)]}, 'more than once'),

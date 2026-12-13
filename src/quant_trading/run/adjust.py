@@ -21,6 +21,7 @@ from quant_trading.run.rebalance import (
     Context,
     Ending,
     RunStopError,
+    connect,
     say_settled,
     settled_ending,
 )
@@ -233,7 +234,7 @@ def _adjust(context: Context, request: Request) -> Ending:
 
 def adjust(context: Context, request: Request) -> Ending:
     """Run the `adjust` command."""
-    context.ports.broker.connect()
+    connect(context)
     try:
         return _adjust(context, request)
     finally:

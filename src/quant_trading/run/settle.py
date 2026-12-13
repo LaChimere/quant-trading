@@ -404,15 +404,29 @@ def _require_agreement(done: BrokerOrder, merged: int, quantity: int) -> None:
         raise _OwnerNeededError(message)
 
 
+_PERMANENT = 'PERM-'
+"""How a venue order id starts when it is IB's permanent id (section 4.1)."""
+
+
 def _ids(
-    record: OrderRecord, still_open: list[BrokerOrder], completed: list[BrokerOrder]
+    record: OrderRecord,
+    still_open: list[BrokerOrder],
+    completed: list[BrokerOrder],
+    executions: list[BrokerExecution],
 ) -> IbIds | None:
     """Return the ids IB's record gives an order, if it gives any.
+
+    An execution's permanent id is taken when no listed order gives one, so
+    that the ledger holds it for the next run: by then IB may show only
+    another order's executions under the reference. Its client id is not
+    taken: it need not be the one the order was placed under.
 
     A client id of zero on a completed order means IB did not say: ib_async
     leaves it at zero when the message has no such field. The client id then
     comes from an open row, or is the one the ledger already holds. Without
-    any, no ids are stored by this run.
+    any, no ids are stored by this run. A permanent id the ledger holds is
+    never replaced by an order id: a read that gives only the order id
+    keeps it.
     """
     said = [order.client_id for order in still_open]
     said += [order.client_id for order in completed if order.client_id]
@@ -420,9 +434,13 @@ def _ids(
     if client_id is None:
         return None
     listed = still_open + completed
-    for order in listed:
+    for order in [*listed, *executions]:
         if order.perm_id:
-            return IbIds(client_id, f'PERM-{order.perm_id}')
+            return IbIds(client_id, f'{_PERMANENT}{order.perm_id}')
+    held = record.venue_order_id or ''
+    if held.startswith(_PERMANENT):
+        # Stored again as it is, so that the ledger still checks the client id.
+        return IbIds(client_id, held)
     for order in listed:
         if order.order_id:
             return IbIds(client_id, str(order.order_id))
@@ -438,7 +456,22 @@ def _evidence(
     """Build what IB's records show about one unfinished order."""
     still_open = _listed(record, records.open_orders, completed=False)
     completed = _listed(record, records.completed_orders, completed=True)
-    if len({order.perm_id for order in still_open + completed if order.perm_id}) > 1:
+    executions = [
+        execution
+        for execution in records.executions
+        if execution.order_ref == record.client_order_id
+    ]
+    permanent = {
+        row.perm_id for row in [*still_open, *completed, *executions] if row.perm_id
+    }
+    known = record.venue_order_id or ''
+    if known.startswith(_PERMANENT):
+        digits = known.removeprefix(_PERMANENT)
+        if not digits.isascii() or not digits.isdigit():
+            message = 'the ledger holds a permanent id for it that is not a number'
+            raise _OwnerNeededError(message)
+        permanent.add(int(digits))
+    if len(permanent) > 1:
         message = 'IB holds more than one permanent id under its reference'
         raise _OwnerNeededError(message)
     if len(completed) > 1:
@@ -463,7 +496,8 @@ def _evidence(
         later = _covered_later(ledger, record, session, reading)
         if later is not None and done is not None:
             _require_agreement(done, later, record.order.quantity)
-        covered, merged = later is not None, merged if later is None else later
+        # A report that does not settle the order may still have added fills.
+        covered, merged = later is not None, _merged(ledger, record)
     evidence = IbEvidence(
         listed_open=bool(still_open),
         # IB's completion time is not read yet, so only a cancel that this
@@ -475,7 +509,7 @@ def _evidence(
         fill_session_covered=covered,
         merged_fill_quantity=merged,
     )
-    return evidence, _ids(record, still_open, completed)
+    return evidence, _ids(record, still_open, completed, executions)
 
 
 def _recover(
