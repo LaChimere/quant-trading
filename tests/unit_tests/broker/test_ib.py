@@ -531,16 +531,16 @@ def offline_client(monkeypatch: pytest.MonkeyPatch, respond: Any) -> IB:
     return ib
 
 
-def test_figures_of_two_subscriptions_in_one_read_are_refused(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize('second', [{'NetLiquidation': '800'}, {}])
+def test_figures_of_an_earlier_subscription_of_the_same_read_are_not_taken(
+    monkeypatch: pytest.MonkeyPatch, second: dict[str, str]
 ):
-    """ib_async subscribes again by itself after lost data; the read must not mix the two."""
-    answers = iter(
-        [
-            {'NetLiquidation': '1000', 'TotalCashValue': '500'},
-            {'NetLiquidation': '800'},
-        ]
-    )
+    """ib_async subscribes again by itself after lost data; only the last answer counts.
+
+    The first subscription answers in full, the second with the net value
+    alone or with nothing: the cash of the first is not read.
+    """
+    answers = iter([{'NetLiquidation': '1000', 'TotalCashValue': '500'}, second])
 
     def respond(request_id: int, group: str, tags: str) -> None:
         del group, tags
@@ -564,22 +564,24 @@ def test_a_summary_that_fails_puts_ib_asyncs_callback_back(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Also when the cancel fails too; the request's own failure is the one reported."""
+    cancelled: list[int] = []
 
     def respond(request_id: int, group: str, tags: str) -> None:
         del request_id, group, tags
-        raise TimeoutError
 
     def cancel(request_id: int) -> None:
-        del request_id
+        cancelled.append(request_id)
         raise BrokenPipeError
 
     ib = offline_client(monkeypatch, respond)
     monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
-    broker = IbBroker(CONNECTION, gateway=ib)
+    connection = dataclasses.replace(CONNECTION, request_seconds=0.05)
+    broker = IbBroker(connection, gateway=ib)
     broker.connect()
 
     with pytest.raises(BrokerError, match='did not answer'):
         broker.account_summary()
+    assert cancelled == [1]
     assert ib.wrapper.accountSummary.__name__ == 'accountSummary'
 
 

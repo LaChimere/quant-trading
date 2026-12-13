@@ -419,8 +419,8 @@ class IbBroker:
         a row is kept only when it names this request. A figure that IB
         leaves out this time is then missing: it is neither the one an
         earlier request was given nor a late row of that request. ib_async
-        subscribes again by itself after IB reports lost data; rows of two
-        subscriptions in one read are refused.
+        subscribes again by itself after IB reports lost data; a read that
+        kept a row of any subscription but the last is refused.
         """
 
         def request(ib: IB) -> list[AccountValue]:
@@ -446,6 +446,7 @@ class IbBroker:
                 try:
                     ib.reqAccountSummary()
                     rows = ib.accountSummary(self._connection.account)
+                    live = wrapper.subscriptions.account_summary()
                 finally:
                     wrapper.accountSummary = keep
             except BaseException:
@@ -454,8 +455,9 @@ class IbBroker:
                     ib.cancelAccountSummary()
                 raise
             ib.cancelAccountSummary()
-            if len(answered) > 1:
-                # ib_async asks again by itself when IB says data was lost.
+            if answered - ({live.reqId} if live is not None else set()):
+                # ib_async subscribes again by itself when IB says data was
+                # lost; the rows it kept are then not the last answer alone.
                 message = (
                     'the account summary was asked for again while it was read, '
                     'so its figures are not from one answer'
