@@ -64,6 +64,20 @@ class KillLedger(Protocol):
         """Set or clear the account's kill switch, with the reason."""
         ...
 
+    def kill_switch_is_set(self, account: str) -> bool:
+        """Tell whether the account's kill switch is set."""
+        ...
+
+    def kill_switch_mark(self, account: str) -> int:
+        """Return a mark of the account's last kill-switch record."""
+        ...
+
+    def clear_kill_switch(
+        self, account: str, *, mark: int, reason: str, at: datetime
+    ) -> bool:
+        """Clear the kill switch unless a record was written since the mark."""
+        ...
+
     def account_orders(self, account: str) -> Sequence[LedgerOrder]:
         """Return every order of the account."""
         ...
@@ -136,6 +150,9 @@ class Tools:
     send_signal: Callable[[int, int], None] = os.kill
     say: Callable[[str], None] = _silent
     """Show one line of progress; the tool can run for minutes."""
+    ledger_errors: tuple[type[Exception], ...] = (OSError, ValueError)
+    """How a write to the ledger can fail; the caller adds its database's
+    own error, which this module does not import."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,15 +439,60 @@ def kill(
         )
         tools.say(f'{no_lock}; cancelling all the same')
         report = cancel_orders(account, client_id, ledger, timing, tools)
-        return CancelReport(
-            report.cancels_sent,
-            report.still_listed,
-            report.unsettled,
-            report.quiet,
-            f'{no_lock}; {report.problem}' if report.problem else no_lock,
-        )
+        # Without the lock a clearing may be anywhere. One more record undoes
+        # a clearing that finished and outdates the mark of one that has not.
+        failed = _set_again(account, reason, ledger, tools, always=True)
+        return _noting(_noting(report, no_lock), failed)
     with lock:
-        return cancel_orders(account, client_id, ledger, timing, tools)
+        # A clearing that held the run lock when the flag was set may have
+        # cleared it since. Under the lock no clearing can follow. When the
+        # flag cannot be set again, the cancels are sent all the same.
+        failed = _set_again(account, reason, ledger, tools)
+        return _noting(cancel_orders(account, client_id, ledger, timing, tools), failed)
+
+
+def _noting(report: CancelReport, note: str) -> CancelReport:
+    """Return the report with one more thing that failed, so that it is not confirmed."""
+    if not note:
+        return report
+    return CancelReport(
+        report.cancels_sent,
+        report.still_listed,
+        report.unsettled,
+        report.quiet,
+        f'{note}; {report.problem}' if report.problem else note,
+    )
+
+
+def _set_again(
+    account: str,
+    reason: str,
+    ledger: KillLedger,
+    tools: Tools,
+    *,
+    always: bool = False,
+) -> str:
+    """Set the kill switch once more if a clearing took it back; say what failed.
+
+    With `always` a record is written also when the flag is still set.
+    """
+    try:
+        was_set = ledger.kill_switch_is_set(account)
+        if was_set and not always:
+            return ''
+        ledger.set_kill_switch(
+            account, is_set=True, reason=reason or NO_REASON, at=tools.now()
+        )
+    except tools.ledger_errors as error:
+        failed = (
+            'the kill switch may have been cleared meanwhile and could not be '
+            f'looked at or set again ({type(error).__name__})'
+        )
+        tools.say(failed)
+        return failed
+    if not was_set:
+        tools.say('the kill switch was cleared meanwhile and is set again')
+    return ''
 
 
 def cancel_one(
@@ -477,14 +539,22 @@ def clear(
     lock_path: Path,
     timing: Timing,
     tools: Tools,
+    *,
+    mark: int | None = None,
 ) -> ClearReport:
     """Clear the account's kill switch, if nothing of the program is open.
+
+    `mark` is the kill-switch record the caller saw set and means to clear;
+    without it the last record is taken once the lock is held. A record
+    written after the mark keeps the flag.
 
     It waits for the run lock and raises `RunLockHeldError` when the wait is
     over. It clears only when IB lists no program order and the ledger holds
     no order as `planned` or `submit_unknown`, and records the reason.
     """
     with RunLock.acquire(lock_path, wait_seconds=timing.lock_seconds):
+        if mark is None:
+            mark = ledger.kill_switch_mark(account)
         orders = ledger.account_orders(account)
         is_program_order = _program_refs(orders)
         unsettled = tuple(
@@ -510,8 +580,11 @@ def clear(
             listed = None
             problem = type(error).__name__
         cleared = listed == () and not unsettled
-        if cleared:
-            ledger.set_kill_switch(
-                account, is_set=False, reason=reason or NO_REASON, at=tools.now()
-            )
+        if cleared and not ledger.clear_kill_switch(
+            account, mark=mark, reason=reason or NO_REASON, at=tools.now()
+        ):
+            # A kill came in while this looked, since it does not wait for
+            # the lock; or another clearing did, and the flag is off already.
+            cleared = False
+            problem = 'another kill-switch record was written while this looked'
         return ClearReport(cleared, listed, unsettled, problem)

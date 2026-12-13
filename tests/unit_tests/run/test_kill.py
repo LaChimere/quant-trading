@@ -6,9 +6,10 @@ run start a real process that holds the run lock.
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -112,6 +113,7 @@ class World:
             monotonic=self.clock.monotonic,
             sleep=self.clock.sleep,
             send_signal=self.send_signal,
+            ledger_errors=(OSError, ValueError, sqlite3.Error),
         )
 
     def open_canceller(self, client_id: int) -> SimulatedCanceller:
@@ -270,6 +272,106 @@ def test_the_flag_is_set_and_committed_before_the_run_is_signalled(
     kill.kill(ACCOUNT, CLIENT, 'drill', world.ledger, world.lock_path, timing, tools)
 
     assert seen == [True]
+
+
+def test_a_clearing_between_the_flag_and_the_lock_does_not_undo_the_kill(world: World):
+    """The flag is set before the lock is taken; a clearing in between is set again."""
+    said: list[str] = []
+
+    def say(line: str) -> None:
+        said.append(line)
+        if line == 'the kill switch is set':
+            cleared = kill.clear(
+                ACCOUNT, CLIENT, 'too early', world.ledger, world.lock_path, TIMING,
+                world.tools,
+            )  # fmt: skip
+            assert cleared.cleared
+
+    report = kill.kill(
+        ACCOUNT,
+        CLIENT,
+        'drill',
+        world.ledger,
+        world.lock_path,
+        TIMING,
+        replace(world.tools, say=say),
+    )
+
+    assert report.confirmed
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+    assert 'the kill switch was cleared meanwhile and is set again' in said
+
+
+def test_a_clearing_that_began_before_a_kill_leaves_its_flag(world: World):
+    """The clearing holds the lock and has looked; a kill it cannot wait for sets the flag."""
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='first', at=NOW)
+
+    def during_the_look(client_id: int) -> SimulatedCanceller:
+        world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='second', at=NOW)
+        return world.open_canceller(client_id)
+
+    report = kill.clear(
+        ACCOUNT,
+        CLIENT,
+        'all clear',
+        world.ledger,
+        world.lock_path,
+        TIMING,
+        replace(world.tools, open_canceller=during_the_look),
+    )
+
+    assert not report.cleared
+    assert report.problem == 'another kill-switch record was written while this looked'
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
+def test_a_clearing_clears_only_the_record_its_caller_saw(world: World):
+    """The command saw the first kill; a second one before the lock is kept."""
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='first', at=NOW)
+    seen = world.ledger.kill_switch_mark(ACCOUNT)
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='second', at=NOW)
+
+    report = kill.clear(
+        ACCOUNT, CLIENT, 'all clear', world.ledger, world.lock_path, TIMING,
+        world.tools, mark=seen,
+    )  # fmt: skip
+
+    assert not report.cleared
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
+def test_a_flag_that_cannot_be_set_again_does_not_hold_the_cancels_back(world: World):
+    """The ledger is busy when kill looks again: the order is cancelled, nothing confirmed."""
+    world.batch(1)
+    writer = sqlite3.connect(world.ledger_path)
+    world.ledger._db.execute('PRAGMA busy_timeout=1')  # a short wait
+
+    def say(line: str) -> None:
+        if line == 'the kill switch is set':
+            cleared = kill.clear(
+                ACCOUNT, CLIENT, 'too early', world.ledger, world.lock_path, TIMING,
+                world.tools,
+            )  # fmt: skip
+            assert cleared.cleared
+            world.ib(listed(1))
+            writer.execute('BEGIN IMMEDIATE')
+
+    try:
+        report = kill.kill(
+            ACCOUNT,
+            CLIENT,
+            'drill',
+            world.ledger,
+            world.lock_path,
+            TIMING,
+            replace(world.tools, say=say),
+        )
+    finally:
+        writer.close()
+
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert not report.confirmed
+    assert 'could not be looked at or set again' in report.problem
 
 
 def test_the_tool_holds_the_run_lock_while_it_cancels_and_gives_it_back(world: World):
@@ -525,6 +627,19 @@ def test_a_cancel_the_ledger_cannot_record_is_sent_all_the_same(world: World):
         ) -> None:
             world.ledger.set_kill_switch(account, is_set=is_set, reason=reason, at=at)
 
+        def kill_switch_is_set(self, account: str) -> bool:
+            return world.ledger.kill_switch_is_set(account)
+
+        def kill_switch_mark(self, account: str) -> int:
+            return world.ledger.kill_switch_mark(account)
+
+        def clear_kill_switch(
+            self, account: str, *, mark: int, reason: str, at: datetime
+        ) -> bool:
+            return world.ledger.clear_kill_switch(
+                account, mark=mark, reason=reason, at=at
+            )
+
         def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
             return world.ledger.account_orders(account)
 
@@ -733,6 +848,8 @@ def test_a_run_that_may_not_be_signalled_is_reported_and_the_cancels_are_still_t
     assert report.confirmed is False
     assert report.cancels_sent == (f'{BATCH}-1',)
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+    # Two records: the flag, and one more that outdates any clearing's mark.
+    assert world.ledger.kill_switch_mark(ACCOUNT) == 2
 
 
 def test_a_holder_that_is_gone_before_the_signal_is_fine(
@@ -947,6 +1064,23 @@ class Recording:
         self, account: str, *, is_set: bool, reason: str, at: datetime
     ) -> None:
         """Take the flag and keep nothing of it."""
+
+    def kill_switch_is_set(self, account: str) -> bool:
+        """Say that the flag is set, as it was just taken."""
+        del account
+        return True
+
+    def kill_switch_mark(self, account: str) -> int:
+        """Keep no records, so there is nothing to mark."""
+        del account
+        return 0
+
+    def clear_kill_switch(
+        self, account: str, *, mark: int, reason: str, at: datetime
+    ) -> bool:
+        """Take the clearing and keep nothing of it."""
+        del account, mark, reason, at
+        return True
 
     def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
         """Return the held orders, whatever the account."""

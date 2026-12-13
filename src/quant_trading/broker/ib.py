@@ -156,13 +156,16 @@ def positions_from(rows: Iterable[Position], account: str) -> dict[int, int]:
     A short position is returned as it is, for the checks to stop on.
     """
     held: dict[int, int] = {}
+    seen: set[int] = set()
     for row in rows:
         _own('a position', row.account, account)
         contract_id = _id("a position's contract", row.contract.conId, minimum=1)
         shares = _whole('a position', row.position, minimum=-MAX_SHARES)
-        if contract_id in held:
+        # A second row is refused also when one of the two says zero.
+        if contract_id in seen:
             message = 'IB reports two positions in one contract'
             raise BrokerError(message)
+        seen.add(contract_id)
         if shares:
             held[contract_id] = shares
     return dict(sorted(held.items()))
@@ -178,12 +181,16 @@ def order_from(trade: Trade, account: str, *, completed: bool) -> BrokerOrder:
     kind = 'a completed order' if completed else 'an open order'
     order, status = trade.order, trade.orderStatus
     _own(kind, order.account, account)
-    side = _ORDER_SIDES.get(order.action)
+    side = _ORDER_SIDES.get(order.action) if type(order.action) is str else None
     if side is None:
         message = f'IB reports {kind} that is neither a buy nor a sell'
         raise BrokerError(message)
-    if not status.status:
+    if type(status.status) is not str or not status.status:
         message = f'IB reports {kind} without a status'
+        raise BrokerError(message)
+    texts = (order.orderRef, order.orderType, order.tif)
+    if any(type(text) is not str for text in texts):
+        message = f'IB reports {kind} with a reference, type or time in force that is not text'
         raise BrokerError(message)
     filled = order.filledQuantity if completed else status.filled
     if completed and order.totalQuantity is None:
@@ -646,6 +653,12 @@ class IbCanceller:
                 order.client_id == self._connection.client_id
                 and order.order_id is not None
             ):
+                if order.order_id in held:
+                    # A cancel names an order by this id: which of the two?
+                    message = (
+                        'IB lists two open orders of this client under one order id'
+                    )
+                    raise BrokerError(message)
                 held[order.order_id] = (order, trade.order)
         self._listed = held
         return listed

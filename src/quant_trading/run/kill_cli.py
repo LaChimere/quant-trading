@@ -168,11 +168,12 @@ def _kill(arguments: Namespace, work: _Work) -> tuple[int, str]:
     if report.quiet and report.still_listed == () and not report.problem:
         # IB lists nothing; only the ledger has orders that a run must settle.
         return 1, (
-            'stopped: the kill switch is set and IB lists no program order, but '
+            f'stopped: {_flag(work)} and IB lists no program order, but '
             'the ledger holds orders that are not settled; run settle, then clear'
         )
+    # Read again: when something failed, the flag itself may be what failed.
     return 1, (
-        'stopped: the kill switch is set, but it is not confirmed that no '
+        f'stopped: {_flag(work)}, but it is not confirmed that no '
         f'program order is working; {_FALLBACK}'
     )
 
@@ -214,6 +215,10 @@ def _cancel(arguments: Namespace, work: _Work) -> tuple[int, str]:
 
 
 def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
+    # The mark is taken before the flag is read, and the clearing clears only
+    # that record: a kill that comes after this line, also while the command
+    # waits for the run lock, is kept.
+    mark = work.ledger.kill_switch_mark(work.account)
     if not work.ledger.kill_switch_is_set(work.account):
         return 0, 'the kill switch was not set; nothing was changed'
     try:
@@ -225,13 +230,15 @@ def _clear(arguments: Namespace, work: _Work) -> tuple[int, str]:
             work.lock,
             work.timing,
             work.tools,
+            mark=mark,
         )
     except OSError as error:
         return 1, f'stopped: {_no_lock(error)}; the kill switch stays set'
     _show(work.screen, report.still_listed, report.unsettled, report.problem)
     if report.cleared:
         return 0, 'kill switch cleared'
-    return 1, 'stopped: the kill switch stays set'
+    # Read, not assumed: another clearing may have cleared it meanwhile.
+    return 1, f'stopped: nothing was cleared by this command; {_flag(work)}'
 
 
 _STEPS = {KILL: _kill, CANCEL: _cancel, CLEAR: _clear}
@@ -250,7 +257,10 @@ def _under_ledger(
         # The ledger's own message names the file, and its path is not shown.
         return 1, f'stopped: the ledger cannot be opened: {type(error).__name__}'
     tools = kill.Tools(
-        open_canceller=ports.open_canceller, now=ports.now, say=screen.say
+        open_canceller=ports.open_canceller,
+        now=ports.now,
+        say=screen.say,
+        ledger_errors=(OSError, ValueError, sqlite3.Error),
     )
     try:
         # The procedures meet the same failure at the lock and report it.

@@ -1462,6 +1462,39 @@ class Ledger:
         with self._transaction():
             self._db.execute('INSERT INTO kill_switch_event VALUES (?, ?, ?, ?)', row)
 
+    def kill_switch_mark(self, account: str) -> int:
+        """Return a mark of the account's last kill-switch record, 0 without one.
+
+        A clearing hands it back to `clear_kill_switch`, which then clears
+        only if no record was written since.
+        """
+        row = self._db.execute(
+            'SELECT COALESCE(MAX(rowid), 0) FROM kill_switch_event WHERE account = ?',
+            (_text('account', account),),
+        ).fetchone()
+        return int(row[0])
+
+    def clear_kill_switch(
+        self, account: str, *, mark: int, reason: str, at: datetime
+    ) -> bool:
+        """Clear the account's kill switch unless a record was written since `mark`.
+
+        The look and the record are one write transaction. A kill switch that
+        was set again while a clearing checked the account is thereby kept:
+        nothing is recorded and the answer is False.
+        """
+        row = (
+            _text('account', account),
+            _moment('at', at),
+            _flag('is_set', False),  # noqa: FBT003 - the record's own field
+            _text('reason', reason),
+        )
+        with self._transaction():
+            if self.kill_switch_mark(account) != mark:
+                return False
+            self._db.execute('INSERT INTO kill_switch_event VALUES (?, ?, ?, ?)', row)
+        return True
+
     def kill_switch_is_set(self, account: str) -> bool:
         """Tell whether the account's kill switch is set; the last record written decides."""
         row = self._db.execute(
