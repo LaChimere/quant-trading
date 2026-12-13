@@ -32,6 +32,7 @@ from ib_async.order import OrderState
 from quant_trading.broker.ib import (
     Connection,
     IbBroker,
+    IbCanceller,
     bars_from,
     completed_from,
     execution_from,
@@ -586,6 +587,52 @@ def test_an_open_order_message_during_the_completed_request_refuses_the_order():
 
     with pytest.raises(BrokerError, match='seen as open'):
         broker.completed_orders()
+
+
+@pytest.mark.parametrize('shares', [('0', '8'), ('8', '0'), ('0', '0')])
+def test_two_position_rows_in_one_contract_are_refused_also_with_a_zero(
+    shares: tuple[str, str],
+):
+    """Whichever comes first: a zero row and a row with shares contradict each other."""
+    with pytest.raises(BrokerError, match='two positions in one contract'):
+        positions_from([position(count) for count in shares], ACCOUNT)
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'action': []},
+        {'orderRef': ['qt-paper-1-1']},
+        {'orderRef': None},
+        {'orderType': 5},
+        {'tif': 5},
+        {'status': ['Submitted']},
+    ],
+)
+def test_an_open_order_with_a_field_that_is_not_text_stops_the_list(
+    changes: dict[str, Any],
+):
+    """A broker error like any unreadable value, not a bare error of Python's."""
+    with pytest.raises(BrokerError):
+        order_from(open_trade(**changes), ACCOUNT, completed=False)
+
+
+def test_a_completed_order_with_a_field_that_is_not_text_stops_the_list():
+    """The same rule as for an open order: recovery stops on it."""
+    with pytest.raises(BrokerError, match='not text'):
+        completed_from([completed_trade(orderRef=['qt-paper-1-1'])], ACCOUNT)
+
+
+def test_two_open_orders_under_one_order_id_cannot_be_told_apart_for_a_cancel():
+    """A cancel names an order by its id, so the list is refused."""
+    gateway = FakeGateway(
+        reqAllOpenOrders=[open_trade(), open_trade(contract_id=SPY + 1)]
+    )
+    canceller = IbCanceller(CONNECTION, gateway=cast('IB', gateway))
+    canceller.connect()
+
+    with pytest.raises(BrokerError, match='under one order id'):
+        canceller.listed_orders()
 
 
 def test_two_account_types_for_one_account_are_refused():
