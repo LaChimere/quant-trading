@@ -1,6 +1,7 @@
 """The data checks of design section 4.6, rules 1 to 6, on synthetic series."""
 
 import dataclasses
+import decimal
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import polars as pl
 import pytest
 
+from quant_trading.common.checks import EXACT
 from quant_trading.data.checks import (
     CheckLimits,
     CheckOutcome,
@@ -849,3 +851,19 @@ def test_a_day_yfinance_lacks_says_nothing_about_a_dividend_on_it():
         for failure in check_download(evidence, LIMITS).failures
         if failure.rule is Rule.YFINANCE
     ]
+
+
+def test_a_jump_is_reported_under_a_callers_exact_context():
+    """3 to 4 is no finite decimal fraction; the finding needs no division."""
+    limits = dataclasses.replace(LIMITS, largest_daily_move=Decimal('0.25'))
+    evidence = Evidence(
+        flat(THREE_DAYS, ['3', '3', '4']), None, None, THREE_DAYS, THREE_DAYS[-1]
+    )
+
+    with decimal.localcontext(EXACT):
+        outcome = check_download(evidence, limits)
+
+    assert any(
+        failure.rule is Rule.JUMP and 'from 3.000000 to 4.000000' in failure.message
+        for failure in outcome.failures
+    )

@@ -245,12 +245,14 @@ def _jumps(found: _Findings, new: Download, limit: Decimal) -> None:
                 within = abs(close - before) <= abs(before) * limit
             if within:
                 continue
-            move = abs(close / before - 1)
+            # The prices themselves: a rounded percentage can read as the
+            # limit, and a division could fail under a caller's context.
             found.fail(
                 Rule.JUMP,
                 series,
                 day,
-                f'the close moved by {move:.4%}, above {limit:.4%}',
+                f'the close moved from {before} to {close}, by more than '
+                f'{float(limit):.10%}',
             )
 
 
