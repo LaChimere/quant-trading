@@ -19,6 +19,7 @@ from quant_trading.run.rebalance import (
     Context,
     Ending,
     RunStopError,
+    connect,
     say_settled,
     settled_ending,
 )
@@ -171,7 +172,16 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
         return Ending(1, f'stopped: order {name} was left as it is')
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
-    reason = can_still_fill(ledger, record, read_records(broker), context.now())
+    records = read_records(broker)
+    recover(ledger, context.account, records, context.reading())
+    record = _order(context, name)
+    if record.state in FINAL_ORDER_STATES:
+        return Ending(
+            0,
+            f'nothing to resolve: since the question IB settled order {name} as '
+            f'{record.state} with {record.filled_quantity} filled',
+        )
+    reason = can_still_fill(ledger, record, records, context.now())
     if reason:
         return Ending(
             1,
@@ -192,7 +202,7 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
 
 def resolve(context: Context, resolution: Resolution) -> Ending:
     """Run the `resolve` command for one order."""
-    context.ports.broker.connect()
+    connect(context)
     try:
         return _resolve(context, resolution)
     finally:

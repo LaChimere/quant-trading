@@ -137,6 +137,9 @@ def summary_from(values: Iterable[AccountValue], account: str) -> AccountSummary
         message = "IB reports the account's figures in more than one currency, or none"
         raise BrokerError(message)
     types = [row.value for row in rows if row.tag == _ACCOUNT_TYPE_TAG]
+    if len(set(types)) > 1:
+        message = 'IB reports more than one account type for the account'
+        raise BrokerError(message)
     return AccountSummary(
         account_type=types[0] if types else None,
         currency=currencies.pop(),

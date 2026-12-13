@@ -438,7 +438,13 @@ def _evidence(
     """Build what IB's records show about one unfinished order."""
     still_open = _listed(record, records.open_orders, completed=False)
     completed = _listed(record, records.completed_orders, completed=True)
-    if len({order.perm_id for order in still_open + completed if order.perm_id}) > 1:
+    permanent = {order.perm_id for order in still_open + completed if order.perm_id}
+    permanent |= {
+        execution.perm_id
+        for execution in records.executions
+        if execution.order_ref == record.client_order_id and execution.perm_id
+    }
+    if len(permanent) > 1:
         message = 'IB holds more than one permanent id under its reference'
         raise _OwnerNeededError(message)
     if len(completed) > 1:
@@ -463,7 +469,8 @@ def _evidence(
         later = _covered_later(ledger, record, session, reading)
         if later is not None and done is not None:
             _require_agreement(done, later, record.order.quantity)
-        covered, merged = later is not None, merged if later is None else later
+        # A report that does not settle the order may still have added fills.
+        covered, merged = later is not None, _merged(ledger, record)
     evidence = IbEvidence(
         listed_open=bool(still_open),
         # IB's completion time is not read yet, so only a cancel that this

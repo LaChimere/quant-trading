@@ -511,6 +511,14 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
         broker.account_summary()
 
 
+def test_two_account_types_for_one_account_are_refused():
+    """A paper check that read the first of them could pass a live account."""
+    rows = [*SUMMARY, value('AccountType', 'LIVE', 'BASE')]
+
+    with pytest.raises(BrokerError, match='more than one account type'):
+        summary_from(rows, ACCOUNT)
+
+
 def offline_client(monkeypatch: pytest.MonkeyPatch, respond: Any) -> IB:
     """Return ib_async's own client with its sending replaced, connected to nothing."""
     ib = IB()

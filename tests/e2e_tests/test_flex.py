@@ -200,6 +200,20 @@ def test_a_fill_flex_shows_under_an_altered_reference_goes_to_the_owner(
     assert order_state(scene, order) == (OrderState.FILLED, SHARES)
 
 
+def test_fills_an_unproven_report_adds_are_counted_on_the_order_at_once(scene: Scene):
+    """The report does not settle the order, and the 7 shares it shows are on its row."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene, fills={ORDER: 7})
+    tuesdays_report(scene, *(as_trade(execution) for execution in scene.ib.executions))
+    forget(scene)
+    scene.set_clock(eastern(TUESDAY, '12:00'))
+
+    ran = scene.run('settle')
+
+    assert ran.status == 1
+    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 7)
+
+
 def test_a_filled_order_an_unproven_report_does_not_show_is_not_expired(scene: Scene):
     """IB holds the shares and the report is empty: no difference, and resolve works."""
     filled_on_monday(scene)

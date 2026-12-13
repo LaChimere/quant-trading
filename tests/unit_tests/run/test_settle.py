@@ -308,6 +308,15 @@ def test_a_cancel_seen_before_the_fill_session_settles_at_once(
             {'open': [RESTING], 'completed': [done('Cancelled', 0, perm_id=900002)]},
             'more than one permanent id',
         ),
+        (
+            {
+                'completed': [done('Filled', 10)],
+                'executions': [
+                    dataclasses.replace(EXECUTION, perm_id=EXECUTION.perm_id + 1)
+                ],
+            },
+            'more than one permanent id',
+        ),
         ({'completed': [done('Filled', 10), done('Filled', 10)]}, 'more than once'),
         (
             {'open': [dataclasses.replace(RESTING, side=Side.SELL)]},

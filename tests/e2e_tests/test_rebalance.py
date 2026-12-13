@@ -817,6 +817,28 @@ def test_a_paper_run_stops_on_an_account_type_that_reads_as_live(
         assert ran.status == 0
 
 
+@pytest.mark.parametrize('command', ['settle', 'run'])
+def test_a_live_account_type_under_a_paper_file_changes_nothing(
+    scene: Scene, command: str
+):
+    """The paper check comes before step a: the filled order is not even recorded."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    state = scene.ib
+    state.summary = dataclasses.replace(state.summary, account_type='LIVE')
+    scene.change_ib(state)
+
+    ran = scene.run(command)
+
+    assert ran.status == 1
+    assert ran.last_line == (
+        'stopped: the configuration says paper and IB reports an account type '
+        'that reads as live'
+    )
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
+    assert batch_state(scene) is BatchState.SENT
+
+
 def test_an_account_in_another_currency_stops_the_run(scene: Scene):
     """Cash in yen is not compared with prices in dollars: nothing is prepared."""
     state = scene.ib

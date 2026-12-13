@@ -420,6 +420,31 @@ def test_an_interrupt_at_the_question_leaves_the_order(scene: Scene):
     assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
 
 
+def test_an_order_ib_settles_during_the_question_is_settled_by_ib(scene: Scene):
+    """IB's record of a fill that shows after the question wins over the owner's word."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    shown = scene.ib
+    hidden = scene.ib
+    hidden.completed_orders.clear()
+    hidden.executions.clear()
+    scene.change_ib(hidden)
+    waiting = scene.start_until_asked(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+    scene.change_ib(shown)
+
+    ran = scene.answer(waiting, f'{ORDER}\n')
+
+    assert (ran.status, ran.last_line) == (
+        0,
+        f'nothing to resolve: since the question IB settled order {ORDER} as '
+        f'filled with {SHARES} filled',
+    )
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+
+
 def test_an_order_that_appears_at_ib_during_the_question_is_left(scene: Scene):
     """The owner may take any time to answer, so IB is read again after the answer."""
     waiting = waiting_at_the_question(scene)
@@ -437,4 +462,4 @@ def test_an_order_that_appears_at_ib_during_the_question_is_left(scene: Scene):
         1,
         LISTED_SINCE,
     )
-    assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, 0)
+    assert order_state(scene) == (OrderState.SUBMITTED, 0)
