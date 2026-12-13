@@ -156,7 +156,10 @@ def _ledger(config: StatusConfig, screen: Screen) -> tuple[int, list[str]] | str
     """Read the ledger; return what blocks, or the last line of a failed read."""
     path = config.ledger
     try:
-        if not path.exists():
+        try:
+            # Not `exists`, which also says no when the folder cannot be read.
+            path.stat()
+        except FileNotFoundError:
             screen.say('ledger: none yet')
             return 0, []
         ledger = Ledger.open_read_only(path)

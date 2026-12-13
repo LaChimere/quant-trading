@@ -744,7 +744,9 @@ def test_a_run_that_lost_its_lock_sends_nothing(scene: Scene):
     ran = scene.approve(BATCH)
 
     assert ran.status == 1
-    assert 'no longer holds the run lock' in ran.last_line
+    assert 'no longer holds its run lock' in ran.last_line
+    assert ACCOUNT not in ran.output
+    assert ACCOUNT not in scene.report(BATCH)
     assert batch_state(scene) is BatchState.STOPPED
     assert sent_orders(scene.sim) == []
 
