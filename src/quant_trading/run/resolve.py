@@ -7,6 +7,7 @@ records as every run does, so that an order IB can settle is settled by IB
 and not by the owner, and it refuses an order that may still fill.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 
 from quant_trading.ledger.store import OrderUpdate
@@ -154,17 +155,17 @@ def _reason(needs_owner: list[str], name: str) -> str:
 def _shown(records: IbRecords, name: str) -> tuple[object, ...]:
     """Return what IB's completed orders and executions show under one reference.
 
-    The open list is left out: an order that appears there is judged by
-    `can_still_fill`, with a line of its own.
+    Counted and without their order: one more copy of a row is a change, a
+    reordering is not. The open list is left out: an order that appears
+    there is judged by `can_still_fill`, with a line of its own.
     """
-    return (
-        frozenset(
-            order for order in records.completed_orders if order.order_ref == name
-        ),
-        frozenset(
-            execution for execution in records.executions if execution.order_ref == name
-        ),
+    completed = Counter(
+        order for order in records.completed_orders if order.order_ref == name
     )
+    executions = Counter(
+        execution for execution in records.executions if execution.order_ref == name
+    )
+    return completed, executions
 
 
 def _resolve(context: Context, resolution: Resolution) -> Ending:

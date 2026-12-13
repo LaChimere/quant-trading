@@ -317,10 +317,25 @@ def test_an_execution_with_another_permanent_id_than_the_ledger_holds_is_not_sto
     assert desk.ledger.fills(REF) == []
 
 
+def test_a_read_with_only_the_order_id_leaves_the_permanent_id(desk: Desk):
+    """The ledger holds the permanent id; an open row without one changes nothing."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    desk.ib.open_orders = [dataclasses.replace(RESTING, perm_id=0)]
+
+    assert desk.settle(BEFORE) == ()
+
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{RESTING.perm_id}'
+
+
 def test_an_executions_permanent_id_is_kept_for_the_next_run(desk: Desk):
     """First only an execution names the order's permanent id; later another order's does."""
     first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
-    desk.ib.executions = [first]
+    desk.ib.open_orders = [dataclasses.replace(RESTING, perm_id=0)]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == str(RESTING.order_id)
+    desk.ib.open_orders = []
+    desk.ib.executions = [dataclasses.replace(first, client_id=RESTING.client_id + 1)]
     desk.settle(BEFORE)
     assert desk.ledger.order(REF).venue_order_id == f'PERM-{EXECUTION.perm_id}'
     other = EXECUTION.perm_id + 1
@@ -532,9 +547,8 @@ def test_a_completed_order_without_a_client_id_does_not_contradict_the_ledger(
     assert desk.settle(AFTER) == ()
 
     assert desk.order == (OrderState.FILLED, QUANTITY)
-    # Without an acknowledgment the id is the one the execution names.
     assert desk.ledger.order(REF).client_id == (
-        RESTING.client_id if acknowledged else EXECUTION.client_id
+        RESTING.client_id if acknowledged else None
     )
 
 

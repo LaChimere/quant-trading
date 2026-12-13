@@ -516,17 +516,22 @@ class IbBroker:
 
         def request(ib: IB) -> list[Trade]:
             wrapper = ib.wrapper
-            seen_open = {
-                kept.order.permId
-                for kept in wrapper.trades.values()
-                if kept.serverOrder is not None
-            }
+
+            def seen_open() -> set[int]:
+                return {
+                    kept.order.permId
+                    for kept in wrapper.trades.values()
+                    if kept.serverOrder is not None
+                }
+
+            before = seen_open()
             for perm_id, kept in list(wrapper.permId2Trade.items()):
                 if kept.serverOrder is None:
                     del wrapper.permId2Trade[perm_id]
                     wrapper.trades.pop(perm_id, None)
             trades = ib.reqCompletedOrders(apiOnly=False)
-            if any(trade.order.permId in seen_open for trade in trades):
+            # An open-order message can also arrive while the request runs.
+            if any(trade.order.permId in before | seen_open() for trade in trades):
                 # A record was dropped that hid one an open-order message left.
                 message = (
                     'IB lists a completed order that this connection has seen '

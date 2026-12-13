@@ -558,6 +558,36 @@ def test_a_completed_order_read_again_has_the_quantities_of_the_second_answer():
     assert [order.filled_quantity for order in first + second] == [0, 3]
 
 
+def test_an_open_order_message_during_the_completed_request_refuses_the_order():
+    """ib_async's own wrapper, offline: the open-order message comes after the completed one."""
+    wrapper = IB().wrapper
+
+    class Replaying(FakeGateway):
+        @override
+        def reqCompletedOrders(self, **named: Any) -> Any:
+            del named
+            order = completed_trade().order
+            wrapper.completedOrder(
+                Contract(conId=SPY), order, OrderState(completedStatus='Filled')
+            )
+            resting = open_trade().order
+            wrapper.openOrder(
+                resting.orderId,
+                Contract(conId=SPY),
+                resting,
+                OrderState(status='Submitted'),
+            )
+            return [wrapper.permId2Trade[order.permId]]
+
+    gateway = Replaying()
+    gateway.wrapper = wrapper
+    broker = IbBroker(CONNECTION, gateway=cast('IB', gateway))
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='seen as open'):
+        broker.completed_orders()
+
+
 def test_two_account_types_for_one_account_are_refused():
     """A paper check that read the first of them could pass a live account."""
     rows = [*SUMMARY, value('AccountType', 'LIVE', 'BASE')]

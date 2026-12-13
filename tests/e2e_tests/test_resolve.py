@@ -506,6 +506,27 @@ def test_a_fill_that_shows_under_an_unchanged_conflict_voids_the_answer(scene: S
     assert order_state(scene)[0] not in {OrderState.EXPIRED, OrderState.FILLED}
 
 
+def test_one_more_copy_of_a_completed_row_voids_the_answer(scene: Scene):
+    """Two equal completed rows before the question, three after: the records changed."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    twice = scene.ib
+    twice.completed_orders *= 2
+    scene.change_ib(twice)
+    waiting = scene.start_until_asked(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+    twice.completed_orders.append(twice.completed_orders[0])
+    scene.change_ib(twice)
+
+    ran = scene.answer(waiting, f'{ORDER}\n')
+
+    assert ran.status == 1
+    assert "since the question IB's records of it changed" in ran.last_line
+    assert order_state(scene)[0] not in {OrderState.EXPIRED, OrderState.FILLED}
+
+
 def test_an_order_that_appears_at_ib_during_the_question_is_left(scene: Scene):
     """The owner may take any time to answer, so IB is read again after the answer."""
     waiting = waiting_at_the_question(scene)

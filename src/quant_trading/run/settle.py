@@ -418,16 +418,18 @@ def _ids(
 
     An execution's permanent id is taken when no listed order gives one, so
     that the ledger holds it for the next run: by then IB may show only
-    another order's executions under the reference.
+    another order's executions under the reference. Its client id is not
+    taken: it need not be the one the order was placed under.
 
     A client id of zero on a completed order means IB did not say: ib_async
     leaves it at zero when the message has no such field. The client id then
     comes from an open row, or is the one the ledger already holds. Without
-    any, no ids are stored by this run.
+    any, no ids are stored by this run. A permanent id the ledger holds is
+    never replaced by an order id, so a read that gives only the order id
+    stores nothing.
     """
     said = [order.client_id for order in still_open]
     said += [order.client_id for order in completed if order.client_id]
-    said += [execution.client_id for execution in executions if execution.client_id]
     client_id = said[0] if said else record.client_id
     if client_id is None:
         return None
@@ -435,6 +437,8 @@ def _ids(
     for order in [*listed, *executions]:
         if order.perm_id:
             return IbIds(client_id, f'{_PERMANENT}{order.perm_id}')
+    if (record.venue_order_id or '').startswith(_PERMANENT):
+        return None
     for order in listed:
         if order.order_id:
             return IbIds(client_id, str(order.order_id))
