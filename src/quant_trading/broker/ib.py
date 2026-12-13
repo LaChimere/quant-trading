@@ -412,18 +412,37 @@ class IbBroker:
     def account_summary(self) -> AccountSummary:
         """Subscribe to the account summary anew, so that the figures are current.
 
-        ib_async keeps every summary row of the connection and returns them
-        all, so the rows of an earlier request are dropped first. A figure
-        that IB leaves out this time is then missing, not the old one.
+        ib_async keeps every summary row of the connection under its account,
+        tag and currency, without the request it answered, and returns them
+        all. So the kept rows are dropped first, and while this request runs
+        a row is kept only when it names this request. A figure that IB
+        leaves out this time is then missing: it is neither the one an
+        earlier request was given nor a late row of that request.
         """
 
         def request(ib: IB) -> list[AccountValue]:
-            ib.wrapper.acctSummary.clear()
-            ib.reqAccountSummary()
+            wrapper = ib.wrapper
+            keep = wrapper.accountSummary
+
+            def keep_own(
+                reqId: int,  # noqa: N803 - ib_async's name
+                account: str,
+                tag: str,
+                value: str,
+                currency: str,
+            ) -> None:
+                live = wrapper.subscriptions.account_summary()
+                if live is not None and live.reqId == reqId:
+                    keep(reqId, account, tag, value, currency)
+
+            wrapper.acctSummary.clear()
+            wrapper.accountSummary = keep_own
             try:
+                ib.reqAccountSummary()
                 return ib.accountSummary(self._connection.account)
             finally:
                 ib.cancelAccountSummary()
+                wrapper.accountSummary = keep
 
         return summary_from(
             self._ask('the account summary', request), self._connection.account

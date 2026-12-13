@@ -478,10 +478,15 @@ def test_a_filled_quantity_of_an_earlier_read_is_not_kept():
 # --- account summary ---
 
 
+@pytest.mark.parametrize('late', [False, True])
 def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, *, late: bool
 ):
-    """ib_async's own client, offline: the second answer has no cash, and none is read."""
+    """ib_async's own client, offline: the second answer has no cash, and none is read.
+
+    Not from the rows the first request left, and not from a row of the
+    first request that arrives late, while the second is being answered.
+    """
     ib = IB()
     answers = iter(
         [
@@ -494,6 +499,8 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
         del group, tags
         for tag, amount in next(answers).items():
             ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, 'USD')
+        if late:
+            ib.wrapper.accountSummary(1, ACCOUNT, 'TotalCashValue', '500', 'USD')
         ib.wrapper.accountSummaryEnd(request_id)
 
     def connect(*arguments: object, **named: object) -> IB:
