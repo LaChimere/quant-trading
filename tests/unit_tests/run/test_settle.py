@@ -585,6 +585,81 @@ def test_an_order_that_never_reached_ib_expires_once_flex_covers_its_session(
     assert owing(proven) == []
 
 
+def test_a_flex_trade_under_the_reference_on_another_day_goes_to_the_owner(
+    proven: Desk,
+):
+    """A trade dated before the order's fill session is not the approved order's fill."""
+    early = EXECUTION.at - timedelta(days=3)
+    proven.flex.answer = report(trade(at=early, day=early.date()))
+
+    (needs_owner,) = proven.settle(NEXT_DAY)
+
+    assert 'on another day than its fill session' in needs_owner
+    assert proven.ledger.fills(REF) == []
+
+
+def test_a_correction_flex_shows_is_compared_and_not_reported_missing(proven: Desk):
+    """The API gave 4 shares, the report corrects their time and adds the other 6."""
+    first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
+    second = dataclasses.replace(
+        EXECUTION, execution_id='0000e0d5.6596b4c2.01.01', quantity=6
+    )
+    proven.ib.open_orders = [RESTING]
+    proven.ib.executions = [first]
+    proven.settle(AFTER)
+    proven.ib.open_orders, proven.ib.executions = [], []
+    proven.ib.positions = {SPY: QUANTITY}
+    corrected = trade(
+        first,
+        at=first.at + timedelta(seconds=1),
+        execution_id=f'{first.execution_id[:-1]}2',
+    )
+    proven.flex.answer = report(corrected, trade(second))
+
+    assert proven.settle(NEXT_DAY) == ()
+
+    assert proven.order == (OrderState.FILLED, QUANTITY)
+    assert proven.settled.differences == ()
+
+
+def test_a_correction_flex_shows_at_another_price_is_a_difference(proven: Desk):
+    """The report's revision is compared with the API's, not with itself or left out."""
+    first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
+    second = dataclasses.replace(
+        EXECUTION, execution_id='0000e0d5.6596b4c2.01.01', quantity=6
+    )
+    proven.ib.open_orders = [RESTING]
+    proven.ib.executions = [first]
+    proven.settle(AFTER)
+    proven.ib.open_orders, proven.ib.executions = [], []
+    proven.ib.positions = {SPY: QUANTITY}
+    corrected = trade(
+        first,
+        price=first.price + 1,
+        execution_id=f'{first.execution_id[:-1]}2',
+    )
+    proven.flex.answer = report(corrected, trade(second))
+
+    proven.settle(NEXT_DAY)
+
+    (difference,) = proven.settled.differences
+    assert first.execution_id.rpartition('.')[0] in difference
+    assert 'differs between the ledger and the Flex report' in difference
+
+
+def test_a_closed_batch_is_not_compared_with_a_trade_of_another_day(desk: Desk):
+    """The trade agrees in all but its day: no proof is made of it, the batch keeps owing."""
+    closed_from_the_api(desk)
+    early = EXECUTION.at - timedelta(days=3)
+    desk.flex.answer = report(trade(at=early, day=early.date()))
+
+    desk.settle(NEXT_DAY)
+
+    assert owing(desk) == [BATCH]
+    assert flex_proof(desk.ledger, ACCOUNT) is None
+    assert any('on another day' in note for note in desk.settled.notes)
+
+
 def test_a_fill_the_api_no_longer_shows_is_read_from_flex(desk: Desk):
     """The order is settled from the report, and its batch has nothing left to compare."""
     desk.flex.answer = report(trade())

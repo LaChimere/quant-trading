@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from http.client import HTTPException
-from typing import Protocol, override
+from typing import NoReturn, Protocol, override
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree as ET
@@ -42,6 +42,8 @@ WAITS = (2.0, 3.0, 5.0, 8.0, 12.0)
 MAX_BYTES = 20_000_000
 MAX_SECRET = 128
 EXECUTION = 'EXECUTION'
+_SUMMARY_LEVELS = frozenset({'ORDER', 'SYMBOL_SUMMARY'})
+"""The levels of detail above an execution, whose rows repeat the executions."""
 TRADE_CONFIRMATION = 'TCF'
 """The `type` of a Trade Confirmation Flex query's report; an Activity query's is `AF`."""
 STOCK = 'STK'
@@ -172,8 +174,15 @@ def _number(row: ET.Element, name: str) -> Decimal:
 
 def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     """Read one row of the report; None for a row that is not an execution."""
-    if _field(row, 'levelOfDetail').upper() != EXECUTION:
+    level = _field(row, 'levelOfDetail').upper()
+    if level in _SUMMARY_LEVELS:
         return None
+    if level != EXECUTION:
+        # A level IB adds later could hold executions under another name.
+        message = (
+            'the Flex report has a row at a level of detail the program does not know'
+        )
+        raise FlexError(message)
     if _field(row, 'accountId') != account:
         message = 'the Flex report holds a trade of another account'
         raise FlexError(message)
@@ -185,10 +194,13 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         # A cancelled or corrected trade may carry another text here.
         message = 'the Flex report has a trade whose side the program does not know'
         raise FlexError(message)
-    quantity = _number(row, 'quantity') * sign
+    shares = _number(row, 'quantity')
     contract = _number(row, 'conid')
     price = _number(row, 'price')
-    whole = quantity == quantity.to_integral_value() and quantity > 0
+    # Judged on the number as written: arithmetic on it rounds to 28 digits.
+    whole = shares == shares.to_integral_value() and (shares > 0) == (sign > 0)
+    whole = whole and shares != 0
+    quantity = abs(int(shares)) if whole else 0
     if not (whole and contract == contract.to_integral_value() and contract > 0):
         # IB shows a buy's shares above zero and a sell's below (inferred).
         message = (
@@ -200,6 +212,11 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     if not execution_id or price <= 0:
         message = 'the Flex report has a trade without an execution id or a price'
         raise FlexError(message)
+    # Read only to hold the query to the fields of design section 4.10.
+    _field(row, 'orderID')
+    reference = row.get('orderReference')
+    if reference is None:
+        _field(row, 'orderReference')
     at = _moment(_field(row, 'dateTime'), 'trade time')
     day = _day(_field(row, 'tradeDate'), 'trade date')
     if at.date() != day:
@@ -208,14 +225,19 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         raise FlexError(message)
     return FlexTrade(
         execution_id=execution_id,
-        order_ref=_field(row, 'orderReference'),
+        # As written: a reference with a space added is another reference.
+        order_ref=reference or '',
         contract_id=int(contract),
         side=side,
-        quantity=int(quantity),
+        quantity=quantity,
         price=price,
         at=at,
         day=day,
     )
+
+
+_DECLARATION = re.compile(r'\s*<\?xml\s')
+"""How an answer begins when it has the XML declaration, the one instruction taken."""
 
 
 def _parse(data: bytes) -> ET.Element:
@@ -228,10 +250,15 @@ def _parse(data: bytes) -> ET.Element:
     if len(data) > MAX_BYTES or b'\x00' in data:
         raise refused
     try:
-        text = data.decode('utf-8')
+        # A byte order mark before the declaration is part of neither.
+        text = data.decode('utf-8-sig')
     except UnicodeDecodeError:
         raise refused from None
-    if '<!DOCTYPE' in text or '<!ENTITY' in text:
+    if '<!DOCTYPE' in text or '<!ENTITY' in text or text.startswith('\ufeff'):
+        raise refused
+    # The parser drops processing instructions, so one could carry what the
+    # layout check then never sees. Only the XML declaration is taken.
+    if text.count('<?') > bool(_DECLARATION.match(text)):
         raise refused
     try:
         # No document type is in the text, so it declares no entity.
@@ -239,6 +266,95 @@ def _parse(data: bytes) -> ET.Element:
     except ET.ParseError:
         message = 'the Flex service sent an answer that is not XML'
         raise FlexError(message) from None
+
+
+def _local(element: ET.Element) -> str:
+    """Return an element's name without its namespace, in lower case."""
+    return element.tag.rpartition('}')[2].lower()
+
+
+_ROOT_FIELDS = frozenset({'queryName', 'type'})
+_CONTAINER_FIELDS = frozenset({'count'})
+_STATEMENT_FIELDS = frozenset(
+    {'accountId', 'fromDate', 'toDate', 'period', 'whenGenerated'}
+)
+
+
+def _require_layout(root: ET.Element) -> None:
+    """Refuse a report that holds anything beside the rows the program reads.
+
+    The report is the root, one `FlexStatements` in it, a `FlexStatement`
+    per account, one `TradeConfirms` in each and `TradeConfirm` rows in
+    that, each of its statement's account. Every element has only the
+    attributes the program knows, apart from the rows, and there is no text
+    between them. Anything else could be a trade the program does not read:
+    an element of another name, spelling or namespace, a row inside another
+    or outside its section, a trade's fields written on a section or a
+    statement, a statement that names its account in another attribute, or
+    text. The report would then pass for one with fewer trades than it has.
+    """
+    containers = list(root)
+    if len(containers) != 1 or containers[0].tag != 'FlexStatements':
+        _refuse_beside('an element in the report that is not the one FlexStatements')
+    _only(root, _ROOT_FIELDS)
+    _only(containers[0], _CONTAINER_FIELDS)
+    seen = [root, containers[0]]
+    for statement in containers[0]:
+        if statement.tag != 'FlexStatement':
+            _refuse_beside(
+                'an element among the statements that is not a FlexStatement'
+            )
+        sections = list(statement)
+        if len(sections) != 1 or sections[0].tag != 'TradeConfirms':
+            _refuse_beside(
+                'an element in a statement that is not the one TradeConfirms'
+            )
+        _only(statement, _STATEMENT_FIELDS)
+        _only(sections[0], frozenset())
+        owner = statement.get('accountId', '').strip()
+        if not owner:
+            _refuse_beside('a statement without an accountId')
+        rows = list(sections[0])
+        for row in rows:
+            if row.tag != 'TradeConfirm' or len(row):
+                _refuse_beside(
+                    'an element in a section that is not a TradeConfirm, or one '
+                    'inside a TradeConfirm'
+                )
+            # Every row names its account, in every statement: one that
+            # named it in another field could be this account's trade.
+            if _field(row, 'accountId') != owner:
+                message = 'the Flex report holds a trade of another account'
+                raise FlexError(message)
+        seen += [statement, sections[0], *rows]
+    if any((part or '').strip() for one in seen for part in (one.text, one.tail)):
+        _refuse_beside('text between the elements')
+
+
+_NAME = re.compile(r'[A-Za-z]{1,40}')
+"""An attribute name that may be shown: letters only, so never an account id."""
+
+
+def _refuse_beside(what: str) -> NoReturn:
+    """Refuse a report that is not laid out as the program reads it.
+
+    The message says what kind of thing is there, so that the owner can tell
+    a setting of the query from a change the program needs; never a value.
+    """
+    message = (
+        'the Flex report holds something beside the trade confirmations of '
+        f'its statements: {what}'
+    )
+    raise FlexError(message)
+
+
+def _only(element: ET.Element, known: frozenset[str]) -> None:
+    """Refuse an element that has an attribute the program does not know."""
+    for name in element.attrib:
+        if name not in known:
+            shown = name if _NAME.fullmatch(name) else 'one with an unusual name'
+            where = element.tag.rpartition('}')[2]
+            _refuse_beside(f'the attribute {shown} on {where}')
 
 
 def _statement(root: ET.Element, account: str) -> ET.Element:
@@ -256,10 +372,11 @@ def _statement(root: ET.Element, account: str) -> ET.Element:
         raise FlexError(message)
     statements = [
         statement
-        for statement in root.iter('FlexStatement')
-        if statement.get('accountId', '').strip() == account
+        for statement in root.iter()
+        if _local(statement) == 'flexstatement'
+        and statement.get('accountId', '').strip() == account
     ]
-    if len(statements) != 1:
+    if len(statements) != 1 or statements[0].tag != 'FlexStatement':
         message = 'the Flex report does not hold one statement for the account'
         raise FlexError(message)
     statement = statements[0]
@@ -271,12 +388,14 @@ def _statement(root: ET.Element, account: str) -> ET.Element:
             'confirmations the program reads'
         )
         raise FlexError(message)
+    _require_layout(root)
     return statement
 
 
 def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
     """Read the statement's executions, each once and inside the period."""
-    rows = list(statement.iter('TradeConfirm'))
+    (section,) = statement.findall('TradeConfirms')
+    rows = list(section)
     read = [_trade(row, account) for row in rows]
     trades = tuple(trade for trade in read if trade is not None)
     if rows and not trades:
@@ -287,6 +406,23 @@ def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
         raise FlexError(message)
     if len({trade.execution_id for trade in trades}) != len(trades):
         message = 'the Flex report holds an execution id twice'
+        raise FlexError(message)
+    pairs = list(zip(rows, read, strict=True))
+    executions = {trade.execution_id for trade in trades} | {''}
+    orders = {_field(row, 'orderID') for row, trade in pairs if trade is not None}
+    if any(
+        (row.get('execID') or '').strip() not in executions
+        or (row.get('orderID') or '').strip() not in orders | {''}
+        for row, trade in pairs
+        if trade is None
+    ):
+        # A row above the execution level repeats executions; one that names
+        # an execution or an order that no execution row has would be a
+        # trade left unread.
+        message = (
+            'the Flex report has a summary row for an execution or an order '
+            'that it does not hold at the execution level'
+        )
         raise FlexError(message)
     return trades
 
