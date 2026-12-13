@@ -211,6 +211,30 @@ def held_lock(scene: Scene) -> RunLock:
     return RunLock.acquire(lock_path(config.locks, ACCOUNT))
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='root reads any folder')
+def test_a_ledger_folder_that_cannot_be_read_is_not_taken_for_no_ledger(scene: Scene):
+    """The ledger is there and holds a set kill switch; status must not say free."""
+    scene.approve(BATCH)
+    state = scene.folder / 'state'
+    ledger = state / 'ledger.sqlite'
+    vault = state / 'vault'
+    vault.mkdir()
+    ledger.rename(vault / 'ledger.sqlite')
+    scene.config.write_text(
+        scene.config.read_text().replace(
+            'ledger = "state/ledger.sqlite"', 'ledger = "state/vault/ledger.sqlite"'
+        )
+    )
+    vault.chmod(0)
+    try:
+        ran = scene.run('status')
+    finally:
+        vault.chmod(0o700)
+
+    assert ran.status == 1
+    assert ran.last_line == 'stopped: the ledger cannot be opened: PermissionError'
+
+
 def test_a_held_lock_blocks_also_before_there_is_a_ledger(scene: Scene):
     """A run started now would stop on the lock, so the last line must not say free."""
     with held_lock(scene):

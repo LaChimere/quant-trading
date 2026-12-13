@@ -396,7 +396,7 @@ def test_a_lock_lost_behind_pythons_back_is_found_by_confirming(path: Path):
     finally:
         os.close(folder)
 
-    with pytest.raises(RunLockLostError, match='no longer holds the run lock'):
+    with pytest.raises(RunLockLostError, match='no longer holds its run lock'):
         lock.confirm()
 
     assert holder(path) is None

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 lazy from collections.abc import Mapping, Sequence
-lazy from datetime import date
+lazy from datetime import date, timedelta
 
 lazy import polars as pl
 
@@ -221,18 +221,26 @@ def _basic(
         found.fail(Rule.BASIC, None, None, 'the two series do not have the same days')
 
 
-def _jumps(found: _Findings, new: Download, limit: float) -> None:
-    """Rule 2: no close moves from the one before it by more than the limit."""
+def _jumps(found: _Findings, new: Download, limit: Decimal) -> None:
+    """Rule 2: no close moves from the one before it by more than the limit.
+
+    Judged in decimals: a move of exactly the limit is allowed, and as a
+    binary fraction 110 / 100 - 1 comes out above 0.10.
+    """
     for series, frame in (
         (Series.TRADES, new.trades),
         (Series.ADJUSTED_LAST, new.adjusted),
     ):
-        moves = _closes(frame).with_columns(
-            move=(pl.col('close') / pl.col('close').shift(1) - 1).abs()
-        )
-        for day, move in (
-            moves.filter(pl.col('move') > limit).select('day', 'move').rows()
-        ):
+        rows = [
+            (day, Decimal(str(close)))
+            for day, close in frame.select('day', 'close').rows()
+        ]
+        for (_, before), (day, close) in itertools.pairwise(rows):
+            if not before:
+                continue
+            move = abs(close / before - 1)
+            if move <= limit:
+                continue
             found.fail(
                 Rule.JUMP,
                 series,
@@ -415,8 +423,13 @@ def _against_yahoo(
         )
     if not common:
         return
-    ours = {step.day for step in steps if common[0] < step.day <= common[-1]}
-    theirs_days = {day for day in yahoo.dividend_days if common[0] < day <= common[-1]}
+    # A step shows against the close before it. So the first common day
+    # counts only when the download has a bar before it; without one, the
+    # download could not show a dividend of that day.
+    first = common[0]
+    after = first - timedelta(days=1) if any(day < first for day in closes) else first
+    ours = {step.day for step in steps if after < step.day <= common[-1]}
+    theirs_days = {day for day in yahoo.dividend_days if after < day <= common[-1]}
     for day in sorted(ours ^ theirs_days):
         where = (
             'the download but not yfinance'
@@ -516,7 +529,7 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
     _basic(found, new, evidence.sessions, evaluation_day)
     if new.trades.is_empty() or new.adjusted.is_empty():
         return CheckOutcome(tuple(found.failures), (), (), None, (), 0)
-    _jumps(found, new, float(limits.largest_daily_move))
+    _jumps(found, new, limits.largest_daily_move)
     steps = _steps(found, new, limits)
     tolerance = float(limits.rescale_tolerance)
 

@@ -237,7 +237,8 @@ class RunLock:
         starting Python.
         """
         if self._descriptor is None:
-            message = f'the run lock {self.path} was released'
+            # Without the path: its file is named after the account.
+            message = 'the run lock was released'
             raise RunLockLostError(message)
         asked = subprocess.run(  # noqa: S603 - this interpreter, a fixed script, the lock's own path
             [sys.executable, '-c', _ASK, str(self.path)],
@@ -249,9 +250,13 @@ class RunLock:
         if asked.stdout.strip() != str(os.getpid()):
             with _guard:
                 _held.pop(self._identity, None)
+            # The probe's own error text can hold the path, so only a plain
+            # answer is repeated.
+            said = asked.stdout.strip()
+            answer = said if said.isascii() and said.isalnum() else 'nothing usable'
             message = (
-                f'this process no longer holds the run lock {self.path}: '
-                f'the kernel answers {asked.stdout.strip() or asked.stderr.strip()[-200:]!r}'
+                'this process no longer holds its run lock: the kernel '
+                f'answers {answer}'
             )
             raise RunLockLostError(message)
 

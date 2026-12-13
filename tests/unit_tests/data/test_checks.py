@@ -1,5 +1,6 @@
 """The data checks of design section 4.6, rules 1 to 6, on synthetic series."""
 
+import dataclasses
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -17,7 +18,8 @@ from quant_trading.data.checks import (
     Yahoo,
     check_download,
 )
-from quant_trading.data.snapshots import Series
+from quant_trading.data.snapshots import Bar, Series
+from quant_trading.data.snapshots import frame as snapshot_frame
 
 PRICE = pl.Decimal(18, 6)
 START = date(2026, 1, 5)
@@ -736,3 +738,64 @@ def test_limits_must_be_usable(changes: dict[str, Any]):
 
     with pytest.raises((TypeError, ValueError)):
         check(market.download(), market, limits=CheckLimits(**facts))
+
+
+def flat(days: list[date], prices: list[str]) -> Download:
+    """Return a download whose two series are the same closes."""
+    bars = [
+        Bar(day, *([Decimal(price)] * 4))
+        for day, price in zip(days, prices, strict=True)
+    ]
+    return Download(snapshot_frame(bars), snapshot_frame(bars))
+
+
+THREE_DAYS = [date(2020, 12, day) for day in (28, 29, 30)]
+
+
+def test_a_move_of_exactly_the_limit_is_allowed():
+    """Rule 2 refuses a move above the limit; 100 to 110 is 10%, not more."""
+    limits = dataclasses.replace(LIMITS, largest_daily_move=Decimal('0.10'))
+    evidence = Evidence(
+        flat(THREE_DAYS, ['100', '100', '110']), None, None, THREE_DAYS, THREE_DAYS[-1]
+    )
+
+    assert [
+        failure.message
+        for failure in check_download(evidence, limits).failures
+        if failure.rule is Rule.JUMP
+    ] == []
+
+
+def test_a_move_a_hair_above_the_limit_is_refused():
+    """The comparison is exact on the other side too."""
+    limits = dataclasses.replace(LIMITS, largest_daily_move=Decimal('0.10'))
+    evidence = Evidence(
+        flat(THREE_DAYS, ['100', '100', '110.01']),
+        None,
+        None,
+        THREE_DAYS,
+        THREE_DAYS[-1],
+    )
+
+    assert any(
+        failure.rule is Rule.JUMP
+        for failure in check_download(evidence, limits).failures
+    )
+
+
+def test_a_dividend_yfinance_reports_on_the_only_new_day_is_not_passed_over():
+    """Yahoo covers the one day that matters; the download shows no step on it."""
+    limits = dataclasses.replace(LIMITS, smallest_overlap=1)
+    last = THREE_DAYS[-1]
+    yahoo = Yahoo({last: Decimal(100)}, frozenset([last]), {})
+    evidence = Evidence(
+        flat(THREE_DAYS, ['100'] * 3),
+        flat(THREE_DAYS[:2], ['100'] * 2),
+        yahoo,
+        THREE_DAYS,
+        last,
+    )
+
+    assert f'a dividend on {last} is in yfinance but not the download' in [
+        failure.message for failure in check_download(evidence, limits).failures
+    ]
