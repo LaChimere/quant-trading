@@ -8,7 +8,7 @@ import os
 import signal
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -272,6 +272,34 @@ def test_the_flag_is_set_and_committed_before_the_run_is_signalled(
     assert seen == [True]
 
 
+def test_a_clearing_between_the_flag_and_the_lock_does_not_undo_the_kill(world: World):
+    """The flag is set before the lock is taken; a clearing in between is set again."""
+    said: list[str] = []
+
+    def say(line: str) -> None:
+        said.append(line)
+        if line == 'the kill switch is set':
+            cleared = kill.clear(
+                ACCOUNT, CLIENT, 'too early', world.ledger, world.lock_path, TIMING,
+                world.tools,
+            )  # fmt: skip
+            assert cleared.cleared
+
+    report = kill.kill(
+        ACCOUNT,
+        CLIENT,
+        'drill',
+        world.ledger,
+        world.lock_path,
+        TIMING,
+        replace(world.tools, say=say),
+    )
+
+    assert report.confirmed
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+    assert 'the kill switch was cleared meanwhile and is set again' in said
+
+
 def test_the_tool_holds_the_run_lock_while_it_cancels_and_gives_it_back(world: World):
     """No run can start while the cancels are out."""
     world.batch(1)
@@ -524,6 +552,9 @@ def test_a_cancel_the_ledger_cannot_record_is_sent_all_the_same(world: World):
             self, account: str, *, is_set: bool, reason: str, at: datetime
         ) -> None:
             world.ledger.set_kill_switch(account, is_set=is_set, reason=reason, at=at)
+
+        def kill_switch_is_set(self, account: str) -> bool:
+            return world.ledger.kill_switch_is_set(account)
 
         def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
             return world.ledger.account_orders(account)
@@ -947,6 +978,11 @@ class Recording:
         self, account: str, *, is_set: bool, reason: str, at: datetime
     ) -> None:
         """Take the flag and keep nothing of it."""
+
+    def kill_switch_is_set(self, account: str) -> bool:
+        """Say that the flag is set, as it was just taken."""
+        del account
+        return True
 
     def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
         """Return the held orders, whatever the account."""

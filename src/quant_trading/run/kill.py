@@ -64,6 +64,10 @@ class KillLedger(Protocol):
         """Set or clear the account's kill switch, with the reason."""
         ...
 
+    def kill_switch_is_set(self, account: str) -> bool:
+        """Tell whether the account's kill switch is set."""
+        ...
+
     def account_orders(self, account: str) -> Sequence[LedgerOrder]:
         """Return every order of the account."""
         ...
@@ -422,6 +426,7 @@ def kill(
         )
         tools.say(f'{no_lock}; cancelling all the same')
         report = cancel_orders(account, client_id, ledger, timing, tools)
+        _set_again(account, reason, ledger, tools)
         return CancelReport(
             report.cancels_sent,
             report.still_listed,
@@ -430,7 +435,19 @@ def kill(
             f'{no_lock}; {report.problem}' if report.problem else no_lock,
         )
     with lock:
+        # A clearing that held the run lock when the flag was set may have
+        # cleared it since. Under the lock no clearing can follow.
+        _set_again(account, reason, ledger, tools)
         return cancel_orders(account, client_id, ledger, timing, tools)
+
+
+def _set_again(account: str, reason: str, ledger: KillLedger, tools: Tools) -> None:
+    """Set the kill switch once more if a clearing took it back meanwhile."""
+    if not ledger.kill_switch_is_set(account):
+        ledger.set_kill_switch(
+            account, is_set=True, reason=reason or NO_REASON, at=tools.now()
+        )
+        tools.say('the kill switch was cleared meanwhile and is set again')
 
 
 def cancel_one(
