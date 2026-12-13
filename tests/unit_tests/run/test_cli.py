@@ -253,6 +253,22 @@ def test_wrong_arguments_end_with_status_two(tmp_path: Path):
     )
 
 
+def test_the_program_takes_one_manual_target_before_it_reads_the_configuration(
+    tmp_path: Path,
+):
+    """The real entry, with a file that is not there: the refusal comes first."""
+    ran = program(
+        'run', '--config', str(tmp_path / 'absent.toml'),
+        '--manual-target', '756733=0', '--manual-target', '320227571=3',
+    )  # fmt: skip
+
+    assert ran.returncode == 2
+    assert ran.stdout == (
+        'usage: --manual-target may be given once: a batch that sells one '
+        'instrument and buys another can borrow when only the buy fills\n'
+    )
+
+
 class Screen:
     """Capture what a command shows."""
 

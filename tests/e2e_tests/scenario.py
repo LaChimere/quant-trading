@@ -24,6 +24,7 @@ from tests.e2e_tests.sim import (
     IB_STATE,
     PAUSED,
     RESUME,
+    SEVERAL_TARGETS,
     YAHOO,
     sent_orders,
 )
@@ -183,6 +184,7 @@ class Scene:
         text = CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW)
         if second_instrument:
             text = text.replace('[strategy]', SECOND_INSTRUMENT + '[strategy]')
+            (self.sim / SEVERAL_TARGETS).touch()
         self.config.write_text(text, encoding='utf-8')
         summary = AccountSummary('INDIVIDUAL', 'USD', CASH, CASH, None)
         hours: dict[int, HoursText] = dict.fromkeys(self.instruments, HOURS)
