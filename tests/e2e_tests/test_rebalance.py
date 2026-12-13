@@ -496,6 +496,23 @@ def test_a_manual_target_takes_any_session_and_is_marked(scene: Scene):
     scene.check_rules(settled=False)
 
 
+def test_a_manual_batch_names_one_instrument(scene: Scene):
+    """Two targets could sell one and buy the other; the command takes one (owner)."""
+    before = sorted(path.name for path in (scene.folder / 'state').rglob('*'))
+
+    ran = scene.run('run', '--manual-target', f'{SPY}=0', '--manual-target', f'{QQQ}=3')
+
+    assert (ran.status, ran.last_line) == (
+        2,
+        (
+            'usage: --manual-target may be given once: a batch that sells one '
+            'instrument and buys another can borrow when only the buy fills'
+        ),
+    )
+    assert sorted(path.name for path in (scene.folder / 'state').rglob('*')) == before
+    assert sent_orders(scene.sim) == []
+
+
 def test_a_manual_buy_above_its_cap_is_blocked_and_shown(scene: Scene):
     """A blocked order is left out, listed with its reason, and not asked about."""
     ran = scene.run('run', '--manual-target', f'{SPY}=10')

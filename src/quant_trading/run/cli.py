@@ -259,6 +259,12 @@ def _shares(text: str) -> int:
     return int(text)
 
 
+_ONE_MANUAL_TARGET = (
+    '--manual-target may be given once: a batch that sells one instrument and '
+    'buys another can borrow when only the buy fills'
+)
+
+
 def _manual(pairs: list[tuple[int, int]] | None) -> dict[int, int] | None:
     """Return the manual targets per contract id, refusing one named twice."""
     if pairs is None:
@@ -394,8 +400,14 @@ def main(
     *,
     stdin: TextIO,
     stdout: TextIO,
+    several_manual_targets: bool = False,
 ) -> int:
     """Run one command and return its exit status.
+
+    A manual batch names one instrument (owner, 2026-12-13): with a sell and
+    a buy in one batch, the buy can fill while the sell that pays for it does
+    not (design section 8.4). `several_manual_targets` lifts that for the
+    end-to-end tests, which have no other way to a batch of two orders.
 
     0 for sent, for nothing to do and for a run that only settled; 1 for
     stopped by a check, a failure, a rejection, an order still resting or the
@@ -407,8 +419,12 @@ def main(
     console = StreamConsole(stdin, stdout)
     # The ledger, the reports and the snapshots hold cash and positions.
     os.umask(_OWNER_ONLY)
+    named: list[object] = getattr(arguments, 'manual_target', None) or []
     try:
-        ending = _command(arguments, build_ports, build_kill_ports, console)
+        if len(named) > 1 and not several_manual_targets:
+            ending = Ending(USAGE, f'usage: {_ONE_MANUAL_TARGET}')
+        else:
+            ending = _command(arguments, build_ports, build_kill_ports, console)
     except KeyboardInterrupt:
         ending = Ending(1, _INTERRUPTED.get(arguments.command, _INTERRUPTED[RUN]))
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status

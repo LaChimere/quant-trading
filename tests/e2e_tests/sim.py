@@ -28,6 +28,8 @@ CLOCK = 'clock.txt'
 YAHOO = 'yahoo.json'
 CONTROL = 'control.json'
 FLEX = 'flex.json'
+SEVERAL_TARGETS = 'several_targets'
+"""Present in a scene of two instruments: its command takes several manual targets."""
 HANDED_OVER = 'handed_over.jsonl'
 CRASH_STATUS = 70
 PAUSED, RESUME = 'paused', 'resume'
