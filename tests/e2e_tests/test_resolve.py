@@ -437,14 +437,13 @@ def test_an_order_ib_settles_during_the_question_is_settled_by_ib(scene: Scene):
 
     ran = scene.answer(waiting, f'{ORDER}\n')
 
-    assert (ran.status, ran.last_line) == (
-        0,
-        (
-            f'nothing to resolve: since the question IB settled order {ORDER} as '
-            f'filled with {SHARES} filled'
-        ),
-    )
+    assert (ran.status, ran.last_line) == (0, 'settled: nothing is left open')
+    assert (
+        f'nothing to resolve: since the question IB settled order {ORDER} as '
+        f'filled with {SHARES} filled'
+    ) in ran.output
     assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert batch_state(scene) is BatchState.CLOSED
 
 
 def test_evidence_that_changes_during_the_question_leaves_the_order(scene: Scene):

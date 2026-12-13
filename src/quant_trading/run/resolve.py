@@ -209,11 +209,11 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     record = _order(context, name)
     if record.state in FINAL_ORDER_STATES:
-        return Ending(
-            0,
+        context.console.say(
             f'nothing to resolve: since the question IB settled order {name} as '
-            f'{record.state} with {record.filled_quantity} filled',
+            f'{record.state} with {record.filled_quantity} filled'
         )
+        return _settled(context)
     if since != asked_with:
         # The owner answered without this evidence; the answer is not recorded.
         says = f' and say: {since[0]}' if since[0] else ''
@@ -237,7 +237,14 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     if unwritten:
         context.console.say(f'note: {unwritten}')
-    settled = settle(ledger, context.account, broker, context.reading())
+    return _settled(context)
+
+
+def _settled(context: Context) -> Ending:
+    """Settle as `settle` does: reconcile and close what is finished."""
+    settled = settle(
+        context.ledger, context.account, context.ports.broker, context.reading()
+    )
     say_settled(context.console, settled)
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 

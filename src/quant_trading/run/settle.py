@@ -466,7 +466,11 @@ def _evidence(
     }
     known = record.venue_order_id or ''
     if known.startswith(_PERMANENT):
-        permanent.add(int(known.removeprefix(_PERMANENT)))
+        digits = known.removeprefix(_PERMANENT)
+        if not digits.isascii() or not digits.isdigit():
+            message = 'the ledger holds a permanent id for it that is not a number'
+            raise _OwnerNeededError(message)
+        permanent.add(int(digits))
     if len(permanent) > 1:
         message = 'IB holds more than one permanent id under its reference'
         raise _OwnerNeededError(message)
