@@ -817,6 +817,105 @@ def test_a_paper_run_stops_on_an_account_type_that_reads_as_live(
         assert ran.status == 0
 
 
+def test_an_account_in_another_currency_stops_the_run(scene: Scene):
+    """Cash in yen is not compared with prices in dollars: nothing is prepared."""
+    state = scene.ib
+    state.summary = dataclasses.replace(state.summary, currency='JPY')
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert ran.last_line == (
+        "stopped: IB reports the account's figures in JPY; the prices and limits "
+        'are in USD, and the program does not convert'
+    )
+    ledger = scene.ledger()
+    try:
+        assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+    finally:
+        ledger.close()
+    assert sent_orders(scene.sim) == []
+
+
+@pytest.mark.parametrize('filled', [None, 4])
+def test_an_open_order_without_a_usable_filled_quantity_stops_the_run(
+    scene: Scene, filled: int | None
+):
+    """What is still working is not known, so no order is computed from it."""
+    state = scene.ib
+    state.open_orders.append(
+        BrokerOrder(
+            '', 800001, 3, 0, SPY, Side.SELL, 3, 'MKT', 'DAY', 'Submitted', filled
+        )
+    )
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert ran.last_line == (
+        f'stopped: IB lists an open order in instrument {SPY} without a usable '
+        'filled quantity, so what is still working is not known'
+    )
+    assert sent_orders(scene.sim) == []
+
+
+def set_terms(scene: Scene, order_type: str, time_in_force: str) -> None:
+    """Give the scene's configuration other order terms."""
+    text = scene.config.read_text()
+    text = text.replace('order_type = "market"', f'order_type = "{order_type}"')
+    text = text.replace(
+        'time_in_force = "opening_auction"', f'time_in_force = "{time_in_force}"'
+    )
+    scene.config.write_text(text)
+
+
+@pytest.mark.parametrize(
+    ('order_type', 'time_in_force'),
+    [('market', 'opening_auction'), ('market_on_close', 'day')],
+)
+def test_the_report_names_the_order_terms_the_owner_approves(
+    scene: Scene, order_type: str, time_in_force: str
+):
+    """An auction order and a close order differ in when they fill; the report says which."""
+    set_terms(scene, order_type, time_in_force)
+
+    scene.approve(BATCH)
+
+    ledger = scene.ledger()
+    try:
+        (order,) = ledger.orders(BATCH)
+    finally:
+        ledger.close()
+    assert (order.terms.order_type, order.terms.time_in_force) == (
+        order_type,
+        time_in_force,
+    )
+    assert f'- Order terms: {order_type} with {time_in_force}' in scene.report(BATCH)
+
+
+def test_a_market_order_for_the_day_is_not_sent_and_earlier_orders_still_settle(
+    scene: Scene,
+):
+    """D5's fallback is not built: `run` settles what was sent earlier, then refuses it."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    set_terms(scene, 'market', 'day')
+
+    ran = scene.run()
+
+    assert ran.status == 2
+    assert ran.last_line == (
+        'usage: a market order for the day is not sent yet, because the run cannot '
+        'stay until it is final; set strategy.time_in_force to opening_auction'
+    )
+    assert batch_state(scene) is BatchState.CLOSED
+    assert len(sent_orders(scene.sim)) == 1
+    settled = scene.run('settle')
+    assert (settled.status, settled.last_line) == (0, 'settled: nothing is left open')
+
+
 def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):
     """No bars is not a download: no snapshot, no batch, one line."""
     scene.control(empty_bars=True)

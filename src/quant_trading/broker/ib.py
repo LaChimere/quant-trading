@@ -9,6 +9,7 @@ makes it raise instead.
 """
 
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -410,14 +411,59 @@ class IbBroker:
         return _asked(self._ib, what, request)
 
     def account_summary(self) -> AccountSummary:
-        """Subscribe to the account summary anew, so that the figures are current."""
+        """Subscribe to the account summary anew, so that the figures are current.
+
+        ib_async keeps every summary row of the connection under its account,
+        tag and currency, without the request it answered, and returns them
+        all. So the kept rows are dropped first, and while this request runs
+        a row is kept only when it names this request. A figure that IB
+        leaves out this time is then missing: it is neither the one an
+        earlier request was given nor a late row of that request. ib_async
+        subscribes again by itself after IB reports lost data; a read that
+        kept a row of any subscription but the last is refused.
+        """
 
         def request(ib: IB) -> list[AccountValue]:
-            ib.reqAccountSummary()
+            wrapper = ib.wrapper
+            keep = wrapper.accountSummary
+            answered: set[int] = set()
+
+            def keep_own(
+                reqId: int,  # noqa: N803 - ib_async's name
+                account: str,
+                tag: str,
+                value: str,
+                currency: str,
+            ) -> None:
+                live = wrapper.subscriptions.account_summary()
+                if live is not None and live.reqId == reqId:
+                    answered.add(reqId)
+                    keep(reqId, account, tag, value, currency)
+
+            wrapper.acctSummary.clear()
+            wrapper.accountSummary = keep_own
             try:
-                return ib.accountSummary(self._connection.account)
-            finally:
-                ib.cancelAccountSummary()
+                try:
+                    ib.reqAccountSummary()
+                    rows = ib.accountSummary(self._connection.account)
+                    live = wrapper.subscriptions.account_summary()
+                finally:
+                    wrapper.accountSummary = keep
+            except BaseException:
+                # The request's own failure is the one to report.
+                with suppress(OSError):
+                    ib.cancelAccountSummary()
+                raise
+            ib.cancelAccountSummary()
+            if answered - ({live.reqId} if live is not None else set()):
+                # ib_async subscribes again by itself when IB says data was
+                # lost; the rows it kept are then not the last answer alone.
+                message = (
+                    'the account summary was asked for again while it was read, '
+                    'so its figures are not from one answer'
+                )
+                raise BrokerError(message)
+            return rows
 
         return summary_from(
             self._ask('the account summary', request), self._connection.account
@@ -429,8 +475,21 @@ class IbBroker:
         return positions_from(rows, self._connection.account)
 
     def open_orders(self) -> list[BrokerOrder]:
-        """Ask IB for the raw open-order list of every client."""
-        trades = self._ask('the open orders', lambda ib: ib.reqAllOpenOrders())
+        """Ask IB for the raw open-order list of every client.
+
+        ib_async keeps a trade per order for the connection, with the status
+        of the last status message. The filled quantities it kept are dropped
+        first, so an order that comes without a status message this time has
+        none, instead of the one an earlier read was given.
+        """
+
+        def request(ib: IB) -> list[Trade]:
+            for kept in ib.wrapper.trades.values():
+                kept.orderStatus.filled = None
+                kept.orderStatus.remaining = None
+            return ib.reqAllOpenOrders()
+
+        trades = self._ask('the open orders', request)
         return [
             order_from(trade, self._connection.account, completed=False)
             for trade in trades

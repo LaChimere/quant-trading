@@ -12,7 +12,7 @@ lazy from datetime import datetime
 lazy from decimal import Decimal
 lazy from pathlib import Path
 
-lazy from quant_trading.common.records import Target
+lazy from quant_trading.common.records import OrderTerms, Target
 lazy from quant_trading.data.checks import CheckOutcome, Finding
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
 lazy from quant_trading.run.schedule import RebalanceWindow
@@ -50,6 +50,8 @@ class BatchReport:
     capital: Decimal
     targets: Sequence[Target]
     plan: OrderPlan
+    terms: OrderTerms
+    """The order type and time in force every order of the batch is sent with."""
     client_order_ids: Sequence[str]
     """One per order to send, in the plan's order."""
     checks: dict[int, CheckOutcome]
@@ -151,6 +153,7 @@ def batch_report(report: BatchReport) -> str:
         f'- Evaluation day: {window.evaluation.day}',
         f'- Fill session: {window.fill.day}, opens {eastern(window.fill.opens)}',
         f'- Submit cutoff: {eastern(window.cutoff)}',
+        (f'- Order terms: {report.terms.order_type} with {report.terms.time_in_force}'),
         (
             f'- Configuration: version {report.config_version}, '
             f'hash {report.config_hash[:12]}'
