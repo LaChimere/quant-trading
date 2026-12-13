@@ -596,7 +596,7 @@ This is the design for `tests/paper_tests/`, written before they are built. The 
   - `hours show`: the texts quoted in section 4.8, reading 11.
   - `moo place`, run twice: status `PreSubmitted` with notice 399, and the order was listed open after sending. The earlier reading that notice 399 shows as status `ValidationError` is wrong; whether the order is listed open still tells acceptance.
   - The order stayed listed after a new API connection, a restart of the Gateway and a logout and login. `moo cancel` took it back: one cancelled, none left open.
-  - `reads all`: stopped at the account summary, because the paper account reports no `SettledCash`; that figure is optional since. What the other reads returned is in section 4.8, reading 14. It is to be run again.
+  - `reads all`: stopped at the account summary, because the paper account reports no `SettledCash`; that figure is optional since. What the other reads returned is in section 4.8, reading 14. Run again on 2026-12-13 at about 01:53, a Sunday, after the review's changes to the reads (the summary rows held to their request, the kept filled quantities and completed records dropped; section 4.8, readings 5, 6 and 9): no read failed. It read the figures in USD without `SettledCash`, an account type of `INDIVIDUAL`, no position, one open order with a filled quantity, eight completed orders, each with a quantity and a filled quantity, no execution, and 501 bars of each series up to 2026-12-11 (a, one paper account). It sends nothing, and the resting order was listed as before.
   - Not yet seen: a fill and the sell. They are planned for the open of Monday 2026-12-14.
 
 ## 10. Known and accepted risks
