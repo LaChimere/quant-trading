@@ -42,6 +42,8 @@ WAITS = (2.0, 3.0, 5.0, 8.0, 12.0)
 MAX_BYTES = 20_000_000
 MAX_SECRET = 128
 EXECUTION = 'EXECUTION'
+_SUMMARY_LEVELS = frozenset({'ORDER', 'SYMBOL_SUMMARY'})
+"""The levels of detail above an execution, whose rows repeat the executions."""
 TRADE_CONFIRMATION = 'TCF'
 """The `type` of a Trade Confirmation Flex query's report; an Activity query's is `AF`."""
 STOCK = 'STK'
@@ -172,8 +174,15 @@ def _number(row: ET.Element, name: str) -> Decimal:
 
 def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     """Read one row of the report; None for a row that is not an execution."""
-    if _field(row, 'levelOfDetail').upper() != EXECUTION:
+    level = _field(row, 'levelOfDetail').upper()
+    if level in _SUMMARY_LEVELS:
         return None
+    if level != EXECUTION:
+        # A level IB adds later could hold executions under another name.
+        message = (
+            'the Flex report has a row at a level of detail the program does not know'
+        )
+        raise FlexError(message)
     if _field(row, 'accountId') != account:
         message = 'the Flex report holds a trade of another account'
         raise FlexError(message)
@@ -255,6 +264,63 @@ def _local(element: ET.Element) -> str:
     return element.tag.rpartition('}')[2].lower()
 
 
+_ROOT_FIELDS = frozenset({'queryName', 'type'})
+_CONTAINER_FIELDS = frozenset({'count'})
+_STATEMENT_FIELDS = frozenset(
+    {'accountId', 'fromDate', 'toDate', 'period', 'whenGenerated'}
+)
+
+
+def _require_layout(root: ET.Element) -> None:
+    """Refuse a report that holds anything beside the rows the program reads.
+
+    The report is the root, one `FlexStatements` in it, a `FlexStatement`
+    per account, one `TradeConfirms` in each and `TradeConfirm` rows in
+    that, each of its statement's account. Every element has only the
+    attributes the program knows, apart from the rows, and there is no text
+    between them. Anything else could be a trade the program does not read:
+    an element of another name, spelling or namespace, a row inside another
+    or outside its section, a trade's fields written on a section or a
+    statement, a statement that names its account in another attribute, or
+    text. The report would then pass for one with fewer trades than it has.
+    """
+    refused = FlexError(
+        'the Flex report holds something beside the trade confirmations of '
+        'its statements'
+    )
+    containers = list(root)
+    if len(containers) != 1 or containers[0].tag != 'FlexStatements':
+        raise refused
+    seen = [root, containers[0]]
+    plain = set(root.attrib) <= _ROOT_FIELDS
+    plain = plain and set(containers[0].attrib) <= _CONTAINER_FIELDS
+    for statement in containers[0]:
+        sections = list(statement)
+        if (
+            statement.tag != 'FlexStatement'
+            or len(sections) != 1
+            or sections[0].tag != 'TradeConfirms'
+        ):
+            raise refused
+        rows = list(sections[0])
+        owner = statement.get('accountId', '').strip()
+        if not owner or not set(statement.attrib) <= _STATEMENT_FIELDS:
+            raise refused
+        plain = plain and not sections[0].attrib
+        for row in rows:
+            # A row without an account is refused by name when it is read.
+            named = row.get('accountId')
+            plain = plain and row.tag == 'TradeConfirm' and not len(row)
+            if named is not None and named.strip() != owner:
+                message = 'the Flex report holds a trade of another account'
+                raise FlexError(message)
+        seen += [statement, sections[0], *rows]
+    if not plain or any(
+        (part or '').strip() for one in seen for part in (one.text, one.tail)
+    ):
+        raise refused
+
+
 def _statement(root: ET.Element, account: str) -> ET.Element:
     """Return the account's statement of a Trade Confirmation report.
 
@@ -286,6 +352,7 @@ def _statement(root: ET.Element, account: str) -> ET.Element:
             'confirmations the program reads'
         )
         raise FlexError(message)
+    _require_layout(root)
     return statement
 
 
@@ -293,24 +360,6 @@ def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
     """Read the statement's executions, each once and inside the period."""
     (section,) = statement.findall('TradeConfirms')
     rows = list(section)
-    known = [statement, section, *rows]
-    if (
-        list(statement.iter()) != known
-        or section.attrib
-        or any(row.tag != 'TradeConfirm' for row in rows)
-        or any((part or '').strip() for one in known for part in (one.text, one.tail))
-    ):
-        # The statement holds the one section, and the section holds rows
-        # and nothing else. A row of another name or spelling, in a
-        # namespace, inside another row or outside the section, text between
-        # the rows, or attributes on the section could be a trade the program
-        # does not read; the section would then pass for empty, or for
-        # smaller than it is. The statement's own tail is the text after it.
-        message = (
-            'the Flex report holds a row that is not a trade confirmation of '
-            'its one section'
-        )
-        raise FlexError(message)
     read = [_trade(row, account) for row in rows]
     trades = tuple(trade for trade in read if trade is not None)
     if rows and not trades:

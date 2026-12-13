@@ -163,7 +163,7 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
 )
 def test_a_row_of_another_name_or_place_refuses_the_whole_report(rows: str):
     """It could be a trade the program does not read; the section is not empty then."""
-    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
         read(rows)
 
 
@@ -175,7 +175,7 @@ def test_a_trade_confirmation_outside_the_section_refuses_the_whole_report(
     outside = row().replace('<TradeConfirm ', f'<TradeConfirm{namespace} ')
     body = statement().replace('</FlexStatement>', f'{outside}</FlexStatement>')
 
-    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
         parse_report(response(body), ACCOUNT)
 
 
@@ -190,12 +190,26 @@ def test_a_trade_confirmation_outside_the_section_refuses_the_whole_report(
             f'{row().replace("<TradeConfirm ", "<tradeConfirm ")}</FlexStatement>',
         ),
         statement().replace('</FlexStatement>', '<Other /></FlexStatement>'),
+        statement().replace('<FlexStatement ', '<FlexStatement execID="1.01" '),
+        statement() + f'<TradeConfirms>{row()}</TradeConfirms>',
+        statement()
+        + statement(row(), account='DU0000002').replace(
+            'accountId="DU0000002" fromDate', f'accountID="{ACCOUNT}" fromDate'
+        ),
     ],
 )
 def test_a_statement_with_more_than_its_rows_refuses_the_whole_report(body: str):
     """Text, attributes on the section and elements of any other name could hide a trade."""
-    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+    with pytest.raises(FlexError, match='something beside the trade confirmations'):
         parse_report(response(body), ACCOUNT)
+
+
+def test_a_trade_of_the_account_in_another_accounts_statement_refuses_the_report():
+    """Beside the account's own empty statement it would pass for no trade at all."""
+    other = statement(row(), account='DU0000002')
+
+    with pytest.raises(FlexError, match='a trade of another account'):
+        parse_report(response(statement(), other), ACCOUNT)
 
 
 def test_a_second_statement_of_the_account_in_a_namespace_refuses_the_report():
@@ -264,6 +278,10 @@ def test_an_order_reference_is_read_as_it_is_written():
         ({'assetCategory': 'OPT'}, 'not in a stock or an ETF'),
         ({'assetCategory': None}, 'lacks the field assetCategory'),
         ({'orderID': None}, 'lacks the field orderID'),
+        (
+            {'levelOfDetail': 'EXECUTION_DETAIL'},
+            'a level of detail the program does not know',
+        ),
         ({'quantity': '1.0000000000000000000000000001'}, 'without whole shares'),
     ],
 )
