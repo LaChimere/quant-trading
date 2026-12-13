@@ -148,6 +148,28 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
 
 
 @pytest.mark.parametrize(
+    'rows',
+    [
+        row().replace('<TradeConfirm ', '<Execution '),
+        row().replace('<TradeConfirm ', '<TradeConfirm xmlns="urn:invented" '),
+        row() + '<Note />',
+        f'<Group>{row()}</Group>',
+    ],
+)
+def test_a_row_of_another_name_or_place_refuses_the_whole_report(rows: str):
+    """It could be a trade the program does not read; the section is not empty then."""
+    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+        read(rows)
+
+
+def test_an_order_reference_is_read_as_it_is_written():
+    """A space after it makes another reference, which then matches no order."""
+    (trade,) = read(row(orderReference=f'{REF} ')).trades
+
+    assert trade.order_ref == f'{REF} '
+
+
+@pytest.mark.parametrize(
     ('changes', 'said'),
     [
         ({'levelOfDetail': None}, 'lacks the field levelOfDetail'),
@@ -186,6 +208,8 @@ def test_a_report_covers_a_session_in_its_period_made_on_a_later_day(
         ({'accountId': None}, 'lacks the field accountId'),
         ({'assetCategory': 'OPT'}, 'not in a stock or an ETF'),
         ({'assetCategory': None}, 'lacks the field assetCategory'),
+        ({'orderID': None}, 'lacks the field orderID'),
+        ({'quantity': '1.0000000000000000000000000001'}, 'without whole shares'),
     ],
 )
 def test_a_row_that_cannot_be_read_refuses_the_whole_report(

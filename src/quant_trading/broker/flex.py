@@ -185,10 +185,12 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         # A cancelled or corrected trade may carry another text here.
         message = 'the Flex report has a trade whose side the program does not know'
         raise FlexError(message)
-    quantity = _number(row, 'quantity') * sign
+    shares = _number(row, 'quantity')
+    # Whole before the sign is applied: the product is rounded to 28 digits.
+    quantity = shares * sign
     contract = _number(row, 'conid')
     price = _number(row, 'price')
-    whole = quantity == quantity.to_integral_value() and quantity > 0
+    whole = shares == shares.to_integral_value() and quantity > 0
     if not (whole and contract == contract.to_integral_value() and contract > 0):
         # IB shows a buy's shares above zero and a sell's below (inferred).
         message = (
@@ -200,6 +202,11 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     if not execution_id or price <= 0:
         message = 'the Flex report has a trade without an execution id or a price'
         raise FlexError(message)
+    # Read only to hold the query to the fields of design section 4.10.
+    _field(row, 'orderID')
+    reference = row.get('orderReference')
+    if reference is None:
+        _field(row, 'orderReference')
     at = _moment(_field(row, 'dateTime'), 'trade time')
     day = _day(_field(row, 'tradeDate'), 'trade date')
     if at.date() != day:
@@ -208,7 +215,8 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
         raise FlexError(message)
     return FlexTrade(
         execution_id=execution_id,
-        order_ref=_field(row, 'orderReference'),
+        # As written: a reference with a space added is another reference.
+        order_ref=reference or '',
         contract_id=int(contract),
         side=side,
         quantity=int(quantity),
@@ -276,7 +284,18 @@ def _statement(root: ET.Element, account: str) -> ET.Element:
 
 def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
     """Read the statement's executions, each once and inside the period."""
-    rows = list(statement.iter('TradeConfirm'))
+    (section,) = statement.findall('TradeConfirms')
+    rows = list(section)
+    if any(row.tag != 'TradeConfirm' for row in rows) or rows != list(
+        statement.iter('TradeConfirm')
+    ):
+        # A row of another name, or one that sits elsewhere, could be a trade
+        # the program does not read; the section would then pass for empty.
+        message = (
+            'the Flex report holds a row that is not a trade confirmation of '
+            'its one section'
+        )
+        raise FlexError(message)
     read = [_trade(row, account) for row in rows]
     trades = tuple(trade for trade in read if trade is not None)
     if rows and not trades:

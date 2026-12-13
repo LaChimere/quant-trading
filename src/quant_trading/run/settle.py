@@ -351,6 +351,14 @@ def _from_flex(
         return None
     _require_known_references(ledger, record, session, report)
     name = record.client_order_id
+    if any(
+        trade.order_ref == name and trade.day != session.day for trade in report.trades
+    ):
+        message = (
+            'the Flex report holds a trade under its reference on another day '
+            'than its fill session'
+        )
+        raise _OwnerNeededError(message)
     held = {fill.execution_id for fill in ledger.fills(name)}
     for trade in report.trades:
         if trade.order_ref == name and trade.execution_id not in held:
@@ -671,11 +679,14 @@ def _flex_differences(
     stored = ledger.fills(name)
     from_api = [fill for fill in stored if fill.origin == API]
     try:
+        # An execution counts as read from Flex only when no revision of it
+        # came from the API: a correction that recovery stored from a report
+        # is still compared with the API's revision that it corrects.
         read_from_flex = {
             split_execution_id(fill.execution_id).execution
             for fill in stored
             if fill.origin != API
-        }
+        } - {split_execution_id(fill.execution_id).execution for fill in from_api}
         shown = [
             fill
             for fill in theirs
