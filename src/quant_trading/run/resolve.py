@@ -26,6 +26,7 @@ from quant_trading.run.rebalance import (
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.settle import can_still_fill, read_records, recover, settle
 lazy from quant_trading.ledger.store import OrderRecord
+lazy from quant_trading.run.settle import IbRecords
 
 OUTCOMES = (OrderState.FILLED, OrderState.CANCELLED, OrderState.EXPIRED)
 """The states the owner may record; they are the ones IB's record gives."""
@@ -150,6 +151,22 @@ def _reason(needs_owner: list[str], name: str) -> str:
     return ''
 
 
+def _shown(records: IbRecords, name: str) -> tuple[object, ...]:
+    """Return what IB's completed orders and executions show under one reference.
+
+    The open list is left out: an order that appears there is judged by
+    `can_still_fill`, with a line of its own.
+    """
+    return (
+        frozenset(
+            order for order in records.completed_orders if order.order_ref == name
+        ),
+        frozenset(
+            execution for execution in records.executions if execution.order_ref == name
+        ),
+    )
+
+
 def _resolve(context: Context, resolution: Resolution) -> Ending:
     """Recover, check that only the owner can settle the order, ask and record."""
     ledger, broker, name = (
@@ -159,8 +176,9 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     )
     _order(context, name)
     records = read_records(broker)
-    asked_with = _reason(
-        recover(ledger, context.account, records, context.reading())[0], name
+    asked_with = (
+        _reason(recover(ledger, context.account, records, context.reading())[0], name),
+        _shown(records, name),
     )
     record = _order(context, name)
     if record.state is None:
@@ -184,8 +202,9 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
     records = read_records(broker)
-    since = _reason(
-        recover(ledger, context.account, records, context.reading())[0], name
+    since = (
+        _reason(recover(ledger, context.account, records, context.reading())[0], name),
+        _shown(records, name),
     )
     record = _order(context, name)
     if record.state in FINAL_ORDER_STATES:
@@ -194,12 +213,14 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
             f'nothing to resolve: since the question IB settled order {name} as '
             f'{record.state} with {record.filled_quantity} filled',
         )
-    if since and since != asked_with:
+    if since != asked_with:
         # The owner answered without this evidence; the answer is not recorded.
+        says = f' and say: {since[0]}' if since[0] else ''
         return Ending(
             1,
             f'stopped: order {name} was left as it is, because since the '
-            f"question IB's records say: {since}; look at it and resolve again",
+            f"question IB's records of it changed{says}; look at them and "
+            'resolve again',
         )
     reason = can_still_fill(ledger, record, records, context.now())
     if reason:

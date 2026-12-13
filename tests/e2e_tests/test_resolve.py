@@ -472,10 +472,37 @@ def test_evidence_that_changes_during_the_question_leaves_the_order(scene: Scene
         1,
         (
             f'stopped: order {ORDER} was left as it is, because since the question '
-            "IB's records say: IB holds more than one permanent id under its "
-            'reference; look at it and resolve again'
+            "IB's records of it changed and say: IB holds more than one permanent "
+            'id under its reference; look at them and resolve again'
         ),
     )
+    assert order_state(scene)[0] not in {OrderState.EXPIRED, OrderState.FILLED}
+
+
+def test_a_fill_that_shows_under_an_unchanged_conflict_voids_the_answer(scene: Scene):
+    """Recovery gives the same reason before and after; IB's records are not the same."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    shown = scene.ib
+    (done,) = shown.completed_orders
+    other = dataclasses.replace(
+        done, perm_id=done.perm_id + 1, status='Cancelled', filled_quantity=0
+    )
+    hidden = scene.ib
+    hidden.completed_orders[:] = [other]
+    hidden.executions.clear()
+    scene.change_ib(hidden)
+    waiting = scene.start_until_asked(
+        'resolve', '--order', ORDER, '--state', 'expired', '--filled', '0',
+        '--evidence', EVIDENCE,
+    )  # fmt: skip
+    shown.completed_orders.append(other)
+    scene.change_ib(shown)
+
+    ran = scene.answer(waiting, f'{ORDER}\n')
+
+    assert ran.status == 1
+    assert "since the question IB's records of it changed" in ran.last_line
     assert order_state(scene)[0] not in {OrderState.EXPIRED, OrderState.FILLED}
 
 

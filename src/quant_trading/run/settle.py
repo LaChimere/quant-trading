@@ -409,9 +409,16 @@ _PERMANENT = 'PERM-'
 
 
 def _ids(
-    record: OrderRecord, still_open: list[BrokerOrder], completed: list[BrokerOrder]
+    record: OrderRecord,
+    still_open: list[BrokerOrder],
+    completed: list[BrokerOrder],
+    executions: list[BrokerExecution],
 ) -> IbIds | None:
     """Return the ids IB's record gives an order, if it gives any.
+
+    An execution's permanent id is taken when no listed order gives one, so
+    that the ledger holds it for the next run: by then IB may show only
+    another order's executions under the reference.
 
     A client id of zero on a completed order means IB did not say: ib_async
     leaves it at zero when the message has no such field. The client id then
@@ -420,11 +427,12 @@ def _ids(
     """
     said = [order.client_id for order in still_open]
     said += [order.client_id for order in completed if order.client_id]
+    said += [execution.client_id for execution in executions if execution.client_id]
     client_id = said[0] if said else record.client_id
     if client_id is None:
         return None
     listed = still_open + completed
-    for order in listed:
+    for order in [*listed, *executions]:
         if order.perm_id:
             return IbIds(client_id, f'{_PERMANENT}{order.perm_id}')
     for order in listed:
@@ -442,11 +450,13 @@ def _evidence(
     """Build what IB's records show about one unfinished order."""
     still_open = _listed(record, records.open_orders, completed=False)
     completed = _listed(record, records.completed_orders, completed=True)
-    permanent = {order.perm_id for order in still_open + completed if order.perm_id}
-    permanent |= {
-        execution.perm_id
+    executions = [
+        execution
         for execution in records.executions
-        if execution.order_ref == record.client_order_id and execution.perm_id
+        if execution.order_ref == record.client_order_id
+    ]
+    permanent = {
+        row.perm_id for row in [*still_open, *completed, *executions] if row.perm_id
     }
     known = record.venue_order_id or ''
     if known.startswith(_PERMANENT):
@@ -489,7 +499,7 @@ def _evidence(
         fill_session_covered=covered,
         merged_fill_quantity=merged,
     )
-    return evidence, _ids(record, still_open, completed)
+    return evidence, _ids(record, still_open, completed, executions)
 
 
 def _recover(

@@ -317,6 +317,28 @@ def test_an_execution_with_another_permanent_id_than_the_ledger_holds_is_not_sto
     assert desk.ledger.fills(REF) == []
 
 
+def test_an_executions_permanent_id_is_kept_for_the_next_run(desk: Desk):
+    """First only an execution names the order's permanent id; later another order's does."""
+    first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)
+    desk.ib.executions = [first]
+    desk.settle(BEFORE)
+    assert desk.ledger.order(REF).venue_order_id == f'PERM-{EXECUTION.perm_id}'
+    other = EXECUTION.perm_id + 1
+    desk.ib.executions = [
+        dataclasses.replace(
+            EXECUTION, execution_id='0000e0d5.6596b4c2.01.01', quantity=6, perm_id=other
+        )
+    ]
+    desk.ib.completed_orders = [done('Filled', 10, perm_id=other)]
+
+    (needs_owner,) = desk.settle(AFTER)
+
+    assert 'more than one permanent id' in needs_owner
+    assert [fill.execution_id for fill in desk.ledger.fills(REF)] == [
+        first.execution_id
+    ]
+
+
 @pytest.mark.parametrize(
     ('change', 'says'),
     [
@@ -510,8 +532,9 @@ def test_a_completed_order_without_a_client_id_does_not_contradict_the_ledger(
     assert desk.settle(AFTER) == ()
 
     assert desk.order == (OrderState.FILLED, QUANTITY)
+    # Without an acknowledgment the id is the one the execution names.
     assert desk.ledger.order(REF).client_id == (
-        RESTING.client_id if acknowledged else None
+        RESTING.client_id if acknowledged else EXECUTION.client_id
     )
 
 
