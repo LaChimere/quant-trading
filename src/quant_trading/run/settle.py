@@ -425,8 +425,8 @@ def _ids(
     leaves it at zero when the message has no such field. The client id then
     comes from an open row, or is the one the ledger already holds. Without
     any, no ids are stored by this run. A permanent id the ledger holds is
-    never replaced by an order id, so a read that gives only the order id
-    stores nothing.
+    never replaced by an order id: a read that gives only the order id
+    keeps it.
     """
     said = [order.client_id for order in still_open]
     said += [order.client_id for order in completed if order.client_id]
@@ -437,8 +437,10 @@ def _ids(
     for order in [*listed, *executions]:
         if order.perm_id:
             return IbIds(client_id, f'{_PERMANENT}{order.perm_id}')
-    if (record.venue_order_id or '').startswith(_PERMANENT):
-        return None
+    held = record.venue_order_id or ''
+    if held.startswith(_PERMANENT):
+        # Stored again as it is, so that the ledger still checks the client id.
+        return IbIds(client_id, held)
     for order in listed:
         if order.order_id:
             return IbIds(client_id, str(order.order_id))

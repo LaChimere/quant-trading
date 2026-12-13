@@ -328,6 +328,19 @@ def test_a_read_with_only_the_order_id_leaves_the_permanent_id(desk: Desk):
     assert desk.ledger.order(REF).venue_order_id == f'PERM-{RESTING.perm_id}'
 
 
+def test_another_client_id_is_still_refused_when_the_permanent_id_is_held(desk: Desk):
+    """An open row with only the order id, under another client id, needs the owner."""
+    desk.ib.open_orders = [RESTING]
+    desk.settle(BEFORE)
+    desk.ib.open_orders = [
+        dataclasses.replace(RESTING, perm_id=0, client_id=RESTING.client_id + 1)
+    ]
+
+    (needs_owner,) = desk.settle(BEFORE)
+
+    assert f'client id {RESTING.client_id}' in needs_owner
+
+
 def test_an_executions_permanent_id_is_kept_for_the_next_run(desk: Desk):
     """First only an execution names the order's permanent id; later another order's does."""
     first = dataclasses.replace(EXECUTION, quantity=4, cumulative_quantity=4)

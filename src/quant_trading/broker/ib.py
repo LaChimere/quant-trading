@@ -531,7 +531,8 @@ class IbBroker:
                     wrapper.trades.pop(perm_id, None)
             trades = ib.reqCompletedOrders(apiOnly=False)
             # An open-order message can also arrive while the request runs.
-            if any(trade.order.permId in before | seen_open() for trade in trades):
+            seen = before | seen_open()
+            if any(trade.order.permId in seen for trade in trades):
                 # A record was dropped that hid one an open-order message left.
                 message = (
                     'IB lists a completed order that this connection has seen '
