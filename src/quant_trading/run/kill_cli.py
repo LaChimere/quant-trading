@@ -250,7 +250,10 @@ def _under_ledger(
         # The ledger's own message names the file, and its path is not shown.
         return 1, f'stopped: the ledger cannot be opened: {type(error).__name__}'
     tools = kill.Tools(
-        open_canceller=ports.open_canceller, now=ports.now, say=screen.say
+        open_canceller=ports.open_canceller,
+        now=ports.now,
+        say=screen.say,
+        ledger_errors=(OSError, ValueError, sqlite3.Error),
     )
     try:
         # The procedures meet the same failure at the lock and report it.

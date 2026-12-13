@@ -6,6 +6,7 @@ run start a real process that holds the run lock.
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -112,6 +113,7 @@ class World:
             monotonic=self.clock.monotonic,
             sleep=self.clock.sleep,
             send_signal=self.send_signal,
+            ledger_errors=(OSError, ValueError, sqlite3.Error),
         )
 
     def open_canceller(self, client_id: int) -> SimulatedCanceller:
@@ -298,6 +300,63 @@ def test_a_clearing_between_the_flag_and_the_lock_does_not_undo_the_kill(world: 
     assert report.confirmed
     assert world.ledger.kill_switch_is_set(ACCOUNT) is True
     assert 'the kill switch was cleared meanwhile and is set again' in said
+
+
+def test_a_clearing_that_began_before_a_kill_leaves_its_flag(world: World):
+    """The clearing holds the lock and has looked; a kill it cannot wait for sets the flag."""
+    world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='first', at=NOW)
+
+    def during_the_look(client_id: int) -> SimulatedCanceller:
+        world.ledger.set_kill_switch(ACCOUNT, is_set=True, reason='second', at=NOW)
+        return world.open_canceller(client_id)
+
+    report = kill.clear(
+        ACCOUNT,
+        CLIENT,
+        'all clear',
+        world.ledger,
+        world.lock_path,
+        TIMING,
+        replace(world.tools, open_canceller=during_the_look),
+    )
+
+    assert not report.cleared
+    assert report.problem == 'the kill switch was set again while this looked'
+    assert world.ledger.kill_switch_is_set(ACCOUNT) is True
+
+
+def test_a_flag_that_cannot_be_set_again_does_not_hold_the_cancels_back(world: World):
+    """The ledger is busy when kill looks again: the order is cancelled, nothing confirmed."""
+    world.batch(1)
+    writer = sqlite3.connect(world.ledger_path)
+    world.ledger._db.execute('PRAGMA busy_timeout=1')  # a short wait
+
+    def say(line: str) -> None:
+        if line == 'the kill switch is set':
+            cleared = kill.clear(
+                ACCOUNT, CLIENT, 'too early', world.ledger, world.lock_path, TIMING,
+                world.tools,
+            )  # fmt: skip
+            assert cleared.cleared
+            world.ib(listed(1))
+            writer.execute('BEGIN IMMEDIATE')
+
+    try:
+        report = kill.kill(
+            ACCOUNT,
+            CLIENT,
+            'drill',
+            world.ledger,
+            world.lock_path,
+            TIMING,
+            replace(world.tools, say=say),
+        )
+    finally:
+        writer.close()
+
+    assert report.cancels_sent == (f'{BATCH}-1',)
+    assert not report.confirmed
+    assert 'could not be looked at or set again' in report.problem
 
 
 def test_the_tool_holds_the_run_lock_while_it_cancels_and_gives_it_back(world: World):
@@ -555,6 +614,16 @@ def test_a_cancel_the_ledger_cannot_record_is_sent_all_the_same(world: World):
 
         def kill_switch_is_set(self, account: str) -> bool:
             return world.ledger.kill_switch_is_set(account)
+
+        def kill_switch_mark(self, account: str) -> int:
+            return world.ledger.kill_switch_mark(account)
+
+        def clear_kill_switch(
+            self, account: str, *, mark: int, reason: str, at: datetime
+        ) -> bool:
+            return world.ledger.clear_kill_switch(
+                account, mark=mark, reason=reason, at=at
+            )
 
         def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:
             return world.ledger.account_orders(account)
@@ -982,6 +1051,18 @@ class Recording:
     def kill_switch_is_set(self, account: str) -> bool:
         """Say that the flag is set, as it was just taken."""
         del account
+        return True
+
+    def kill_switch_mark(self, account: str) -> int:
+        """Keep no records, so there is nothing to mark."""
+        del account
+        return 0
+
+    def clear_kill_switch(
+        self, account: str, *, mark: int, reason: str, at: datetime
+    ) -> bool:
+        """Take the clearing and keep nothing of it."""
+        del account, mark, reason, at
         return True
 
     def account_orders(self, account: str) -> Sequence[kill.LedgerOrder]:

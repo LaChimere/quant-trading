@@ -605,6 +605,7 @@ def test_two_position_rows_in_one_contract_are_refused_also_with_a_zero(
         {'orderRef': ['qt-paper-1-1']},
         {'orderRef': None},
         {'orderType': 5},
+        {'tif': 5},
         {'status': ['Submitted']},
     ],
 )
@@ -614,6 +615,12 @@ def test_an_open_order_with_a_field_that_is_not_text_stops_the_list(
     """A broker error like any unreadable value, not a bare error of Python's."""
     with pytest.raises(BrokerError):
         order_from(open_trade(**changes), ACCOUNT, completed=False)
+
+
+def test_a_completed_order_with_a_field_that_is_not_text_stops_the_list():
+    """The same rule as for an open order: recovery stops on it."""
+    with pytest.raises(BrokerError, match='not text'):
+        completed_from([completed_trade(orderRef=['qt-paper-1-1'])], ACCOUNT)
 
 
 def test_two_open_orders_under_one_order_id_cannot_be_told_apart_for_a_cancel():
