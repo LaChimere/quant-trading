@@ -383,8 +383,10 @@ def test_confirming_asks_the_kernel_that_the_lock_is_still_held(path: Path):
         lock.confirm()
         lock.confirm()
 
-    with pytest.raises(RunLockLostError, match='was released'):
+    with pytest.raises(RunLockLostError, match='was released') as lost:
         lock.confirm()
+    # The file is named after the account, so its path is not shown.
+    assert str(lock.path) not in str(lost.value)
 
 
 def test_a_lock_lost_behind_pythons_back_is_found_by_confirming(path: Path):
@@ -396,7 +398,7 @@ def test_a_lock_lost_behind_pythons_back_is_found_by_confirming(path: Path):
     finally:
         os.close(folder)
 
-    with pytest.raises(RunLockLostError, match='no longer holds the run lock'):
+    with pytest.raises(RunLockLostError, match='no longer holds its run lock'):
         lock.confirm()
 
     assert holder(path) is None
