@@ -179,6 +179,35 @@ def test_a_trade_confirmation_outside_the_section_refuses_the_whole_report(
         parse_report(response(body), ACCOUNT)
 
 
+@pytest.mark.parametrize(
+    'body',
+    [
+        statement(f'<![CDATA[{row()}]]>'),
+        statement(row() + 'a trade in words'),
+        statement().replace('<TradeConfirms>', '<TradeConfirms execID="1.01">'),
+        statement().replace(
+            '</FlexStatement>',
+            f'{row().replace("<TradeConfirm ", "<tradeConfirm ")}</FlexStatement>',
+        ),
+        statement().replace('</FlexStatement>', '<Other /></FlexStatement>'),
+    ],
+)
+def test_a_statement_with_more_than_its_rows_refuses_the_whole_report(body: str):
+    """Text, attributes on the section and elements of any other name could hide a trade."""
+    with pytest.raises(FlexError, match='not a trade confirmation of its one section'):
+        parse_report(response(body), ACCOUNT)
+
+
+def test_a_second_statement_of_the_account_in_a_namespace_refuses_the_report():
+    """It is a statement of the account whatever its namespace, and there must be one."""
+    second = statement(row()).replace(
+        '<FlexStatement ', '<FlexStatement xmlns="urn:invented" '
+    )
+
+    with pytest.raises(FlexError, match='does not hold one statement'):
+        parse_report(response(statement(), second), ACCOUNT)
+
+
 def test_shares_are_read_to_the_last_digit():
     """A whole number longer than the decimal context's 28 digits is not rounded."""
     shares = '12345678901234567890123456789'

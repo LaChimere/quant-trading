@@ -250,6 +250,11 @@ def _parse(data: bytes) -> ET.Element:
         raise FlexError(message) from None
 
 
+def _local(element: ET.Element) -> str:
+    """Return an element's name without its namespace, in lower case."""
+    return element.tag.rpartition('}')[2].lower()
+
+
 def _statement(root: ET.Element, account: str) -> ET.Element:
     """Return the account's statement of a Trade Confirmation report.
 
@@ -265,10 +270,11 @@ def _statement(root: ET.Element, account: str) -> ET.Element:
         raise FlexError(message)
     statements = [
         statement
-        for statement in root.iter('FlexStatement')
-        if statement.get('accountId', '').strip() == account
+        for statement in root.iter()
+        if _local(statement) == 'flexstatement'
+        and statement.get('accountId', '').strip() == account
     ]
-    if len(statements) != 1:
+    if len(statements) != 1 or statements[0].tag != 'FlexStatement':
         message = 'the Flex report does not hold one statement for the account'
         raise FlexError(message)
     statement = statements[0]
@@ -287,18 +293,19 @@ def _trades(statement: ET.Element, account: str) -> tuple[FlexTrade, ...]:
     """Read the statement's executions, each once and inside the period."""
     (section,) = statement.findall('TradeConfirms')
     rows = list(section)
-    named_alike = [
-        element
-        for element in statement.iter()
-        if element.tag.rpartition('}')[2] == 'TradeConfirm'
-    ]
+    known = [statement, section, *rows]
     if (
-        any(row.tag != 'TradeConfirm' or len(row) for row in rows)
-        or named_alike != rows
+        list(statement.iter()) != known
+        or section.attrib
+        or any(row.tag != 'TradeConfirm' for row in rows)
+        or any((part or '').strip() for one in known for part in (one.text, one.tail))
     ):
-        # A row of another name, in a namespace, inside another row or
-        # outside the section could be a trade the program does not read;
-        # the section would then pass for empty, or for smaller than it is.
+        # The statement holds the one section, and the section holds rows
+        # and nothing else. A row of another name or spelling, in a
+        # namespace, inside another row or outside the section, text between
+        # the rows, or attributes on the section could be a trade the program
+        # does not read; the section would then pass for empty, or for
+        # smaller than it is. The statement's own tail is the text after it.
         message = (
             'the Flex report holds a row that is not a trade confirmation of '
             'its one section'
