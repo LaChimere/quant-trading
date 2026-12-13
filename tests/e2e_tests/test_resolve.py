@@ -439,8 +439,10 @@ def test_an_order_ib_settles_during_the_question_is_settled_by_ib(scene: Scene):
 
     assert (ran.status, ran.last_line) == (
         0,
-        f'nothing to resolve: since the question IB settled order {ORDER} as '
-        f'filled with {SHARES} filled',
+        (
+            f'nothing to resolve: since the question IB settled order {ORDER} as '
+            f'filled with {SHARES} filled'
+        ),
     )
     assert order_state(scene) == (OrderState.FILLED, SHARES)
 
