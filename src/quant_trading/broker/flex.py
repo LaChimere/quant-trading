@@ -254,7 +254,7 @@ def _parse(data: bytes) -> ET.Element:
         text = data.decode('utf-8-sig')
     except UnicodeDecodeError:
         raise refused from None
-    if '<!DOCTYPE' in text or '<!ENTITY' in text:
+    if '<!DOCTYPE' in text or '<!ENTITY' in text or text.startswith('\ufeff'):
         raise refused
     # The parser drops processing instructions, so one could carry what the
     # layout check then never sees. Only the XML declaration is taken.
@@ -331,7 +331,8 @@ def _require_layout(root: ET.Element) -> None:
         _refuse_beside('text between the elements')
 
 
-_NAME = re.compile(r'[A-Za-z][A-Za-z0-9]{0,39}')
+_NAME = re.compile(r'[A-Za-z]{1,40}')
+"""An attribute name that may be shown: letters only, so never an account id."""
 
 
 def _refuse_beside(what: str) -> NoReturn:

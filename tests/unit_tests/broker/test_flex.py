@@ -251,6 +251,24 @@ def test_a_refused_layout_says_what_kind_of_thing_is_there():
         )
 
 
+def test_a_refusal_never_shows_an_attribute_named_like_an_account():
+    """Only a name of letters is shown; anything else is an unusual name."""
+    extra = statement(row()).replace(
+        '<FlexStatement ', f'<FlexStatement {ACCOUNT}="x" '
+    )
+
+    with pytest.raises(FlexError, match='one with an unusual name') as refused:
+        parse_report(response(extra), ACCOUNT)
+
+    assert ACCOUNT not in str(refused.value)
+
+
+def test_two_byte_order_marks_refuse_the_answer():
+    """One before the document is taken; a second is not part of it."""
+    with pytest.raises(FlexError, match='refuses to parse'):
+        parse_report(b'\xef\xbb\xbf' * 2 + response(statement(row())), ACCOUNT)
+
+
 @pytest.mark.parametrize('mark', [b'', b'\xef\xbb\xbf'])
 def test_a_report_may_begin_with_an_xml_declaration(mark: bytes):
     """The declaration is the one processing instruction that is taken."""
