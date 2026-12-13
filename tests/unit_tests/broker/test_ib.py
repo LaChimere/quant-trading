@@ -487,7 +487,6 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
     Not from the rows the first request left, and not from a row of the
     first request that arrives late, while the second is being answered.
     """
-    ib = IB()
     answers = iter(
         [
             {'NetLiquidation': '1000', 'TotalCashValue': '500'},
@@ -503,6 +502,19 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
             ib.wrapper.accountSummary(1, ACCOUNT, 'TotalCashValue', '500', 'USD')
         ib.wrapper.accountSummaryEnd(request_id)
 
+    ib = offline_client(monkeypatch, respond)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    assert broker.account_summary().cash == Decimal(500)
+    with pytest.raises(BrokerError, match='no single usable TotalCashValue'):
+        broker.account_summary()
+
+
+def offline_client(monkeypatch: pytest.MonkeyPatch, respond: Any) -> IB:
+    """Return ib_async's own client with its sending replaced, connected to nothing."""
+    ib = IB()
+
     def connect(*arguments: object, **named: object) -> IB:
         del arguments, named
         return ib
@@ -516,12 +528,59 @@ def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
     monkeypatch.setattr(ib.client, 'getReqId', iter(range(1, 9)).__next__)
     monkeypatch.setattr(ib.client, 'reqAccountSummary', respond)
     monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
+    return ib
+
+
+def test_figures_of_two_subscriptions_in_one_read_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """ib_async subscribes again by itself after lost data; the read must not mix the two."""
+    answers = iter(
+        [
+            {'NetLiquidation': '1000', 'TotalCashValue': '500'},
+            {'NetLiquidation': '800'},
+        ]
+    )
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del group, tags
+        rows = next(answers)
+        for tag, amount in rows.items():
+            ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, 'USD')
+        ib.wrapper.accountSummaryEnd(request_id)
+        if len(rows) > 1:
+            ib.reqAccountSummary()
+
+    ib = offline_client(monkeypatch, respond)
     broker = IbBroker(CONNECTION, gateway=ib)
     broker.connect()
 
-    assert broker.account_summary().cash == Decimal(500)
-    with pytest.raises(BrokerError, match='no single usable TotalCashValue'):
+    with pytest.raises(BrokerError, match='asked for again'):
         broker.account_summary()
+    assert ib.wrapper.accountSummary.__name__ == 'accountSummary'
+
+
+def test_a_summary_that_fails_puts_ib_asyncs_callback_back(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Also when the cancel fails too; the request's own failure is the one reported."""
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del request_id, group, tags
+        raise TimeoutError
+
+    def cancel(request_id: int) -> None:
+        del request_id
+        raise BrokenPipeError
+
+    ib = offline_client(monkeypatch, respond)
+    monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    with pytest.raises(BrokerError, match='did not answer'):
+        broker.account_summary()
+    assert ib.wrapper.accountSummary.__name__ == 'accountSummary'
 
 
 def test_reads_the_account_figures_afresh_each_time():

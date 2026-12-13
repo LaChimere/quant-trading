@@ -9,6 +9,7 @@ makes it raise instead.
 """
 
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -417,12 +418,15 @@ class IbBroker:
         all. So the kept rows are dropped first, and while this request runs
         a row is kept only when it names this request. A figure that IB
         leaves out this time is then missing: it is neither the one an
-        earlier request was given nor a late row of that request.
+        earlier request was given nor a late row of that request. ib_async
+        subscribes again by itself after IB reports lost data; rows of two
+        subscriptions in one read are refused.
         """
 
         def request(ib: IB) -> list[AccountValue]:
             wrapper = ib.wrapper
             keep = wrapper.accountSummary
+            answered: set[int] = set()
 
             def keep_own(
                 reqId: int,  # noqa: N803 - ib_async's name
@@ -433,16 +437,31 @@ class IbBroker:
             ) -> None:
                 live = wrapper.subscriptions.account_summary()
                 if live is not None and live.reqId == reqId:
+                    answered.add(reqId)
                     keep(reqId, account, tag, value, currency)
 
             wrapper.acctSummary.clear()
             wrapper.accountSummary = keep_own
             try:
-                ib.reqAccountSummary()
-                return ib.accountSummary(self._connection.account)
-            finally:
-                ib.cancelAccountSummary()
-                wrapper.accountSummary = keep
+                try:
+                    ib.reqAccountSummary()
+                    rows = ib.accountSummary(self._connection.account)
+                finally:
+                    wrapper.accountSummary = keep
+            except BaseException:
+                # The request's own failure is the one to report.
+                with suppress(OSError):
+                    ib.cancelAccountSummary()
+                raise
+            ib.cancelAccountSummary()
+            if len(answered) > 1:
+                # ib_async asks again by itself when IB says data was lost.
+                message = (
+                    'the account summary was asked for again while it was read, '
+                    'so its figures are not from one answer'
+                )
+                raise BrokerError(message)
+            return rows
 
         return summary_from(
             self._ask('the account summary', request), self._connection.account
