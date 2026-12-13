@@ -18,6 +18,7 @@ from tests.e2e_tests.sim import (
     CRASH_STATUS,
     FLEX,
     IB_STATE,
+    SEVERAL_TARGETS,
     FileClock,
     FileYahoo,
     ScenarioSubmitter,
@@ -94,7 +95,16 @@ def run(argv: list[str]) -> int:
             now=FileClock(folder).now,
         )
 
-    return main(argv[1:], ports, kill_ports, stdin=sys.stdin, stdout=sys.stdout)
+    return main(
+        argv[1:],
+        ports,
+        kill_ports,
+        stdin=sys.stdin,
+        stdout=sys.stdout,
+        # A scene with two instruments stands for a later strategy that trades
+        # several: the command itself takes one manual target (section 4.2).
+        several_manual_targets=(folder / SEVERAL_TARGETS).exists(),
+    )
 
 
 if __name__ == '__main__':
