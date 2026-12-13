@@ -799,3 +799,53 @@ def test_a_dividend_yfinance_reports_on_the_only_new_day_is_not_passed_over():
     assert f'a dividend on {last} is in yfinance but not the download' in [
         failure.message for failure in check_download(evidence, limits).failures
     ]
+
+
+def test_a_move_above_the_limit_by_less_than_a_division_keeps_is_refused():
+    """The quotient rounds onto the limit; the move is above it all the same."""
+    limits = dataclasses.replace(LIMITS, largest_daily_move=Decimal('0.100000000001'))
+    before, after = '3000099999.999999', '3300110000.002999'
+    evidence = Evidence(
+        flat(THREE_DAYS, [before, before, after]),
+        None,
+        None,
+        THREE_DAYS,
+        THREE_DAYS[-1],
+    )
+
+    assert any(
+        failure.rule is Rule.JUMP
+        for failure in check_download(evidence, limits).failures
+    )
+
+
+def test_a_close_that_is_missing_is_reported_and_does_not_end_the_check():
+    """Rule 1 names the missing price; the jump rule passes over its two pairs."""
+    whole = flat(THREE_DAYS, ['100'] * 3).trades
+    holed = whole.with_columns(
+        pl.when(pl.col('day') == THREE_DAYS[1])
+        .then(None)
+        .otherwise(pl.col('close'))
+        .alias('close')
+    )
+    evidence = Evidence(Download(holed, whole), None, None, THREE_DAYS, THREE_DAYS[-1])
+
+    assert check_download(evidence, LIMITS).verdict is Verdict.STOP
+
+
+def test_a_day_yfinance_lacks_says_nothing_about_a_dividend_on_it():
+    """The download shows a step on the middle day; yfinance has the two around it."""
+    closes = flat(THREE_DAYS, ['100'] * 3).trades
+    adjusted = flat(THREE_DAYS, ['99', '100', '100']).trades
+    yahoo = Yahoo(
+        {THREE_DAYS[0]: Decimal(100), THREE_DAYS[2]: Decimal(100)}, frozenset(), {}
+    )
+    evidence = Evidence(
+        Download(closes, adjusted), None, yahoo, THREE_DAYS, THREE_DAYS[-1]
+    )
+
+    assert not [
+        failure
+        for failure in check_download(evidence, LIMITS).failures
+        if failure.rule is Rule.YFINANCE
+    ]

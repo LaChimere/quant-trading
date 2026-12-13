@@ -7,17 +7,18 @@ are computed as floats with polars; the tolerances are many orders wider than
 float error. The stored prices stay exact decimals.
 """
 
+import decimal
 import itertools
 import math
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 lazy from collections.abc import Mapping, Sequence
-lazy from datetime import date, timedelta
+lazy from datetime import date
 
 lazy import polars as pl
 
-from quant_trading.common.checks import require_amount, require_shares
+from quant_trading.common.checks import EXACT, require_amount, require_shares
 from quant_trading.data.snapshots import Series
 
 _SHOWN = 5
@@ -232,15 +233,19 @@ def _jumps(found: _Findings, new: Download, limit: Decimal) -> None:
         (Series.ADJUSTED_LAST, new.adjusted),
     ):
         rows = [
-            (day, Decimal(str(close)))
+            (day, None if close is None else Decimal(str(close)))
             for day, close in frame.select('day', 'close').rows()
         ]
         for (_, before), (day, close) in itertools.pairwise(rows):
-            if not before:
+            # A missing or zero close is rule 1's to report, with its day.
+            if not before or close is None:
+                continue
+            # Without a division, which would round the move onto the limit.
+            with decimal.localcontext(EXACT):
+                within = abs(close - before) <= abs(before) * limit
+            if within:
                 continue
             move = abs(close / before - 1)
-            if move <= limit:
-                continue
             found.fail(
                 Rule.JUMP,
                 series,
@@ -426,10 +431,14 @@ def _against_yahoo(
     # A step shows against the close before it. So the first common day
     # counts only when the download has a bar before it; without one, the
     # download could not show a dividend of that day.
+    # Only days both have are compared: a day yfinance lacks says nothing
+    # about a dividend on it.
     first = common[0]
-    after = first - timedelta(days=1) if any(day < first for day in closes) else first
-    ours = {step.day for step in steps if after < step.day <= common[-1]}
-    theirs_days = {day for day in yahoo.dividend_days if after < day <= common[-1]}
+    comparable = set(common)
+    if not any(day < first for day in closes):
+        comparable.discard(first)
+    ours = {step.day for step in steps if step.day in comparable}
+    theirs_days = {day for day in yahoo.dividend_days if day in comparable}
     for day in sorted(ours ^ theirs_days):
         where = (
             'the download but not yfinance'
