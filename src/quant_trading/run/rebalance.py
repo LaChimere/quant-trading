@@ -803,6 +803,15 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
         return Ending(
             1, 'stopped: the ledger holds an unfinished order or an open difference'
         )
+    strategy = context.config.strategy
+    if (strategy.order_type, strategy.time_in_force) == NOT_SENT_YET:
+        # Step a has run: what was sent earlier is settled all the same.
+        return Ending(
+            2,
+            'usage: a market order for the day is not sent yet, because the run '
+            'cannot stay until it is final; set strategy.time_in_force to '
+            'opening_auction',
+        )
     window = _find_rebalance(context, manual=manual is not None)
     if isinstance(window, Ending):
         return window
@@ -824,14 +833,6 @@ def rebalance(context: Context, manual: dict[int, int] | None = None) -> Ending:
     """
     for contract_id in manual or {}:
         context.config.instrument(contract_id)
-    strategy = context.config.strategy
-    if (strategy.order_type, strategy.time_in_force) == NOT_SENT_YET:
-        return Ending(
-            2,
-            'usage: a market order for the day is not sent yet, because the run '
-            'cannot stay until it is final; set strategy.time_in_force to '
-            'opening_auction',
-        )
     context.ports.broker.connect()
     try:
         return _rebalance(context, manual)

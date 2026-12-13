@@ -898,23 +898,22 @@ def test_the_report_names_the_order_terms_the_owner_approves(
 def test_a_market_order_for_the_day_is_not_sent_and_earlier_orders_still_settle(
     scene: Scene,
 ):
-    """D5's fallback is not built: `run` refuses it, and `settle` reads the same file."""
+    """D5's fallback is not built: `run` settles what was sent earlier, then refuses it."""
     assert scene.approve(BATCH).status == 0
     open_market(scene)
     set_terms(scene, 'market', 'day')
 
     ran = scene.run()
+
     assert ran.status == 2
     assert ran.last_line == (
         'usage: a market order for the day is not sent yet, because the run cannot '
         'stay until it is final; set strategy.time_in_force to opening_auction'
     )
-    assert batch_state(scene) is BatchState.SENT
-
-    settled = scene.run('settle')
-    assert (settled.status, settled.last_line) == (0, 'settled: nothing is left open')
     assert batch_state(scene) is BatchState.CLOSED
     assert len(sent_orders(scene.sim)) == 1
+    settled = scene.run('settle')
+    assert (settled.status, settled.last_line) == (0, 'settled: nothing is left open')
 
 
 def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):
