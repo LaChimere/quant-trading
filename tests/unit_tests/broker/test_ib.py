@@ -462,7 +462,7 @@ def test_a_filled_quantity_of_an_earlier_read_is_not_kept():
 
     class Replaying(FakeGateway):
         @override
-        def reqAllOpenOrders(self) -> Any:  # noqa: N802 - ib_async's name
+        def reqAllOpenOrders(self) -> Any:
             return answer()
 
     gateway = Replaying()
