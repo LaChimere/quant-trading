@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from http.client import HTTPException
-from typing import Protocol, override
+from typing import NoReturn, Protocol, override
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree as ET
@@ -250,7 +250,8 @@ def _parse(data: bytes) -> ET.Element:
     if len(data) > MAX_BYTES or b'\x00' in data:
         raise refused
     try:
-        text = data.decode('utf-8')
+        # A byte order mark before the declaration is part of neither.
+        text = data.decode('utf-8-sig')
     except UnicodeDecodeError:
         raise refused from None
     if '<!DOCTYPE' in text or '<!ENTITY' in text:
@@ -292,41 +293,67 @@ def _require_layout(root: ET.Element) -> None:
     statement, a statement that names its account in another attribute, or
     text. The report would then pass for one with fewer trades than it has.
     """
-    refused = FlexError(
-        'the Flex report holds something beside the trade confirmations of '
-        'its statements'
-    )
     containers = list(root)
     if len(containers) != 1 or containers[0].tag != 'FlexStatements':
-        raise refused
+        _refuse_beside('an element in the report that is not the one FlexStatements')
+    _only(root, _ROOT_FIELDS)
+    _only(containers[0], _CONTAINER_FIELDS)
     seen = [root, containers[0]]
-    plain = set(root.attrib) <= _ROOT_FIELDS
-    plain = plain and set(containers[0].attrib) <= _CONTAINER_FIELDS
     for statement in containers[0]:
+        if statement.tag != 'FlexStatement':
+            _refuse_beside(
+                'an element among the statements that is not a FlexStatement'
+            )
         sections = list(statement)
-        if (
-            statement.tag != 'FlexStatement'
-            or len(sections) != 1
-            or sections[0].tag != 'TradeConfirms'
-        ):
-            raise refused
-        rows = list(sections[0])
+        if len(sections) != 1 or sections[0].tag != 'TradeConfirms':
+            _refuse_beside(
+                'an element in a statement that is not the one TradeConfirms'
+            )
+        _only(statement, _STATEMENT_FIELDS)
+        _only(sections[0], frozenset())
         owner = statement.get('accountId', '').strip()
-        if not owner or not set(statement.attrib) <= _STATEMENT_FIELDS:
-            raise refused
-        plain = plain and not sections[0].attrib
+        if not owner:
+            _refuse_beside('a statement without an accountId')
+        rows = list(sections[0])
         for row in rows:
-            plain = plain and row.tag == 'TradeConfirm' and not len(row)
+            if row.tag != 'TradeConfirm' or len(row):
+                _refuse_beside(
+                    'an element in a section that is not a TradeConfirm, or one '
+                    'inside a TradeConfirm'
+                )
             # Every row names its account, in every statement: one that
             # named it in another field could be this account's trade.
-            if plain and _field(row, 'accountId') != owner:
+            if _field(row, 'accountId') != owner:
                 message = 'the Flex report holds a trade of another account'
                 raise FlexError(message)
         seen += [statement, sections[0], *rows]
-    if not plain or any(
-        (part or '').strip() for one in seen for part in (one.text, one.tail)
-    ):
-        raise refused
+    if any((part or '').strip() for one in seen for part in (one.text, one.tail)):
+        _refuse_beside('text between the elements')
+
+
+_NAME = re.compile(r'[A-Za-z][A-Za-z0-9]{0,39}')
+
+
+def _refuse_beside(what: str) -> NoReturn:
+    """Refuse a report that is not laid out as the program reads it.
+
+    The message says what kind of thing is there, so that the owner can tell
+    a setting of the query from a change the program needs; never a value.
+    """
+    message = (
+        'the Flex report holds something beside the trade confirmations of '
+        f'its statements: {what}'
+    )
+    raise FlexError(message)
+
+
+def _only(element: ET.Element, known: frozenset[str]) -> None:
+    """Refuse an element that has an attribute the program does not know."""
+    for name in element.attrib:
+        if name not in known:
+            shown = name if _NAME.fullmatch(name) else 'one with an unusual name'
+            where = element.tag.rpartition('}')[2]
+            _refuse_beside(f'the attribute {shown} on {where}')
 
 
 def _statement(root: ET.Element, account: str) -> ET.Element:

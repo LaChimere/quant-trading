@@ -238,9 +238,23 @@ def test_a_summary_row_for_an_order_without_executions_refuses_the_report():
         read(row(), summary)
 
 
-def test_a_report_may_begin_with_an_xml_declaration():
+def test_a_refused_layout_says_what_kind_of_thing_is_there():
+    """The owner must tell a setting of the query from a change the program needs."""
+    extra = statement(row()).replace('<FlexStatement ', '<FlexStatement model="x" ')
+
+    with pytest.raises(FlexError, match='the attribute model on FlexStatement'):
+        parse_report(response(extra), ACCOUNT)
+    with pytest.raises(FlexError, match='not the one TradeConfirms'):
+        parse_report(
+            response(statement().replace('</FlexStatement>', '<A /></FlexStatement>')),
+            ACCOUNT,
+        )
+
+
+@pytest.mark.parametrize('mark', [b'', b'\xef\xbb\xbf'])
+def test_a_report_may_begin_with_an_xml_declaration(mark: bytes):
     """The declaration is the one processing instruction that is taken."""
-    data = b'<?xml version="1.0" encoding="UTF-8"?>' + response(statement(row()))
+    data = mark + b'<?xml version="1.0" encoding="UTF-8"?>' + response(statement(row()))
 
     assert len(parse_report(data, ACCOUNT).trades) == 1
 
