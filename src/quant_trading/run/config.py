@@ -42,10 +42,14 @@ _MAX_SECONDS = 24 * 60 * 60
 _MAX_WINDOW = 10_000
 _GIT_SECONDS = 30
 _NO_REPOSITORY = 'not a git repository'
-_ORDER_TERMS = frozenset(
-    {('market', 'opening_auction'), ('market', 'day'), ('market_on_close', 'day')}
-)
-"""The order types without a limit price, as the ledger names them (D9, D5)."""
+_ORDER_TERMS = frozenset({('market', 'opening_auction'), ('market_on_close', 'day')})
+"""The order terms a run may send, as the ledger names them (D9).
+
+Both rest at IB until their auction, so the run need not stay connected. A
+plain market order for the day is D5's fallback: it is sent during the regular
+session and the run stays until it is final, which is not built (section 4.9,
+reading 15), so the configuration does not take it yet.
+"""
 
 
 class ConfigError(ValueError):

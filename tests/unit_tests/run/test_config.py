@@ -90,6 +90,11 @@ def test_a_complete_file_is_read_with_its_hash_and_its_paths(tmp_path: Path):
         ('frequency = "weekly"', 'frequency = "monthly"', 'must be daily or weekly'),
         ('order_type = "market"', 'order_type = "limit"', 'must be one of'),
         (
+            'time_in_force = "opening_auction"',
+            'time_in_force = "day"',
+            'must be one of',
+        ),
+        (
             f'[strategy]\nid = "spy-ma"\ncontract_id = {SPY}',
             '[strategy]\nid = "spy-ma"\ncontract_id = 5',
             'is not one of the instruments',

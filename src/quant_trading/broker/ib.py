@@ -410,9 +410,15 @@ class IbBroker:
         return _asked(self._ib, what, request)
 
     def account_summary(self) -> AccountSummary:
-        """Subscribe to the account summary anew, so that the figures are current."""
+        """Subscribe to the account summary anew, so that the figures are current.
+
+        ib_async keeps every summary row of the connection and returns them
+        all, so the rows of an earlier request are dropped first. A figure
+        that IB leaves out this time is then missing, not the old one.
+        """
 
         def request(ib: IB) -> list[AccountValue]:
+            ib.wrapper.acctSummary.clear()
             ib.reqAccountSummary()
             try:
                 return ib.accountSummary(self._connection.account)

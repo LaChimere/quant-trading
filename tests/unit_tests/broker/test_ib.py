@@ -197,6 +197,8 @@ class FakeGateway:
         self.connected = False
         self.RequestTimeout = 0.0
         self.RaiseRequestErrors = False
+        self.wrapper = IB().wrapper
+        """ib_async's own record of the connection, which the broker clears rows from."""
 
     def _answer(self, name: str, *arguments: Any, **named: Any) -> Any:
         """Record a call and give its canned answer, raising it if it is an error."""
@@ -434,6 +436,45 @@ def test_another_kind_of_error_is_not_swallowed():
 
 
 # --- account summary ---
+
+
+def test_a_figure_ib_leaves_out_is_not_taken_from_an_earlier_request(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """ib_async's own client, offline: the second answer has no cash, and none is read."""
+    ib = IB()
+    answers = iter(
+        [
+            {'NetLiquidation': '1000', 'TotalCashValue': '500'},
+            {'NetLiquidation': '800'},
+        ]
+    )
+
+    def respond(request_id: int, group: str, tags: str) -> None:
+        del group, tags
+        for tag, amount in next(answers).items():
+            ib.wrapper.accountSummary(request_id, ACCOUNT, tag, amount, 'USD')
+        ib.wrapper.accountSummaryEnd(request_id)
+
+    def connect(*arguments: object, **named: object) -> IB:
+        del arguments, named
+        return ib
+
+    def cancel(request_id: int) -> None:
+        del request_id
+
+    monkeypatch.setattr(ib, 'connect', connect)
+    monkeypatch.setattr(ib, 'isConnected', lambda: True)
+    monkeypatch.setattr(ib, 'managedAccounts', lambda: [ACCOUNT])
+    monkeypatch.setattr(ib.client, 'getReqId', iter(range(1, 9)).__next__)
+    monkeypatch.setattr(ib.client, 'reqAccountSummary', respond)
+    monkeypatch.setattr(ib.client, 'cancelAccountSummary', cancel)
+    broker = IbBroker(CONNECTION, gateway=ib)
+    broker.connect()
+
+    assert broker.account_summary().cash == Decimal(500)
+    with pytest.raises(BrokerError, match='no single usable TotalCashValue'):
+        broker.account_summary()
 
 
 def test_reads_the_account_figures_afresh_each_time():

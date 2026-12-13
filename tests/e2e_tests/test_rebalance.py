@@ -817,6 +817,57 @@ def test_a_paper_run_stops_on_an_account_type_that_reads_as_live(
         assert ran.status == 0
 
 
+def test_an_account_in_another_currency_stops_the_run(scene: Scene):
+    """Cash in yen is not compared with prices in dollars: nothing is prepared."""
+    state = scene.ib
+    state.summary = dataclasses.replace(state.summary, currency='JPY')
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert ran.last_line == (
+        "stopped: IB reports the account's figures in JPY; the prices and limits "
+        'are in USD, and the program does not convert'
+    )
+    ledger = scene.ledger()
+    try:
+        assert ledger.batches_on(ACCOUNT, FRIDAY) == []
+    finally:
+        ledger.close()
+    assert sent_orders(scene.sim) == []
+
+
+@pytest.mark.parametrize('filled', [None, 4])
+def test_an_open_order_without_a_usable_filled_quantity_stops_the_run(
+    scene: Scene, filled: int | None
+):
+    """What is still working is not known, so no order is computed from it."""
+    state = scene.ib
+    state.open_orders.append(
+        BrokerOrder(
+            '', 800001, 3, 0, SPY, Side.SELL, 3, 'MKT', 'DAY', 'Submitted', filled
+        )
+    )
+    scene.change_ib(state)
+
+    ran = scene.approve(BATCH)
+
+    assert ran.status == 1
+    assert ran.last_line == (
+        f'stopped: IB lists an open order in instrument {SPY} without a usable '
+        'filled quantity, so what is still working is not known'
+    )
+    assert sent_orders(scene.sim) == []
+
+
+def test_the_report_names_the_order_terms_the_owner_approves(scene: Scene):
+    """An auction order and a close order differ in when they fill; the report says which."""
+    scene.approve(BATCH)
+
+    assert '- Order terms: market with opening_auction' in scene.report(BATCH)
+
+
 def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: Scene):
     """No bars is not a download: no snapshot, no batch, one line."""
     scene.control(empty_bars=True)

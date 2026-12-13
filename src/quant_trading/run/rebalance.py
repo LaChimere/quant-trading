@@ -352,11 +352,24 @@ def _last_close(series: pl.DataFrame) -> Decimal:
 
 
 def _working(orders: list[BrokerOrder]) -> tuple[dict[int, int], dict[int, int]]:
-    """Return the shares still working at IB, buys and sells, per contract id."""
+    """Return the shares still working at IB, buys and sells, per contract id.
+
+    An order whose filled quantity IB does not give, or gives above the
+    order's quantity, stops the run: counting it as unfilled could buy or
+    sell the filled part a second time.
+    """
     buys: Counter[int] = Counter()
     sells: Counter[int] = Counter()
     for order in orders:
-        remaining = order.quantity - (order.filled_quantity or 0)
+        filled = order.filled_quantity
+        if filled is None or filled > order.quantity:
+            message = (
+                f'IB lists an open order in instrument {order.contract_id} '
+                'without a usable filled quantity, so what is still working '
+                'is not known'
+            )
+            raise RunStopError(message)
+        remaining = order.quantity - filled
         if remaining > 0:
             (buys if order.side is Side.BUY else sells)[order.contract_id] += remaining
     return dict(buys), dict(sells)
@@ -372,6 +385,8 @@ class _AccountRead:
 
 
 _LIVE_TYPE_WORD = 'LIVE'
+_CURRENCY = 'USD'
+"""The currency of every price and limit: the instruments are US ETFs (section 1)."""
 
 
 def _read_account(context: Context) -> _AccountRead:
@@ -381,6 +396,9 @@ def _read_account(context: Context) -> _AccountRead:
     last of the paper checks of design section 9.1. IB reports a type such
     as INDIVIDUAL for a paper account too, or none, so only a type that
     says live is refused.
+
+    Cash and net value are compared with prices in US dollars and nothing
+    converts, so figures in another currency stop the run as well.
     """
     broker = context.ports.broker
     positions = broker.positions()
@@ -395,6 +413,12 @@ def _read_account(context: Context) -> _AccountRead:
         message = (
             'the configuration says paper and IB reports an account type that '
             'reads as live'
+        )
+        raise RunStopError(message)
+    if summary.currency != _CURRENCY:
+        message = (
+            f"IB reports the account's figures in {summary.currency}; the prices "
+            f'and limits are in {_CURRENCY}, and the program does not convert'
         )
         raise RunStopError(message)
     account = Account(positions, summary.cash, summary.net_value, summary.currency)
@@ -528,6 +552,7 @@ def _prepare(
                 capital=capital,
                 targets=targets,
                 plan=plan,
+                terms=_terms(config),
                 client_order_ids=[order.client_order_id for order in orders],
                 checks={item.contract_id: item.outcome for item in downloads},
                 confirmed=confirmed,
