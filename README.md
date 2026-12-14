@@ -181,7 +181,7 @@ setting must be off. It sends a limit order to buy one share of SPY at 1.00, whi
 cannot fill, through the program's own Nautilus node, cancels it through the kill
 switch's canceller and reports whether the order was acknowledged and is gone.
 `submit moo` does the same with a market-on-open order, and is refused on a weekday
-from 09:00 to 09:35 Eastern. `submit cancel` takes back what either left listed. They
+from 09:00 to 16:00 Eastern: during the session IB cancels such an order at once. `submit cancel` takes back what either left listed. They
 work under their own client id, `QT_IB_SUBMIT_CLIENT_ID` or else `QT_IB_CLIENT_ID`
 plus one, which nothing else may use, and touch no order of the other commands.
 
