@@ -7,7 +7,9 @@ Read-Only API setting turned off:
   share of SPY at 1.00, far below any price SPY trades at, so it cannot fill.
 - `python -m tests.paper_tests.submit moo` sends a market order for one share
   of SPY at the next open instead. It is refused on a weekday from 09:00 to
-  09:35 Eastern, when the order could fill before it is cancelled.
+  16:00 Eastern: before the open the order could fill before it is cancelled,
+  and while the session is open IB cancels such an order at once (seen on the
+  paper account on 2026-12-14), so the stage would show nothing.
 - `python -m tests.paper_tests.submit cancel` takes back what an earlier
   stage left listed, if its cancel did not get through.
 
@@ -118,7 +120,7 @@ _RECONNECT_SECONDS = 10.0
 _STEP_SECONDS = 2.0
 _SATURDAY = 5
 _MAY_BE_LISTED = '{}; an order of this command may be listed, run the cancel stage'
-_AUCTION_FROM, _AUCTION_TO = (9, 0), (9, 35)
+_REFUSED_FROM, _REFUSED_TO = (9, 0), (16, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,15 +164,22 @@ def own_settings(settings: Settings, environment: dict[str, str]) -> Settings:
 
 
 def check_moo_time(now: datetime) -> None:
-    """Refuse the `moo` stage when its order could fill before the cancel arrives."""
+    """Refuse the `moo` stage on a weekday from 09:00 to 16:00 Eastern.
+
+    Before the open its order could fill before the cancel arrives. During
+    the regular session IB does not keep a market-on-open order for the next
+    open: it cancels it as soon as it arrives. A weekday that is a holiday or
+    closes early is refused as well, which costs nothing.
+    """
     local = now.astimezone(_EASTERN)
     if (
         local.weekday() < _SATURDAY
-        and _AUCTION_FROM <= (local.hour, local.minute) < _AUCTION_TO
+        and _REFUSED_FROM <= (local.hour, local.minute) < _REFUSED_TO
     ):
         message = (
-            'the moo stage is refused on a weekday from 09:00 to 09:35 Eastern; '
-            'use the limit stage'
+            'the moo stage is refused on a weekday from 09:00 to 16:00 Eastern, '
+            'when its order could fill or IB cancels it at once; run it outside '
+            'those hours, or use the limit stage'
         )
         raise PaperOnlyError(message)
 

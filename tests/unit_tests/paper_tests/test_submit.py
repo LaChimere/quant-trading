@@ -260,17 +260,22 @@ def test_the_other_commands_client_id_is_refused(text: str):
     [
         (datetime(2026, 12, 14, 14, 0, tzinfo=UTC), True),
         (datetime(2026, 12, 14, 14, 34, tzinfo=UTC), True),
+        (datetime(2026, 12, 14, 14, 52, tzinfo=UTC), True),
+        (datetime(2026, 12, 14, 20, 59, tzinfo=UTC), True),
+        (datetime(2026, 12, 14, 21, 0, tzinfo=UTC), False),
+        (datetime(2026, 6, 15, 19, 59, tzinfo=UTC), True),
+        (datetime(2026, 6, 15, 20, 0, tzinfo=UTC), False),
+        (datetime(2026, 6, 15, 12, 59, tzinfo=UTC), False),
         (datetime(2026, 12, 14, 13, 59, tzinfo=UTC), False),
-        (datetime(2026, 12, 14, 14, 35, tzinfo=UTC), False),
         (datetime(2026, 12, 12, 14, 10, tzinfo=UTC), False),
     ],
 )
-def test_the_moo_stage_is_refused_around_a_weekdays_open(
+def test_the_moo_stage_is_refused_from_before_the_open_to_the_close(
     moment: datetime, *, refused: bool
 ):
-    """From 09:00 to 09:35 Eastern the order could fill before its cancel arrives."""
+    """From 09:00 to 16:00 Eastern on a weekday, in winter and in summer time."""
     if refused:
-        with pytest.raises(PaperOnlyError, match='use the limit stage'):
+        with pytest.raises(PaperOnlyError, match='from 09:00 to 16:00 Eastern'):
             submit.check_moo_time(moment)
     else:
         submit.check_moo_time(moment)
@@ -509,8 +514,9 @@ def test_the_moo_stage_checks_the_time_again_after_the_question(
 
     assert stopped.value.code == 1
     assert capsys.readouterr().err == (
-        'stopped: the moo stage is refused on a weekday from 09:00 to 09:35 '
-        'Eastern; use the limit stage; nothing was sent\n'
+        'stopped: the moo stage is refused on a weekday from 09:00 to 16:00 '
+        'Eastern, when its order could fill or IB cancels it at once; run it '
+        'outside those hours, or use the limit stage; nothing was sent\n'
     )
     assert world.open() == [RESTING, BY_HAND]
     assert list((tmp_path / 'out').iterdir()) == []
