@@ -14,6 +14,13 @@ lazy from collections.abc import Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / 'paper_results'
+TEST_PREFIX = 'qtest-'
+"""What every order reference and batch id of the paper commands starts with.
+
+The program's own references are `qt-<label>-<day>-<batch>-<order>`, so a
+reference that starts with `qtest-` can never be one of the program's, and the
+program's can never be taken by a paper command for its own.
+"""
 LIVE_PORTS = frozenset({4001, 7496})
 """The usual ports of a live IB Gateway and a live TWS."""
 _PAPER_ID = re.compile(r'DU[A-Z]?[0-9]+')

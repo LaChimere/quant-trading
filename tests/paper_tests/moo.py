@@ -24,7 +24,7 @@ lazy from typing import Any
 from tests.paper_tests import common, gateway
 from tests.paper_tests.common import Fact, PaperOnlyError, checked_facts, write_result
 
-REFERENCE_PREFIX = 'qt-paper-'
+REFERENCE_PREFIX = f'{common.TEST_PREFIX}moo-'
 STAGE_FILE = 'moo-stage.json'
 _SETTLE_SECONDS = 10
 _STEP_SECONDS = 0.5

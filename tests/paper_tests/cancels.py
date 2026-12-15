@@ -15,6 +15,7 @@ from quant_trading.broker.ib import Connection, IbCanceller
 from quant_trading.broker.port import BrokerError
 from tests.paper_tests import gateway
 from tests.paper_tests.common import (
+    TEST_PREFIX,
     Fact,
     PaperOnlyError,
     checked_facts,
@@ -22,7 +23,7 @@ from tests.paper_tests.common import (
 )
 lazy from quant_trading.broker.port import Canceller
 
-PAPER_PREFIX = 'qt-paper-'
+PAPER_PREFIX = TEST_PREFIX
 """What the reference of every order of the paper commands starts with."""
 FIELDS = frozenset(
     {
