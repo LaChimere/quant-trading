@@ -52,10 +52,10 @@ RESOLVE = 'resolve'
 ADJUST = 'adjust'
 SCHEDULED = 'scheduled'
 USAGE = 2
+"""The exit status for wrong usage or configuration."""
+_OWNER_ONLY = 0o077
 _REPOSITORY = Path(__file__).resolve().parents[3]
 """The checkout this code runs from: src/quant_trading/run/cli.py is three folders down."""
-_OWNER_ONLY = 0o077
-"""The exit status for wrong usage or configuration."""
 
 
 _INTERRUPTED = {
@@ -516,7 +516,9 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     try:
         ending = _locked(config, ports, quiet, job, unattended=True)
     except BaseException:
-        # Interrupted or ended by `kill`: the gap to a retry counts from now.
+        # Interrupted (SIGINT): the gap to a retry counts from now. A SIGTERM,
+        # such as from `kill` or `launchctl bootout`, ends the process without
+        # this, and the gap counts from the attempt's start.
         ended = scheduled.Attempts(
             attempt.day, attempt.count, ports.clock.now(), done=False
         )

@@ -155,7 +155,10 @@ tail -50 reports/scheduled.log
 launchctl bootout gui/$(id -u)/io.github.lachimere.quant-trading.paper
 ```
 
-Generate and load the file again after moving the repository or `uv`. Generate it
+Stop the agent with `launchctl bootout` before an order stage of the paper tests
+below, and load it again once `settle` or `adjust` has taken in what the test left:
+the tests and the ticks share the paper account. Generate and load the file again
+after moving the repository or `uv`. Generate it
 from the root of this repository, which it refuses otherwise, and keep the account
 id out of the configuration file's path: launchd shows both.
 The ticks record what they started in `<account>.scheduled.json` in the locks folder;

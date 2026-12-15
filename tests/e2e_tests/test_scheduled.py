@@ -301,7 +301,10 @@ def test_launchd_refuses_to_be_run_outside_the_repository_root(
 def test_an_interrupted_attempt_counts_its_gap_from_the_interruption(
     scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):
-    """A tick ended at 16:37, such as by `kill`, is not retried before 17:07."""
+    """A tick interrupted at 16:37 is not retried before 17:07.
+
+    Only an interruption is recorded; after SIGTERM the gap counts from the start.
+    """
 
     def interrupted(*_arguments: object, **_keywords: object) -> Ending:
         scene.set_clock(eastern(FRIDAY, '16:37'))
