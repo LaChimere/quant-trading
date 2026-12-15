@@ -131,6 +131,13 @@ class Context:
     ledger: Ledger
     lock: RunLock
     console: Console
+    unattended: bool = False
+    """A scheduled paper run: it approves its own batch and asks nothing.
+
+    A question of the data checks stops it for the owner, unanswered and
+    unrecorded. A batch the owner rejected for the evaluation day stops it
+    too: the schedule does not approve another in its place.
+    """
 
     @property
     def account(self) -> str:
@@ -234,15 +241,19 @@ def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Endi
             f'settled: the cutoff of {eastern(window.cutoff)} for the evaluation '
             f'day {day} has passed, so no batch is prepared',
         )
-    sent = [
-        batch.batch_id
-        for batch in context.ledger.batches_on(context.account, day)
-        if batch.state in _SENT_STATES
-    ]
+    batches = context.ledger.batches_on(context.account, day)
+    sent = [batch.batch_id for batch in batches if batch.state in _SENT_STATES]
     if sent:
         return Ending(
             0,
             f'settled: batch {sent[-1]} was already sent for the evaluation day {day}',
+        )
+    rejected = [b.batch_id for b in batches if b.state is BatchState.REJECTED]
+    if context.unattended and rejected:
+        return Ending(
+            1,
+            f'stopped: the owner rejected batch {rejected[-1]} for the evaluation '
+            f'day {day}; the schedule approves no other',
         )
     return window
 
@@ -289,6 +300,9 @@ def _download_one(
 def _confirm(context: Context, downloads: list[_Downloaded]) -> list[str]:
     """Ask the owner each question of the data checks; a no stops the run."""
     confirmed: list[str] = []
+    if context.unattended and any(item.outcome.needs_owner for item in downloads):
+        message = 'a question of the data checks needs the owner; run it by hand'
+        raise RunStopError(message)
     for downloaded in downloads:
         for finding in downloaded.outcome.needs_owner:
             question = f'contract {downloaded.contract_id}: {finding.message}'
@@ -591,12 +605,21 @@ def _approve(context: Context, prepared: _Prepared) -> bool:
     """Step e: ask the owner and record the decision with its time."""
     console, name = context.console, prepared.batch_id
     console.say(f'the report of batch {name} is at {prepared.report}')
-    answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')
-    approved = answer.strip() == name
+    note = ''
+    if context.unattended:
+        if context.config.mode is not Mode.PAPER or prepared.manual:
+            message = 'only a scheduled paper batch of the rule approves itself'
+            raise RunStopError(message)
+        approved, note = True, 'by the schedule, unattended, on the paper account'
+        console.say(f'approved {name} {note}')
+    else:
+        answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')
+        approved = answer.strip() == name
     now = context.now()
     state = BatchState.APPROVED if approved else BatchState.REJECTED
-    context.ledger.set_batch_state(name, state, at=now)
-    append_section(prepared.report, 'Decision', [f'{state} at {eastern(now)}'])
+    context.ledger.set_batch_state(name, state, at=now, note=note)
+    decision = f'{state} at {eastern(now)}' + (f' {note}' if note else '')
+    append_section(prepared.report, 'Decision', [decision])
     return approved
 
 

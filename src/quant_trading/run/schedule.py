@@ -207,6 +207,19 @@ def current_rebalance(
     if now.utcoffset() is None:
         message = 'now must have a time zone'
         raise ValueError(message)
+    return rebalance_window(
+        now, sessions_near(now), frequency=frequency, cutoff_lead=cutoff_lead
+    )
+
+
+def sessions_near(now: datetime) -> list[Session]:
+    """Return the exchange's sessions from three weeks before `now` to two weeks after.
+
+    That reaches back past any week's evaluation day and forward past the
+    session after it, which is what `rebalance_window` needs.
+    """
+    if now.utcoffset() is None:
+        message = 'now must have a time zone'
+        raise ValueError(message)
     today = now.astimezone(UTC).date()
-    sessions = exchange_sessions(today - _LOOK_BACK, today + _LOOK_AHEAD)
-    return rebalance_window(now, sessions, frequency=frequency, cutoff_lead=cutoff_lead)
+    return exchange_sessions(today - _LOOK_BACK, today + _LOOK_AHEAD)

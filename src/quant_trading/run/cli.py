@@ -9,22 +9,26 @@ hands over simulated ones. Nothing here chooses between them.
 
 import argparse
 import contextlib
+import io
 import os
+import shutil
 import sqlite3
 import subprocess
+from pathlib import Path
 from typing import Protocol
 lazy from collections.abc import Sequence
-lazy from pathlib import Path
+lazy from datetime import datetime
 lazy from typing import TextIO
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger
 from quant_trading.orders.states import OrderState
-from quant_trading.run import kill_cli, status
+from quant_trading.run import kill_cli, scheduled, status
 from quant_trading.run.adjust import Request, adjust
 from quant_trading.run.config import (
     ConfigError,
+    Mode,
     check_paths_are_private,
     load_config,
 )
@@ -35,7 +39,9 @@ from quant_trading.run.lock import (
     lock_path,
 )
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
+from quant_trading.run.report import eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
+from quant_trading.run.schedule import sessions_near
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
@@ -44,9 +50,12 @@ RUN = 'run'
 SETTLE = 'settle'
 RESOLVE = 'resolve'
 ADJUST = 'adjust'
+SCHEDULED = 'scheduled'
 USAGE = 2
-_OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
+_OWNER_ONLY = 0o077
+_REPOSITORY = Path(__file__).resolve().parents[3]
+"""The checkout this code runs from: src/quant_trading/run/cli.py is three folders down."""
 
 
 _INTERRUPTED = {
@@ -58,6 +67,10 @@ _INTERRUPTED = {
     kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
     kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
     status.STATUS: 'stopped: interrupted; nothing was changed',
+    SCHEDULED: (
+        'stopped: interrupted; the attempt is recorded, and a later run '
+        'settles what was left'
+    ),
     ADJUST: (
         'stopped: interrupted; `status` shows whether the difference is still open'
     ),
@@ -82,6 +95,11 @@ class StreamConsole:
     def __init__(self, stdin: TextIO, stdout: TextIO) -> None:
         self._stdin = stdin
         self._stdout = stdout
+
+    @property
+    def stdout(self) -> TextIO:
+        """Return the stream the lines go to."""
+        return self._stdout
 
     def say(self, line: str) -> None:
         """Show one line; a screen that is gone stops nothing.
@@ -148,6 +166,16 @@ def _parser() -> argparse.ArgumentParser:
             _resolve_arguments(command)
         if name == ADJUST:
             _adjust_arguments(command)
+    timed = commands.add_parser(
+        SCHEDULED,
+        help='start settle or run when it is due; a timer calls this every few minutes',
+    )
+    timed.add_argument('--config', required=True, type=Path)
+    timed.add_argument(
+        '--launchd',
+        action='store_true',
+        help='print the launchd agent that calls this, and start nothing',
+    )
     shown = commands.add_parser(
         status.STATUS, help='show what the ledger and the run lock say of the account'
     )
@@ -309,6 +337,8 @@ def _under_lock(
     console: StreamConsole,
     lock: RunLock,
     arguments: argparse.Namespace,
+    *,
+    unattended: bool = False,
 ) -> Ending:
     """Open the ledger and run the command; the caller holds the run lock."""
     try:
@@ -318,7 +348,7 @@ def _under_lock(
         kind = _failure(error) if isinstance(error, OSError) else type(error).__name__
         return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
     try:
-        context = Context(config, ports, ledger, lock, console)
+        context = Context(config, ports, ledger, lock, console, unattended)
         if arguments.command == SETTLE:
             return settle_only(context)
         if arguments.command == RESOLVE:
@@ -364,12 +394,26 @@ def _command(
         # These read the configuration and take the run lock themselves:
         # `kill` ends the run that holds the lock, and waits for nothing.
         return Ending(*kill_cli.command(arguments, build_kill_ports, console))
+    if arguments.command == SCHEDULED:
+        return _scheduled(arguments, build_ports, console)
     try:
         config = load_config(arguments.config)
         check_paths_are_private(arguments.config, config)
         ports = build_ports(config, arguments.command)
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')
+    return _locked(config, ports, console, arguments)
+
+
+def _locked(
+    config: Config,
+    ports: Ports,
+    console: StreamConsole,
+    arguments: argparse.Namespace,
+    *,
+    unattended: bool = False,
+) -> Ending:
+    """Take the run lock and run the command under it."""
     try:
         for folder in (
             config.paths.locks,
@@ -388,9 +432,152 @@ def _command(
             f'be used: {_failure(error)}',
         )
     try:
-        return _under_lock(config, ports, console, lock, arguments)
+        return _under_lock(
+            config, ports, console, lock, arguments, unattended=unattended
+        )
     finally:
         lock.release()
+
+
+def _scheduled(
+    arguments: argparse.Namespace,
+    build_ports: PortsFactory,
+    console: StreamConsole,
+) -> Ending:
+    """Start `settle` or `run` when one is due, unattended, on a paper account.
+
+    A tick with nothing to start shows nothing, so the log holds only what
+    was started. One tick at a time holds the account's tick lock, from
+    reading the attempts file to writing it; another tick that finds it held
+    starts nothing.
+    """
+    try:
+        config = _paper_config(arguments.config)
+        if arguments.launchd:
+            return _launch_agent(arguments.config, config)
+        ports = build_ports(config, RUN)
+    except (ConfigError, PortsNotBuiltError) as error:
+        return Ending(USAGE, f'usage: {error}')
+    now = ports.clock.now()
+    if _due(config, now) is None:
+        return Ending(0, '')
+    locks = config.paths.locks
+    try:
+        locks.mkdir(parents=True, exist_ok=True)
+        tick = RunLock.acquire(scheduled.tick_lock_path(locks, config.account))
+    except RunLockHeldError:
+        return Ending(0, '')
+    except OSError as error:
+        return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
+    try:
+        return _tick(config, ports, console)
+    finally:
+        tick.release()
+
+
+def _due(config: Config, now: datetime) -> scheduled.Due | None:
+    """Return the job due at `now` for this configuration."""
+    return scheduled.due_job(
+        now,
+        sessions_near(now),
+        frequency=config.strategy.frequency,
+        cutoff_lead=config.timing.cutoff_lead,
+    )
+
+
+def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
+    """Start the due job if the attempts file allows it; the caller holds the tick lock.
+
+    The attempt is recorded before the job starts, so a tick that crashes
+    counts as one, and again with its end time once it ends.
+    """
+    path = scheduled.attempts_path(config.paths.locks, config.account)
+    now = ports.clock.now()
+    try:
+        # Asked again under the lock: the moment may have moved on.
+        due = _due(config, now)
+        if due is None:
+            return Ending(0, '')
+        attempts = scheduled.read_attempts(path)
+        if not scheduled.should_start(attempts, due, now):
+            return Ending(0, '')
+        attempt = scheduled.next_attempt(attempts.get(due.job), due, now)
+        attempts[due.job] = attempt
+        scheduled.write_attempts(path, attempts)
+    except (scheduled.AttemptsFileError, OSError) as error:
+        return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
+    console.say(
+        f'scheduled: {eastern(now)}: {due.job} for {due.day}, '
+        f'attempt {attempt.count} of {scheduled.MAX_ATTEMPTS}'
+    )
+    # Nobody answers: an unattended run asks nothing (Context.unattended).
+    quiet = StreamConsole(io.StringIO(''), console.stdout)
+    job = argparse.Namespace(command=due.job.value, manual_target=None)
+    try:
+        ending = _locked(config, ports, quiet, job, unattended=True)
+    except BaseException:
+        # Interrupted (SIGINT): the gap to a retry counts from now. A SIGTERM,
+        # such as from `kill` or `launchctl bootout`, ends the process without
+        # this, and the gap counts from the attempt's start.
+        ended = scheduled.Attempts(
+            attempt.day, attempt.count, ports.clock.now(), done=False
+        )
+        attempts[due.job] = ended
+        with contextlib.suppress(Exception):
+            scheduled.write_attempts(path, attempts)
+        raise
+    attempts[due.job] = scheduled.Attempts(
+        attempt.day, attempt.count, ports.clock.now(), done=ending.status == 0
+    )
+    try:
+        scheduled.write_attempts(path, attempts)
+    except OSError as error:
+        return Ending(
+            1,
+            f'{ending.line}; stopped: the attempts file was not updated, so a '
+            f'later tick may start {due.job} again: {_failure(error)}',
+        )
+    return ending
+
+
+def _paper_config(path: Path) -> Config:
+    """Load a configuration that may be scheduled: a paper account's."""
+    config = load_config(path)
+    check_paths_are_private(path, config, scheduled=True)
+    if config.mode is not Mode.PAPER:
+        message = 'only a paper account is scheduled; the owner runs a live one'
+        raise ConfigError(message)
+    return config
+
+
+def _launch_agent(config_file: Path, config: Config) -> Ending:
+    """Print the launchd agent for this configuration; start nothing."""
+    uv = shutil.which('uv')
+    if uv is None:
+        message = 'uv is not on the PATH, and the agent starts the tick with it'
+        raise ConfigError(message)
+    project = Path.cwd().absolute()
+    if project.resolve() != _REPOSITORY:
+        message = (
+            'run it from the root of the repository whose code it runs, which '
+            'holds .env'
+        )
+        raise ConfigError(message)
+    # Not resolved: Homebrew's link stays put when an upgrade moves the target.
+    agent = scheduled.Agent(
+        uv=Path(uv).absolute(),
+        project=project,
+        config=config_file.resolve(),
+        account=config.account,
+        log=(config.paths.reports / 'scheduled.log').resolve(),
+    )
+    try:
+        text = scheduled.launch_agent(agent).decode()
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+    # launchd makes the log file but not its folder.
+    config.paths.reports.mkdir(parents=True, exist_ok=True)
+    return Ending(0, text.rstrip('\n'))
 
 
 def main(
@@ -429,7 +616,9 @@ def main(
         ending = Ending(1, _INTERRUPTED.get(arguments.command, _INTERRUPTED[RUN]))
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status
         ending = Ending(1, f'stopped: {type(error).__name__}')
-    console.say(ending.line)
+    if ending.line:
+        # Only a tick that started nothing has no line.
+        console.say(ending.line)
     if arguments.command in kill_cli.COMMANDS:
         # After the ending: git can be slow, and the ending must not wait for it.
         with contextlib.suppress(Exception, KeyboardInterrupt):
