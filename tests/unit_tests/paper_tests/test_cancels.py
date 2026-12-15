@@ -26,8 +26,8 @@ SETTINGS = Settings('127.0.0.1', 4002, 17, ACCOUNT)
 SUMMARY = AccountSummary('INDIVIDUAL', 'USD', Decimal(1000), Decimal(900), Decimal(900))
 SPY = 756733
 ORDERS = [
-    BrokerOrder('qt-paper-buy-1', 900001, 12, 17, SPY, Side.BUY, 1, 'MKT', 'OPG', 'PreSubmitted', 0),
-    BrokerOrder('qt-paper-buy-2', 900002, 3, 23, SPY, Side.BUY, 1, 'MKT', 'OPG', 'Inactive', 0),
+    BrokerOrder('qtest-moo-buy-1', 900001, 12, 17, SPY, Side.BUY, 1, 'MKT', 'OPG', 'PreSubmitted', 0),
+    BrokerOrder('qtest-moo-buy-2', 900002, 3, 23, SPY, Side.BUY, 1, 'MKT', 'OPG', 'Inactive', 0),
     BrokerOrder('', 900003, 0, 0, SPY, Side.SELL, 1, 'LMT', 'DAY', "it's (odd)", 0),
 ]  # fmt: skip
 UNANSWERED = (

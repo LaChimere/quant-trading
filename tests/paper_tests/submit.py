@@ -49,6 +49,7 @@ from quant_trading.submit.port import NodeStart, Outcome, SubmitterError
 from tests.paper_tests import gateway
 from tests.paper_tests.common import (
     ROOT,
+    TEST_PREFIX,
     Fact,
     PaperOnlyError,
     Settings,
@@ -62,10 +63,10 @@ lazy from quant_trading.submit.port import Submitter
 SPY = 756733
 """SPY's IB contract id."""
 INSTRUMENT = 'SPY.ARCA'
-PREFIX = 'qt-submit-test-'
+PREFIX = f'{TEST_PREFIX}submit-'
 """What the reference of every order of this command starts with.
 
-Not `qt-paper-`, which the other paper commands take for their own orders."""
+Under the paper commands' `qtest-`, and apart from `moo`'s own `qtest-moo-`."""
 LIMIT_PRICE = Decimal('1.00')
 """A price no share of SPY is sold at, so the limit order rests until cancelled."""
 CLIENT_ID_SETTING = 'QT_IB_SUBMIT_CLIENT_ID'

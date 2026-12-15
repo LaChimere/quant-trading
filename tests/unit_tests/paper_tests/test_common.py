@@ -12,7 +12,19 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
-from tests.paper_tests import common, connection, gateway, history, hours
+from quant_trading.broker.port import ListedOrder
+from quant_trading.ledger.store import BATCH_PREFIX, batch_id
+from tests.paper_tests import (
+    cancels,
+    common,
+    connection,
+    gateway,
+    history,
+    hours,
+    moo,
+    node,
+    submit,
+)
 from tests.paper_tests.common import (
     ROOT,
     PaperOnlyError,
@@ -655,3 +667,30 @@ def test_pytest_collects_nothing_from_the_paper_commands():
     )
 
     assert 'no tests collected' in done.stdout
+
+
+# References.
+
+
+def test_no_reference_of_the_program_can_start_like_a_paper_commands():
+    """A paper command never takes an order or a batch of the program for its own."""
+    assert not common.TEST_PREFIX.startswith(f'{BATCH_PREFIX}-')
+    for label in ('paper', 'p', 'qtest', 'moo', 'submit', 'a1b2c3d4e5f6'):
+        made = batch_id(label, date(2026, 12, 14), 1)
+        assert not made.startswith(common.TEST_PREFIX)
+        assert not f'{made}-1'.startswith(common.TEST_PREFIX)
+    owned = [moo.REFERENCE_PREFIX, submit.PREFIX, node.BATCH, cancels.PAPER_PREFIX]
+    assert all(prefix.startswith(common.TEST_PREFIX) for prefix in owned)
+    assert not moo.REFERENCE_PREFIX.startswith(submit.PREFIX)
+    assert not submit.PREFIX.startswith(moo.REFERENCE_PREFIX)
+
+
+def test_the_commands_filters_leave_the_programs_order_alone():
+    """The order the first paper run sent, under another client id, is no command's."""
+    program = 'qt-paper-20261214-1-1'
+    listed = ListedOrder(program, 900001, 12, 23, 'PreSubmitted')
+    resting = SimpleNamespace(order=SimpleNamespace(orderRef=program))
+
+    assert moo.ours([resting]) == []
+    assert not submit._is_own(listed, 18)
+    assert not listed.order_ref.startswith(cancels.PAPER_PREFIX)

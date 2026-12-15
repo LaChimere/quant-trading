@@ -27,6 +27,7 @@ from quant_trading.submit.port import NodeStart, SubmitterError
 from tests.paper_tests import gateway
 from tests.paper_tests.common import (
     RESULTS,
+    TEST_PREFIX,
     Fact,
     PaperOnlyError,
     checked_facts,
@@ -38,7 +39,7 @@ SPY = 756733
 """SPY's IB contract id."""
 INSTRUMENT = 'SPY.ARCA'
 """The Nautilus instrument id the command expects the IB adapter to give SPY."""
-BATCH = 'qt-paper-node'
+BATCH = f'{TEST_PREFIX}node'
 FIELDS = frozenset({'instrument', 'node_started', 'node_stopped', 'problem'})
 _NOT_REPORTABLE = re.compile(r'[^A-Za-z0-9 _.:;,/+\-]')
 _CONNECT_SECONDS = 10
