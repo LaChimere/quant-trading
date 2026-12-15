@@ -115,6 +115,46 @@ sent stays unsettled. `settle` then holds it as `submit_unknown`, which only the
 report can settle, and that is not built yet. Until it is, `clear` is refused for
 that account.
 
+### Scheduled paper runs
+
+On the paper account a timer can start `settle` and `run` (design section 4.7):
+
+```sh
+uv run --locked python -m quant_trading scheduled --config config/paper.toml
+```
+
+is one tick. It starts `settle` during a session from 09:41 Eastern on a regular day,
+and `run` from 12 minutes after an evaluation day's close until its cutoff, each once
+a day, and again 30 minutes after a failure, three times at most. It works out the
+times from the exchange calendar, so the Mac's time zone does not matter. A scheduled
+run approves the rule's batch itself; a manual target and every live account stay
+with the owner. A tick with nothing to start prints nothing.
+
+To install the launchd agent on the Mac, from the repository's root:
+
+```sh
+uv run --locked python -m quant_trading scheduled --config config/paper.toml --launchd \
+    > ~/Library/LaunchAgents/io.github.lachimere.quant-trading.paper.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.lachimere.quant-trading.paper.plist
+```
+
+The agent's name ends with the configuration file's name. It starts a tick every five
+minutes while you are logged in to the Mac, and one on wake for the minutes the Mac
+slept through, but none while it sleeps: keep the Mac awake around the open and the
+close. IB Gateway must be logged in to the paper account, as for any run. The lines of
+each start go to `scheduled.log` in the configuration's reports folder. To look and to
+stop:
+
+```sh
+launchctl print gui/$(id -u)/io.github.lachimere.quant-trading.paper | head -20
+tail -50 reports/scheduled.log
+launchctl bootout gui/$(id -u)/io.github.lachimere.quant-trading.paper
+```
+
+Generate and load the file again after moving the repository or `uv`.
+The ticks record what they started in `<account>.scheduled.json` in the locks folder;
+delete it only if a tick says it cannot be read.
+
 ## Paper tests
 
 These are commands run against the **paper** account (design section 9.1). The owner

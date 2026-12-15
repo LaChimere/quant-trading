@@ -131,6 +131,13 @@ class Context:
     ledger: Ledger
     lock: RunLock
     console: Console
+    unattended: bool = False
+    """A scheduled paper run: it approves its own batch and asks nothing.
+
+    The owner needs to confirm nothing on the paper account (owner,
+    2026-12-12). A question of the data checks is still asked, of an input
+    that answers nothing, so it stops the run for the owner.
+    """
 
     @property
     def account(self) -> str:
@@ -591,12 +598,21 @@ def _approve(context: Context, prepared: _Prepared) -> bool:
     """Step e: ask the owner and record the decision with its time."""
     console, name = context.console, prepared.batch_id
     console.say(f'the report of batch {name} is at {prepared.report}')
-    answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')
-    approved = answer.strip() == name
+    note = ''
+    if context.unattended:
+        if context.config.mode is not Mode.PAPER or prepared.manual:
+            message = 'only a scheduled paper batch of the rule approves itself'
+            raise RunStopError(message)
+        approved, note = True, 'by the schedule, unattended, on the paper account'
+        console.say(f'approved {name} {note}')
+    else:
+        answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')
+        approved = answer.strip() == name
     now = context.now()
     state = BatchState.APPROVED if approved else BatchState.REJECTED
-    context.ledger.set_batch_state(name, state, at=now)
-    append_section(prepared.report, 'Decision', [f'{state} at {eastern(now)}'])
+    context.ledger.set_batch_state(name, state, at=now, note=note)
+    decision = f'{state} at {eastern(now)}' + (f' {note}' if note else '')
+    append_section(prepared.report, 'Decision', [decision])
     return approved
 
 
