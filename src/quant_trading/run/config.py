@@ -621,30 +621,39 @@ def unignored_inside_a_working_copy(path: Path) -> bool:
     return ignored.returncode == 1
 
 
-def check_paths_are_private(config_file: Path, config: Config | KillConfig) -> None:
+def check_paths_are_private(
+    config_file: Path, config: Config | KillConfig, *, scheduled: bool = False
+) -> None:
     """Refuse a configuration, ledger, lock, snapshot or report path git could commit.
 
     The files the run writes beside the named ones are asked about too:
-    SQLite's journal, and a snapshot while it is being written.
+    SQLite's journal, and a snapshot while it is being written. `scheduled`
+    adds the files of the scheduled tick, which only that tick writes, so
+    that no other command refuses a configuration for them.
     """
     paths = config.paths
+    ticks = (
+        [
+            paths.locks / 'x.scheduled.lock',
+            paths.locks / 'x.scheduled.json',
+            paths.locks / '.x.scheduled.json.y.partial',
+        ]
+        if scheduled
+        else []
+    )
+    log = [paths.reports / 'scheduled.log'] if scheduled else []
     named = {
         'the configuration file': [config_file.resolve()],
         'paths.ledger': [
             paths.ledger,
             paths.ledger.with_name(f'{paths.ledger.name}-journal'),
         ],
-        'paths.locks': [
-            paths.locks / 'x.lock',
-            paths.locks / 'x.scheduled.lock',
-            paths.locks / 'x.scheduled.json',
-            paths.locks / '.x.scheduled.json.y.partial',
-        ],
+        'paths.locks': [paths.locks / 'x.lock', *ticks],
         'paths.snapshots': [
             paths.snapshots / 'x.parquet',
             paths.snapshots / '.writing-x.tmp',
         ],
-        'paths.reports': [paths.reports / 'x.md', paths.reports / 'scheduled.log'],
+        'paths.reports': [paths.reports / 'x.md', *log],
     }
     for name, candidates in named.items():
         if any(unignored_inside_a_working_copy(path) for path in candidates):

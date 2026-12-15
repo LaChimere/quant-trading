@@ -155,8 +155,9 @@ tail -50 reports/scheduled.log
 launchctl bootout gui/$(id -u)/io.github.lachimere.quant-trading.paper
 ```
 
-Generate and load the file again after moving the repository or `uv`; generate it
-from the repository's root, which it refuses otherwise.
+Generate and load the file again after moving the repository or `uv`. Generate it
+from the root of this repository, which it refuses otherwise, and keep the account
+id out of the configuration file's path: launchd shows both.
 The ticks record what they started in `<account>.scheduled.json` in the locks folder;
 delete it only if a tick says it cannot be read.
 

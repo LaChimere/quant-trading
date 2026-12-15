@@ -5,10 +5,12 @@ a paper batch of the rule by itself and asks nothing. The week: evaluation on
 Friday 2026-12-04, fill on Monday 2026-12-07.
 """
 
+import dataclasses
 import json
 import os
 import plistlib
 import shutil
+import subprocess
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +20,7 @@ import pytest
 
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import cli, scheduled
+from quant_trading.run.config import Config, Mode
 from quant_trading.run.lock import RunLock
 from quant_trading.run.rebalance import Ending
 from tests.e2e_tests import command
@@ -283,11 +286,66 @@ def test_launchd_prints_the_agent_and_makes_the_log_folder(
 def test_launchd_refuses_to_be_run_outside_the_repository_root(
     scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):
-    """Started elsewhere, the agent would miss the .env of the root."""
+    """Started elsewhere, even in another project's root, it would miss the .env."""
+    (scene.folder / 'pyproject.toml').touch()
+    (scene.folder / '.git').mkdir()
     monkeypatch.chdir(scene.folder)
     monkeypatch.setattr(cli.shutil, 'which', uv_at_homebrew)
 
     ran = tick(scene, capsys, '--launchd')
 
     assert ran.status == 2
-    assert "repository's root" in ran.last_line
+    assert 'root of the repository whose code it runs' in ran.last_line
+
+
+def test_an_interrupted_attempt_counts_its_gap_from_the_interruption(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """A tick ended at 16:37, such as by `kill`, is not retried before 17:07."""
+
+    def interrupted(*_arguments: object, **_keywords: object) -> Ending:
+        scene.set_clock(eastern(FRIDAY, '16:37'))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, '_locked', interrupted)
+    ran = tick(scene, capsys)
+    assert ran.status == 1
+    assert ran.last_line.startswith('stopped: interrupted; the attempt is recorded')
+    monkeypatch.undo()
+
+    scene.set_clock(eastern(FRIDAY, '16:42'))
+    assert tick(scene, capsys).output == ''
+    scene.set_clock(eastern(FRIDAY, '17:07'))
+    assert 'attempt 2 of 3' in tick(scene, capsys).output
+
+
+def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene):
+    """A locks folder that ignores only lock files still serves the other commands."""
+    ignore = scene.folder / '.gitignore'
+    subprocess.run(['git', 'init', '-q', str(scene.folder)], check=True)  # noqa: S603, S607 - git from the PATH, as the program uses it
+    ignore.write_text(
+        '/sim/\n/paper.toml\n/state/*\n!/state/locks/\n/state/locks/*.lock\n'
+    )
+
+    assert scene.run('settle').status == 0
+    ran = scene.run('scheduled')
+    assert ran.status == 2
+    assert 'paths.locks' in ran.last_line
+
+
+def test_an_unattended_live_batch_is_stopped_at_the_approval(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """The approval refuses a live batch on its own, whatever let it get that far."""
+    paper_config = cli._paper_config
+
+    def as_live(path: Path) -> Config:
+        return dataclasses.replace(paper_config(path), mode=Mode.LIVE)
+
+    monkeypatch.setattr(cli, '_paper_config', as_live)
+    ran = tick(scene, capsys)
+
+    assert ran.status == 1
+    assert 'only a scheduled paper batch of the rule approves itself' in ran.last_line
+    assert batch_state(scene) is BatchState.STOPPED
+    assert sent_orders(scene.sim) == []

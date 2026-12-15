@@ -118,7 +118,28 @@ def test_a_job_starts_once_a_day_and_again_after_a_failure(
     A record of a later day means the clock went back across days: nothing
     starts, and the later record is not overwritten.
     """
-    assert should_start(previous, RUN_MONDAY, now) is starts
+    attempts = {} if previous is None else {Job.RUN: previous}
+    assert should_start(attempts, RUN_MONDAY, now) is starts
+
+
+def test_a_clock_that_went_back_past_another_job_starts_nothing():
+    """A settle recorded on Tuesday stops Monday's run from starting again."""
+    settled = Attempts(TUESDAY, 1, at(TUESDAY, '09:41'), done=True)
+    assert not should_start({Job.SETTLE: settled}, RUN_MONDAY, NOW)
+    earlier = Attempts(FRIDAY, 1, at(FRIDAY, '09:41'), done=True)
+    assert should_start({Job.SETTLE: earlier}, RUN_MONDAY, NOW)
+
+
+def test_a_link_and_a_file_that_is_not_text_are_refused(tmp_path: Path):
+    """A dangling link is not taken as no file, and bytes that are not UTF-8 say what to do."""
+    link = tmp_path / 'linked.json'
+    link.symlink_to(tmp_path / 'nowhere.json')
+    with pytest.raises(AttemptsFileError, match='link'):
+        read_attempts(link)
+    binary = tmp_path / 'binary.json'
+    binary.write_bytes(b'\xff\xfe')
+    with pytest.raises(AttemptsFileError, match='delete it'):
+        read_attempts(binary)
 
 
 def test_the_count_starts_again_on_a_new_day():
@@ -212,8 +233,12 @@ def test_the_launch_agent_refuses_a_relative_path_and_an_odd_file_name():
         launch_agent(dataclasses.replace(AGENT, config=odd))
 
 
-def test_the_launch_agent_refuses_a_file_named_after_the_account():
-    """The label shows in `launchctl list`, so it must not carry the account id."""
-    named = AGENT.config.with_name('du0000001-paper.toml')
-    with pytest.raises(ValueError, match='account id'):
+@pytest.mark.parametrize(
+    'name', ['du0000001-paper.toml', 'paper.DU0000001', 'DU0000001/paper.toml']
+)
+def test_the_launch_agent_refuses_a_path_that_holds_the_account_id(name: str):
+    """Launchd shows the label and the arguments, so neither may carry the account id."""
+    named = AGENT.config.parent / name
+    with pytest.raises(ValueError, match='account id') as raised:
         launch_agent(dataclasses.replace(AGENT, config=named))
+    assert 'DU0000001' not in str(raised.value)

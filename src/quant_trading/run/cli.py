@@ -14,10 +14,10 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from pathlib import Path
 from typing import Protocol
 lazy from collections.abc import Sequence
 lazy from datetime import datetime
-lazy from pathlib import Path
 lazy from typing import TextIO
 
 from quant_trading.broker.port import BrokerError
@@ -52,6 +52,8 @@ RESOLVE = 'resolve'
 ADJUST = 'adjust'
 SCHEDULED = 'scheduled'
 USAGE = 2
+_REPOSITORY = Path(__file__).resolve().parents[3]
+"""The checkout this code runs from: src/quant_trading/run/cli.py is three folders down."""
 _OWNER_ONLY = 0o077
 """The exit status for wrong usage or configuration."""
 
@@ -65,7 +67,10 @@ _INTERRUPTED = {
     kill_cli.CANCEL: 'stopped: interrupted; the order may still be working',
     kill_cli.CLEAR: 'stopped: interrupted; see whether the kill switch is still set',
     status.STATUS: 'stopped: interrupted; nothing was changed',
-    SCHEDULED: 'stopped: interrupted; the next tick settles what was left',
+    SCHEDULED: (
+        'stopped: interrupted; the attempt is recorded, and a later run '
+        'settles what was left'
+    ),
     ADJUST: (
         'stopped: interrupted; `status` shows whether the difference is still open'
     ),
@@ -494,10 +499,9 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
         if due is None:
             return Ending(0, '')
         attempts = scheduled.read_attempts(path)
-        previous = attempts.get(due.job)
-        if not scheduled.should_start(previous, due, now):
+        if not scheduled.should_start(attempts, due, now):
             return Ending(0, '')
-        attempt = scheduled.next_attempt(previous, due, now)
+        attempt = scheduled.next_attempt(attempts.get(due.job), due, now)
         attempts[due.job] = attempt
         scheduled.write_attempts(path, attempts)
     except (scheduled.AttemptsFileError, OSError) as error:
@@ -509,7 +513,17 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     # Nobody answers: an unattended run asks nothing (Context.unattended).
     quiet = StreamConsole(io.StringIO(''), console.stdout)
     job = argparse.Namespace(command=due.job.value, manual_target=None)
-    ending = _locked(config, ports, quiet, job, unattended=True)
+    try:
+        ending = _locked(config, ports, quiet, job, unattended=True)
+    except BaseException:
+        # Interrupted or ended by `kill`: the gap to a retry counts from now.
+        ended = scheduled.Attempts(
+            attempt.day, attempt.count, ports.clock.now(), done=False
+        )
+        attempts[due.job] = ended
+        with contextlib.suppress(Exception):
+            scheduled.write_attempts(path, attempts)
+        raise
     attempts[due.job] = scheduled.Attempts(
         attempt.day, attempt.count, ports.clock.now(), done=ending.status == 0
     )
@@ -527,7 +541,7 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
 def _paper_config(path: Path) -> Config:
     """Load a configuration that may be scheduled: a paper account's."""
     config = load_config(path)
-    check_paths_are_private(path, config)
+    check_paths_are_private(path, config, scheduled=True)
     if config.mode is not Mode.PAPER:
         message = 'only a paper account is scheduled; the owner runs a live one'
         raise ConfigError(message)
@@ -541,8 +555,11 @@ def _launch_agent(config_file: Path, config: Config) -> Ending:
         message = 'uv is not on the PATH, and the agent starts the tick with it'
         raise ConfigError(message)
     project = Path.cwd().absolute()
-    if not (project / 'pyproject.toml').is_file() or not (project / '.git').exists():
-        message = "run it from the repository's root, which holds .env"
+    if project.resolve() != _REPOSITORY:
+        message = (
+            'run it from the root of the repository whose code it runs, which '
+            'holds .env'
+        )
         raise ConfigError(message)
     # Not resolved: Homebrew's link stays put when an upgrade moves the target.
     agent = scheduled.Agent(

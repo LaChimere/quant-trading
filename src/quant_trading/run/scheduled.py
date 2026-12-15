@@ -98,16 +98,22 @@ def due_job(
     return None
 
 
-def should_start(previous: Attempts | None, due: Due, now: datetime) -> bool:
+def should_start(attempts: dict[Job, Attempts], due: Due, now: datetime) -> bool:
     """Say whether a tick starts the job that is due.
 
     A job is started once a day, and again `RETRY_GAP` after a failure
-    ended, up to `MAX_ATTEMPTS` times. A clock that went back, to an
-    earlier day or an earlier moment, starts nothing.
+    ended, up to `MAX_ATTEMPTS` times. A clock that went back starts
+    nothing: one that is before any job's last attempt, or on an earlier
+    day than any job's record. Days only move on: a run's evaluation day
+    is before the next session's `settle`, which is before that session's
+    run.
     """
+    if any(entry.day > due.day or entry.last > now for entry in attempts.values()):
+        return False
+    previous = attempts.get(due.job)
     if previous is None or previous.day < due.day:
         return True
-    if previous.day > due.day or previous.done or previous.count >= MAX_ATTEMPTS:
+    if previous.done or previous.count >= MAX_ATTEMPTS:
         return False
     return now - previous.last >= RETRY_GAP
 
@@ -129,11 +135,21 @@ def tick_lock_path(locks: Path, account: str) -> Path:
 
 
 def read_attempts(path: Path) -> dict[Job, Attempts]:
-    """Read the attempts file; one that is not there holds none."""
+    """Read the attempts file; one that is not there holds none.
+
+    A link is refused, even one that leads nowhere: it is not what a tick
+    writes, and taking a broken one as no file would start a job again.
+    """
+    if path.is_symlink():
+        message = 'the attempts file is a link; look at it and delete it'
+        raise AttemptsFileError(message)
     try:
-        text = path.read_text(encoding='utf-8')
+        text = path.read_bytes().decode('utf-8')
     except FileNotFoundError:
         return {}
+    except UnicodeDecodeError as error:
+        message = 'the attempts file cannot be read (not UTF-8); look at the log and delete it'
+        raise AttemptsFileError(message) from error
     try:
         return {
             Job(job): _entry(entry) for job, entry in _object(json.loads(text)).items()
@@ -198,6 +214,8 @@ def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
             file.write(text + '\n')
+            file.flush()
+            os.fsync(file.fileno())
         partial.replace(path)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -219,19 +237,20 @@ class Agent:
 def label(config: Path, account: str) -> str:
     """Return the agent's launchd label, named after the configuration file.
 
-    The file's name, not the account id: the label shows in `launchctl list`,
-    so a name that holds the account id is refused.
+    The file's name, not the account id: the label and the file's path show
+    in `launchctl`, so a path that holds the account id is refused, and the
+    messages do not repeat the name.
     """
+    if account.casefold() in str(config).casefold():
+        message = (
+            "the configuration file's path holds the account id, which launchd "
+            'would show; rename or move the file'
+        )
+        raise ValueError(message)
     if not _STEM.fullmatch(config.stem):
         message = (
             'the configuration file must be named with 1 to 40 letters, digits '
-            f'and hyphens before its extension, not {config.name!r}'
-        )
-        raise ValueError(message)
-    if account.casefold() in config.stem.casefold():
-        message = (
-            "the configuration file's name holds the account id, which the "
-            "agent's label would show; rename the file"
+            'and hyphens before its extension'
         )
         raise ValueError(message)
     return LABEL_PREFIX + config.stem
