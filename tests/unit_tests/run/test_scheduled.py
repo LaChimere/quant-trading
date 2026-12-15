@@ -62,9 +62,7 @@ def due(moment: datetime, frequency: Frequency = Frequency.DAILY) -> Due | None:
         (at(date(2026, 12, 25), '09:45'), Due(Job.RUN, CHRISTMAS_EVE)),
     ],
 )
-def test_jobs_fall_due_by_the_exchange_calendar(
-    moment: datetime, expected: Due | None
-):
+def test_jobs_fall_due_by_the_exchange_calendar(moment: datetime, expected: Due | None):
     """Settle in a session from 11 minutes after the open, run from 12 after a close to the cutoff."""
     assert due(moment) == expected
 
@@ -110,7 +108,7 @@ RUN_MONDAY = Due(Job.RUN, MONDAY)
     ],
 )
 def test_a_job_starts_once_a_day_and_again_after_a_failure(
-    previous: Attempts | None, now: datetime, starts: bool
+    previous: Attempts | None, now: datetime, *, starts: bool
 ):
     """Once per day, a retry after the gap, at most three attempts, never backwards."""
     assert should_start(previous, RUN_MONDAY, now) is starts
@@ -119,7 +117,9 @@ def test_a_job_starts_once_a_day_and_again_after_a_failure(
 def test_the_count_starts_again_on_a_new_day():
     """Attempts of an earlier day do not count against a new one."""
     earlier = Attempts(FRIDAY, MAX_ATTEMPTS, NOW - timedelta(days=3), done=False)
-    assert next_attempt(earlier, RUN_MONDAY, NOW) == Attempts(MONDAY, 1, NOW, done=False)
+    assert next_attempt(earlier, RUN_MONDAY, NOW) == Attempts(
+        MONDAY, 1, NOW, done=False
+    )
     second = next_attempt(Attempts(MONDAY, 1, NOW, done=False), RUN_MONDAY, NOW)
     assert second.count == 2
 

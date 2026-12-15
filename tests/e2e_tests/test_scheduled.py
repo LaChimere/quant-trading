@@ -7,6 +7,7 @@ Friday 2026-12-04, fill on Monday 2026-12-07.
 
 import json
 from datetime import date, timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -15,13 +16,16 @@ from tests.e2e_tests.scenario import ACCOUNT, Scene, eastern, rising
 from tests.e2e_tests.sim import run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
 BATCH = 'qt-paper-20261204-1'
 ORDER = f'{BATCH}-1'
 
 
 @pytest.fixture
-def scene(tmp_path) -> Scene:  # noqa: ANN001 - pytest's own fixture
+def scene(tmp_path: Path) -> Scene:
     """Set a scene after a rising week, at the Friday's close plus twelve minutes."""
     scene = Scene(tmp_path)
     scene.set_closes(rising(FRIDAY))
