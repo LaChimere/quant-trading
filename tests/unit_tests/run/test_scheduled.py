@@ -1,5 +1,6 @@
 """When a timer starts `settle` and `run` without the owner (design section 4.7)."""
 
+import dataclasses
 import plistlib
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -105,12 +106,18 @@ RUN_MONDAY = Due(Job.RUN, MONDAY)
         (Attempts(MONDAY, 1, NOW, done=False), NOW + RETRY_GAP / 2, False),
         (Attempts(MONDAY, MAX_ATTEMPTS, NOW, done=False), NOW + RETRY_GAP, False),
         (Attempts(MONDAY, 1, NOW, done=False), NOW - timedelta(hours=1), False),
+        (Attempts(TUESDAY, 1, NOW + timedelta(days=1), done=True), NOW, False),
+        (Attempts(TUESDAY, 1, NOW + timedelta(days=1), done=False), NOW, False),
     ],
 )
 def test_a_job_starts_once_a_day_and_again_after_a_failure(
     previous: Attempts | None, now: datetime, *, starts: bool
 ):
-    """Once per day, a retry after the gap, at most three attempts, never backwards."""
+    """Once per day, a retry after the gap, at most three attempts, never backwards.
+
+    A record of a later day means the clock went back across days: nothing
+    starts, and the later record is not overwritten.
+    """
     assert should_start(previous, RUN_MONDAY, now) is starts
 
 
@@ -145,10 +152,19 @@ def test_the_attempts_file_is_written_and_read_back(tmp_path: Path):
         '{"run": {"day": "2026-12-14"}}',
         '{"walk": {"day": "2026-12-14", "count": 1, "last": "2026-12-14T21:12:00+00:00", "done": true}}',
         '{"run": {"day": "2026-12-14", "count": 1, "last": "2026-12-14T21:12:00", "done": true}}',
+        '{"run": {"day": "2026-12-14", "count": 1, "last": "2026-12-14T21:12:00+00:00", "done": "false"}}',
+        '{"run": {"day": "2026-12-14", "count": -1, "last": "2026-12-14T21:12:00+00:00", "done": null}}',
+        '{"run": {"day": "2026-12-14", "count": 0, "last": "2026-12-14T21:12:00+00:00", "done": false}}',
+        '{"run": {"day": "2026-12-14", "count": 4, "last": "2026-12-14T21:12:00+00:00", "done": false}}',
+        '{"run": {"day": "2026-12-14", "count": 1.0, "last": "2026-12-14T21:12:00+00:00", "done": false}}',
+        '{"run": {"day": "2026-12-14", "count": true, "last": "2026-12-14T21:12:00+00:00", "done": false}}',
+        '{"run": {"day": 20261214, "count": 1, "last": "2026-12-14T21:12:00+00:00", "done": false}}',
+        '{"run": {"day": "2026-12-14", "count": 1, "last": "2026-12-14T21:12:00+00:00", "done": false, "x": 1}}',
+        '{"run": []}',
     ],
 )
 def test_an_attempts_file_that_cannot_be_read_is_refused(tmp_path: Path, text: str):
-    """A broken file stops the tick instead of being taken as empty."""
+    """A broken or loosely typed file stops the tick instead of being guessed at."""
     path = tmp_path / 'attempts.json'
     path.write_text(text, encoding='utf-8')
     with pytest.raises(AttemptsFileError, match='cannot be read'):
@@ -159,6 +175,7 @@ AGENT = Agent(
     uv=Path('/opt/homebrew/bin/uv'),
     project=Path('/Users/owner/quant-trading'),
     config=Path('/Users/owner/quant-trading/config/paper.toml'),
+    account='DU0000001',
     log=Path('/Users/owner/quant-trading/reports/scheduled.log'),
 )
 
@@ -189,7 +206,14 @@ def test_the_launch_agent_starts_a_tick_every_five_minutes():
 def test_the_launch_agent_refuses_a_relative_path_and_an_odd_file_name():
     """A relative path would depend on where launchd starts; a label must be plain."""
     with pytest.raises(ValueError, match='absolute'):
-        launch_agent(Agent(Path('uv'), AGENT.project, AGENT.config, AGENT.log))
+        launch_agent(dataclasses.replace(AGENT, uv=Path('uv')))
     odd = AGENT.config.with_name('my paper.toml')
     with pytest.raises(ValueError, match='letters, digits'):
-        launch_agent(Agent(AGENT.uv, AGENT.project, odd, AGENT.log))
+        launch_agent(dataclasses.replace(AGENT, config=odd))
+
+
+def test_the_launch_agent_refuses_a_file_named_after_the_account():
+    """The label shows in `launchctl list`, so it must not carry the account id."""
+    named = AGENT.config.with_name('du0000001-paper.toml')
+    with pytest.raises(ValueError, match='account id'):
+        launch_agent(dataclasses.replace(AGENT, config=named))

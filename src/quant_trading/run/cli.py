@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 from typing import Protocol
 lazy from collections.abc import Sequence
+lazy from datetime import datetime
 lazy from pathlib import Path
 lazy from typing import TextIO
 
@@ -441,8 +442,9 @@ def _scheduled(
     """Start `settle` or `run` when one is due, unattended, on a paper account.
 
     A tick with nothing to start shows nothing, so the log holds only what
-    was started. The attempt is recorded before the job starts, so a tick
-    that crashes counts as one.
+    was started. One tick at a time holds the account's tick lock, from
+    reading the attempts file to writing it; another tick that finds it held
+    starts nothing.
     """
     try:
         config = _paper_config(arguments.config)
@@ -452,17 +454,45 @@ def _scheduled(
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')
     now = ports.clock.now()
-    due = scheduled.due_job(
+    if _due(config, now) is None:
+        return Ending(0, '')
+    locks = config.paths.locks
+    try:
+        locks.mkdir(parents=True, exist_ok=True)
+        tick = RunLock.acquire(scheduled.tick_lock_path(locks, config.account))
+    except RunLockHeldError:
+        return Ending(0, '')
+    except OSError as error:
+        return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
+    try:
+        return _tick(config, ports, console)
+    finally:
+        tick.release()
+
+
+def _due(config: Config, now: datetime) -> scheduled.Due | None:
+    """Return the job due at `now` for this configuration."""
+    return scheduled.due_job(
         now,
         sessions_near(now),
         frequency=config.strategy.frequency,
         cutoff_lead=config.timing.cutoff_lead,
     )
-    if due is None:
-        return Ending(0, '')
+
+
+def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
+    """Start the due job if the attempts file allows it; the caller holds the tick lock.
+
+    The attempt is recorded before the job starts, so a tick that crashes
+    counts as one, and again with its end time once it ends.
+    """
+    path = scheduled.attempts_path(config.paths.locks, config.account)
+    now = ports.clock.now()
     try:
-        config.paths.locks.mkdir(parents=True, exist_ok=True)
-        path = scheduled.attempts_path(config.paths.locks, config.account)
+        # Asked again under the lock: the moment may have moved on.
+        due = _due(config, now)
+        if due is None:
+            return Ending(0, '')
         attempts = scheduled.read_attempts(path)
         previous = attempts.get(due.job)
         if not scheduled.should_start(previous, due, now):
@@ -476,16 +506,21 @@ def _scheduled(
         f'scheduled: {eastern(now)}: {due.job} for {due.day}, '
         f'attempt {attempt.count} of {scheduled.MAX_ATTEMPTS}'
     )
-    # Nobody answers: a question of the data checks is answered with nothing.
+    # Nobody answers: an unattended run asks nothing (Context.unattended).
     quiet = StreamConsole(io.StringIO(''), console.stdout)
     job = argparse.Namespace(command=due.job.value, manual_target=None)
     ending = _locked(config, ports, quiet, job, unattended=True)
-    if ending.status == 0:
-        attempts[due.job] = scheduled.Attempts(
-            attempt.day, attempt.count, attempt.last, done=True
+    attempts[due.job] = scheduled.Attempts(
+        attempt.day, attempt.count, ports.clock.now(), done=ending.status == 0
+    )
+    try:
+        scheduled.write_attempts(path, attempts)
+    except OSError as error:
+        return Ending(
+            1,
+            f'{ending.line}; stopped: the attempts file was not updated, so a '
+            f'later tick may start {due.job} again: {_failure(error)}',
         )
-        with contextlib.suppress(OSError):
-            scheduled.write_attempts(path, attempts)
     return ending
 
 
@@ -505,16 +540,24 @@ def _launch_agent(config_file: Path, config: Config) -> Ending:
     if uv is None:
         message = 'uv is not on the PATH, and the agent starts the tick with it'
         raise ConfigError(message)
+    project = Path.cwd().absolute()
+    if not (project / 'pyproject.toml').is_file() or not (project / '.git').exists():
+        message = "run it from the repository's root, which holds .env"
+        raise ConfigError(message)
+    # Not resolved: Homebrew's link stays put when an upgrade moves the target.
     agent = scheduled.Agent(
-        uv=Path(uv).resolve(),
-        project=Path.cwd().resolve(),
+        uv=Path(uv).absolute(),
+        project=project,
         config=config_file.resolve(),
+        account=config.account,
         log=(config.paths.reports / 'scheduled.log').resolve(),
     )
     try:
         text = scheduled.launch_agent(agent).decode()
     except ValueError as error:
         raise ConfigError(str(error)) from error
+    # launchd makes the log file but not its folder.
+    config.paths.reports.mkdir(parents=True, exist_ok=True)
     return Ending(0, text.rstrip('\n'))
 
 

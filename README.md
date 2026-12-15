@@ -138,10 +138,14 @@ uv run --locked python -m quant_trading scheduled --config config/paper.toml --l
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.lachimere.quant-trading.paper.plist
 ```
 
-The agent's name ends with the configuration file's name. It starts a tick every five
-minutes while you are logged in to the Mac, and one on wake for the minutes the Mac
-slept through, but none while it sleeps: keep the Mac awake around the open and the
-close. IB Gateway must be logged in to the paper account, as for any run. The lines of
+The agent's name ends with the configuration file's name, which must not hold the
+account id. It starts a tick every five minutes while you are logged in to the Mac,
+none while the Mac sleeps, and the next within five minutes of waking: keep the Mac
+awake around the open and the close. IB Gateway must be logged in to the paper
+account, as for any run. The agent runs whatever code is checked out in the
+repository's folder at that moment, so keep that folder on an up-to-date `main`.
+A question of the data checks, or a batch you rejected for the same day, stops a
+scheduled run for you to run it by hand. The lines of
 each start go to `scheduled.log` in the configuration's reports folder. To look and to
 stop:
 
@@ -151,7 +155,8 @@ tail -50 reports/scheduled.log
 launchctl bootout gui/$(id -u)/io.github.lachimere.quant-trading.paper
 ```
 
-Generate and load the file again after moving the repository or `uv`.
+Generate and load the file again after moving the repository or `uv`; generate it
+from the repository's root, which it refuses otherwise.
 The ticks record what they started in `<account>.scheduled.json` in the locks folder;
 delete it only if a tick says it cannot be read.
 

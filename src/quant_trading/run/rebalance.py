@@ -134,9 +134,9 @@ class Context:
     unattended: bool = False
     """A scheduled paper run: it approves its own batch and asks nothing.
 
-    The owner needs to confirm nothing on the paper account (owner,
-    2026-12-12). A question of the data checks is still asked, of an input
-    that answers nothing, so it stops the run for the owner.
+    A question of the data checks stops it for the owner, unanswered and
+    unrecorded. A batch the owner rejected for the evaluation day stops it
+    too: the schedule does not approve another in its place.
     """
 
     @property
@@ -241,15 +241,19 @@ def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Endi
             f'settled: the cutoff of {eastern(window.cutoff)} for the evaluation '
             f'day {day} has passed, so no batch is prepared',
         )
-    sent = [
-        batch.batch_id
-        for batch in context.ledger.batches_on(context.account, day)
-        if batch.state in _SENT_STATES
-    ]
+    batches = context.ledger.batches_on(context.account, day)
+    sent = [batch.batch_id for batch in batches if batch.state in _SENT_STATES]
     if sent:
         return Ending(
             0,
             f'settled: batch {sent[-1]} was already sent for the evaluation day {day}',
+        )
+    rejected = [b.batch_id for b in batches if b.state is BatchState.REJECTED]
+    if context.unattended and rejected:
+        return Ending(
+            1,
+            f'stopped: the owner rejected batch {rejected[-1]} for the evaluation '
+            f'day {day}; the schedule approves no other',
         )
     return window
 
@@ -296,6 +300,9 @@ def _download_one(
 def _confirm(context: Context, downloads: list[_Downloaded]) -> list[str]:
     """Ask the owner each question of the data checks; a no stops the run."""
     confirmed: list[str] = []
+    if context.unattended and any(item.outcome.needs_owner for item in downloads):
+        message = 'a question of the data checks needs the owner; run it by hand'
+        raise RunStopError(message)
     for downloaded in downloads:
         for finding in downloaded.outcome.needs_owner:
             question = f'contract {downloaded.contract_id}: {finding.message}'

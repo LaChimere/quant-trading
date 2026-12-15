@@ -634,12 +634,17 @@ def check_paths_are_private(config_file: Path, config: Config | KillConfig) -> N
             paths.ledger,
             paths.ledger.with_name(f'{paths.ledger.name}-journal'),
         ],
-        'paths.locks': [paths.locks / 'x.lock'],
+        'paths.locks': [
+            paths.locks / 'x.lock',
+            paths.locks / 'x.scheduled.lock',
+            paths.locks / 'x.scheduled.json',
+            paths.locks / '.x.scheduled.json.y.partial',
+        ],
         'paths.snapshots': [
             paths.snapshots / 'x.parquet',
             paths.snapshots / '.writing-x.tmp',
         ],
-        'paths.reports': [paths.reports / 'x.md'],
+        'paths.reports': [paths.reports / 'x.md', paths.reports / 'scheduled.log'],
     }
     for name, candidates in named.items():
         if any(unignored_inside_a_working_copy(path) for path in candidates):

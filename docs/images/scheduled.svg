@@ -10,7 +10,7 @@
   <g font-size="13" fill="#222" text-anchor="middle">
     <rect x="40" y="20" width="460" height="50" rx="6" fill="#f4f4f4" stroke="#444"/>
     <text x="270" y="42" font-weight="600">launchd starts a tick every 5 minutes</text>
-    <text x="270" y="60">and once on wake; never two at a time</text>
+    <text x="270" y="60">none while the Mac sleeps; one tick lock per account</text>
 
     <rect x="40" y="100" width="460" height="50" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="270" y="122" font-weight="600">Load the configuration</text>
@@ -25,16 +25,16 @@
     <rect x="40" y="296" width="460" height="86" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="270" y="318" font-weight="600">Ask the attempts file for that job and day</text>
     <text x="270" y="338">done already, 3 attempts made,</text>
-    <text x="270" y="356">or less than 30 minutes since a failed one?</text>
+    <text x="270" y="356">less than 30 minutes since one failed, or a later day?</text>
     <text x="270" y="374">otherwise record the attempt first</text>
 
     <rect x="40" y="412" width="460" height="68" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="270" y="434" font-weight="600">Run settle or run under the run lock</text>
     <text x="270" y="452">a paper batch of the rule approves itself;</text>
-    <text x="270" y="470">a question of the data checks is answered with nothing</text>
+    <text x="270" y="470">a data-check question or a rejected batch stops it</text>
 
     <rect x="40" y="510" width="460" height="50" rx="6" fill="#eef4fb" stroke="#444"/>
-    <text x="270" y="532" font-weight="600">Status 0 marks the job done for that day</text>
+    <text x="270" y="532" font-weight="600">Record the end: status 0 marks the day done</text>
     <text x="270" y="550">its lines go to the log, the owner's alone</text>
 
     <rect x="560" y="250" width="160" height="70" rx="6" fill="#fdf3e7" stroke="#444"/>

@@ -6,18 +6,24 @@ Friday 2026-12-04, fill on Monday 2026-12-07.
 """
 
 import json
+import os
+import plistlib
+import shutil
 from datetime import date, timedelta
-from typing import TYPE_CHECKING
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from quant_trading.orders.states import BatchState, OrderState
-from tests.e2e_tests.scenario import ACCOUNT, Scene, eastern, rising
+from quant_trading.run import cli, scheduled
+from quant_trading.run.lock import RunLock
+from quant_trading.run.rebalance import Ending
+from tests.e2e_tests import command
+from tests.e2e_tests.scenario import ACCOUNT, ROOT, Ran, Scene, eastern, rising
 from tests.e2e_tests.sim import run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
 BATCH = 'qt-paper-20261204-1'
@@ -145,3 +151,143 @@ def test_a_broken_attempts_file_stops_the_tick(scene: Scene):
     assert ran.status == 1
     assert 'the attempts file cannot be read' in ran.last_line
     assert sent_orders(scene.sim) == []
+
+
+def tick(scene: Scene, capsys: pytest.CaptureFixture[str], *extra: str) -> Ran:
+    """Run one tick in this process, so a test can replace a part of it."""
+    status = command.run(
+        [str(scene.sim), 'scheduled', '--config', str(scene.config), *extra]
+    )
+    return Ran(status, capsys.readouterr().out)
+
+
+def test_a_tick_that_finds_another_running_starts_nothing(scene: Scene):
+    """Two ticks at once, such as launchd's and one by hand: only one goes on."""
+    locks = scene.folder / 'state' / 'locks'
+    locks.mkdir(parents=True)
+    held = RunLock.acquire(locks / f'{ACCOUNT}.scheduled.lock')
+    try:
+        ran = scene.run('scheduled')
+    finally:
+        held.release()
+
+    assert (ran.status, ran.output) == (0, '')
+    assert sent_orders(scene.sim) == []
+    assert not (locks / f'{ACCOUNT}.scheduled.json').exists()
+
+
+def test_the_retry_gap_counts_from_the_end_of_the_failed_attempt(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """An attempt that started at 16:12 and failed at 16:37 is retried from 17:07."""
+
+    def slow_failure(*_arguments: object, **_keywords: object) -> Ending:
+        scene.set_clock(eastern(FRIDAY, '16:37'))
+        return Ending(1, 'stopped: invented for the test')
+
+    monkeypatch.setattr(cli, '_locked', slow_failure)
+    assert tick(scene, capsys).status == 1
+    monkeypatch.undo()
+
+    scene.set_clock(eastern(FRIDAY, '16:42'))
+    assert tick(scene, capsys).output == ''
+    scene.set_clock(eastern(FRIDAY, '17:07'))
+    assert 'attempt 2 of 3' in tick(scene, capsys).output
+
+
+def test_a_success_that_cannot_be_recorded_ends_with_status_1(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """Status 0 would hide that a later tick may start the job again."""
+    writes: list[object] = []
+    write = scheduled.write_attempts
+
+    def second_write_fails(*arguments: Any) -> None:
+        writes.append(arguments)
+        if len(writes) > 1:
+            raise PermissionError(13, 'Permission denied')
+        write(*arguments)
+
+    monkeypatch.setattr(scheduled, 'write_attempts', second_write_fails)
+    ran = tick(scene, capsys)
+
+    assert ran.status == 1
+    assert ran.last_line.startswith(f'sent: batch {BATCH}, 1 orders acknowledged; ')
+    assert 'the attempts file was not updated' in ran.last_line
+
+
+def test_a_batch_the_owner_rejected_is_not_replaced_by_the_schedule(scene: Scene):
+    """The owner said no for this evaluation day; the tick does not approve a second batch."""
+    assert scene.run(answers='no\n').status == 1
+    assert batch_state(scene) is BatchState.REJECTED
+
+    ran = scene.run('scheduled')
+
+    assert ran.status == 1
+    assert f'the owner rejected batch {BATCH}' in ran.last_line
+    assert sent_orders(scene.sim) == []
+
+
+def test_a_question_of_the_data_checks_stops_the_tick_unrecorded(scene: Scene):
+    """No answer is invented for the owner, and none is stored as theirs."""
+    closes = rising(FRIDAY)
+    adjusted = {
+        day: close
+        if day == FRIDAY
+        else (close * Decimal('0.99')).quantize(Decimal('0.000001'))
+        for day, close in closes.items()
+    }
+    scene.set_closes(closes, adjusted=adjusted, yahoo=False)
+
+    ran = scene.run('scheduled')
+
+    assert ran.status == 1
+    assert 'a question of the data checks needs the owner' in ran.last_line
+    ledger = scene.ledger()
+    try:
+        assert ledger.confirmations(ACCOUNT) == []
+    finally:
+        ledger.close()
+    assert sent_orders(scene.sim) == []
+
+
+_WHICH = shutil.which
+
+
+def uv_at_homebrew(
+    name: str, mode: int = os.F_OK | os.X_OK, path: str | None = None
+) -> str | None:
+    """Find uv where Homebrew puts it, and every other program as usual."""
+    return '/opt/homebrew/bin/uv' if name == 'uv' else _WHICH(name, mode, path)
+
+
+def test_launchd_prints_the_agent_and_makes_the_log_folder(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """The agent starts a tick from the repository's root with uv as the PATH has it."""
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(cli.shutil, 'which', uv_at_homebrew)
+
+    ran = tick(scene, capsys, '--launchd')
+
+    assert ran.status == 0
+    plist = plistlib.loads(ran.output.encode())
+    assert plist['ProgramArguments'][0] == '/opt/homebrew/bin/uv'
+    assert plist['WorkingDirectory'] == str(ROOT)
+    log = Path(plist['StandardOutPath'])
+    assert log.name == 'scheduled.log'
+    assert log.parent.is_dir()
+    assert not log.exists()
+
+
+def test_launchd_refuses_to_be_run_outside_the_repository_root(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """Started elsewhere, the agent would miss the .env of the root."""
+    monkeypatch.chdir(scene.folder)
+    monkeypatch.setattr(cli.shutil, 'which', uv_at_homebrew)
+
+    ran = tick(scene, capsys, '--launchd')
+
+    assert ran.status == 2
+    assert "repository's root" in ran.last_line

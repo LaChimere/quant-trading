@@ -12,11 +12,13 @@ import json
 import os
 import plistlib
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
+from typing import cast
 lazy from collections.abc import Sequence
-lazy from pathlib import Path
 
 from quant_trading.run.schedule import rebalance_window
 lazy from quant_trading.run.schedule import Frequency, Session
@@ -28,7 +30,7 @@ RUN_AFTER_CLOSE = timedelta(minutes=12)
 MAX_ATTEMPTS = 3
 """How often one job is started for one day before the tick gives it up."""
 RETRY_GAP = timedelta(minutes=30)
-"""How long the tick waits after an attempt that did not end with status 0."""
+"""How long the tick waits after an attempt ended with a status other than 0."""
 TICK_SECONDS = 300
 """How often launchd starts a tick."""
 LABEL_PREFIX = 'io.github.lachimere.quant-trading.'
@@ -59,6 +61,7 @@ class Attempts:
     day: date
     count: int
     last: datetime
+    """When the last attempt started, or ended once it has."""
     done: bool
     """The last attempt ended with status 0."""
 
@@ -98,13 +101,13 @@ def due_job(
 def should_start(previous: Attempts | None, due: Due, now: datetime) -> bool:
     """Say whether a tick starts the job that is due.
 
-    A job is started once a day, and again after a failure, `RETRY_GAP`
-    later, up to `MAX_ATTEMPTS` times. A clock that went back starts
-    nothing.
+    A job is started once a day, and again `RETRY_GAP` after a failure
+    ended, up to `MAX_ATTEMPTS` times. A clock that went back, to an
+    earlier day or an earlier moment, starts nothing.
     """
-    if previous is None or previous.day != due.day:
+    if previous is None or previous.day < due.day:
         return True
-    if previous.done or previous.count >= MAX_ATTEMPTS:
+    if previous.day > due.day or previous.done or previous.count >= MAX_ATTEMPTS:
         return False
     return now - previous.last >= RETRY_GAP
 
@@ -120,6 +123,11 @@ def attempts_path(locks: Path, account: str) -> Path:
     return locks / f'{account}.scheduled.json'
 
 
+def tick_lock_path(locks: Path, account: str) -> Path:
+    """Return the lock that one tick holds from reading the attempts to writing them."""
+    return locks / f'{account}.scheduled.lock'
+
+
 def read_attempts(path: Path) -> dict[Job, Attempts]:
     """Read the attempts file; one that is not there holds none."""
     try:
@@ -127,17 +135,10 @@ def read_attempts(path: Path) -> dict[Job, Attempts]:
     except FileNotFoundError:
         return {}
     try:
-        raw = json.loads(text)
         return {
-            Job(job): Attempts(
-                date.fromisoformat(entry['day']),
-                int(entry['count']),
-                _aware(datetime.fromisoformat(entry['last'])),
-                done=bool(entry['done']),
-            )
-            for job, entry in raw.items()
+            Job(job): _entry(entry) for job, entry in _object(json.loads(text)).items()
         }
-    except (ValueError, TypeError, KeyError, AttributeError) as error:
+    except (ValueError, TypeError, KeyError) as error:
         message = (
             f'the attempts file cannot be read ({type(error).__name__}); '
             'look at the log and delete it'
@@ -145,11 +146,35 @@ def read_attempts(path: Path) -> dict[Job, Attempts]:
         raise AttemptsFileError(message) from error
 
 
-def _aware(moment: datetime) -> datetime:
+def _object(raw: object) -> dict[str, object]:
+    """Return a JSON object, refusing anything else; JSON's keys are text."""
+    if not isinstance(raw, dict):
+        message = 'not an object'
+        raise TypeError(message)
+    return cast('dict[str, object]', raw)
+
+
+def _entry(raw: object) -> Attempts:
+    """Read one job's record, refusing any field of the wrong type or range."""
+    entry = _object(raw)
+    if set(entry) != {'day', 'count', 'last', 'done'}:
+        message = 'a record without exactly day, count, last and done'
+        raise TypeError(message)
+    day, count, last, done = entry['day'], entry['count'], entry['last'], entry['done']
+    if not (isinstance(day, str) and isinstance(last, str)):
+        message = 'day and last must be text'
+        raise TypeError(message)
+    if not (type(count) is int and 1 <= count <= MAX_ATTEMPTS):
+        message = f'count must be a whole number from 1 to {MAX_ATTEMPTS}'
+        raise ValueError(message)
+    if type(done) is not bool:
+        message = 'done must be true or false'
+        raise TypeError(message)
+    moment = datetime.fromisoformat(last)
     if moment.utcoffset() is None:
         message = 'a time without a time zone'
         raise ValueError(message)
-    return moment
+    return Attempts(date.fromisoformat(day), count, moment, done=done)
 
 
 def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
@@ -166,9 +191,13 @@ def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
         },
         indent=2,
     )
-    partial = path.with_name(path.name + '.partial')
+    descriptor, name = tempfile.mkstemp(
+        prefix=f'.{path.name}.', suffix='.partial', dir=path.parent
+    )
+    partial = Path(name)
     try:
-        partial.write_text(text + '\n', encoding='utf-8')
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
+            file.write(text + '\n')
         partial.replace(path)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -183,18 +212,26 @@ class Agent:
     project: Path
     """The repository's root, which holds the `.env` file."""
     config: Path
+    account: str
     log: Path
 
 
-def label(config: Path) -> str:
+def label(config: Path, account: str) -> str:
     """Return the agent's launchd label, named after the configuration file.
 
-    The file's name, not the account id: the label shows in `launchctl list`.
+    The file's name, not the account id: the label shows in `launchctl list`,
+    so a name that holds the account id is refused.
     """
     if not _STEM.fullmatch(config.stem):
         message = (
             'the configuration file must be named with 1 to 40 letters, digits '
             f'and hyphens before its extension, not {config.name!r}'
+        )
+        raise ValueError(message)
+    if account.casefold() in config.stem.casefold():
+        message = (
+            "the configuration file's name holds the account id, which the "
+            "agent's label would show; rename the file"
         )
         raise ValueError(message)
     return LABEL_PREFIX + config.stem
@@ -203,15 +240,16 @@ def label(config: Path) -> str:
 def launch_agent(agent: Agent) -> bytes:
     """Return the launchd property list that starts a tick every `TICK_SECONDS`.
 
-    launchd starts no second tick while one runs, and runs one tick on wake
-    for the starts the machine slept through. The log is the owner's alone.
+    launchd starts no second tick while one runs. While the machine sleeps
+    no tick starts, and none is made up on wake; the next comes at most
+    `TICK_SECONDS` later. The log is the owner's alone.
     """
     for path in (agent.uv, agent.project, agent.config, agent.log):
         if not path.is_absolute():
             message = f'{path} is not an absolute path'
             raise ValueError(message)
     plist = {
-        'Label': label(agent.config),
+        'Label': label(agent.config, agent.account),
         'ProgramArguments': [
             str(agent.uv),
             'run',
