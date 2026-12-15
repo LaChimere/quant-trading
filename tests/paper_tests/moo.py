@@ -24,7 +24,7 @@ lazy from typing import Any
 from tests.paper_tests import common, gateway
 from tests.paper_tests.common import Fact, PaperOnlyError, checked_facts, write_result
 
-REFERENCE_PREFIX = 'qt-paper-'
+REFERENCE_PREFIX = f'{common.TEST_PREFIX}moo-'
 STAGE_FILE = 'moo-stage.json'
 _SETTLE_SECONDS = 10
 _STEP_SECONDS = 0.5
@@ -110,10 +110,14 @@ def read_stage() -> Stage | None:
         )
     except ValueError, KeyError, TypeError:
         reference, bought, sell_reference = None, None, 0
+    # A record written before the prefix changed (2026-12-15) names orders
+    # that `ours` no longer takes for these commands': it is not guessed at.
     if (
         not isinstance(reference, str)
         or not isinstance(bought, bool)
         or not isinstance(sell_reference, str | None)
+        or not reference.startswith(REFERENCE_PREFIX)
+        or not (sell_reference is None or sell_reference.startswith(REFERENCE_PREFIX))
     ):
         message = (
             f'{STAGE_FILE} in paper_results cannot be read; look at the paper'

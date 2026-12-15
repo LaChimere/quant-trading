@@ -25,7 +25,7 @@ HOURS = '20261212:CLOSED;20261214:0930-20261214:1600'
 def order(status: str, quantity: int, filled: int | None) -> BrokerOrder:
     """Describe an order of the simulated IB."""
     return BrokerOrder(
-        'qt-paper-buy-1', 900001, 12, 17, reads.SPY, Side.BUY, quantity, 'MKT', 'OPG',
+        'qtest-moo-buy-1', 900001, 12, 17, reads.SPY, Side.BUY, quantity, 'MKT', 'OPG',
         status, filled,
     )  # fmt: skip
 

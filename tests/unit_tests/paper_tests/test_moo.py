@@ -18,8 +18,8 @@ PAPER = 'DU0000001'
 ENV = {'QT_IB_PORT': '4002', 'QT_IB_CLIENT_ID': '17', 'QT_IB_ACCOUNT': PAPER}
 SETTINGS = Settings('127.0.0.1', 4002, 17, PAPER)
 NOW = datetime(2026, 12, 11, 21, 30, tzinfo=UTC)
-REFERENCE = 'qt-paper-buy-20261211T213000Z'
-SELL_REFERENCE = 'qt-paper-sell-20261214T150000Z'
+REFERENCE = 'qtest-moo-buy-20261211T213000Z'
+SELL_REFERENCE = 'qtest-moo-sell-20261214T150000Z'
 LATER = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
 
 
@@ -283,7 +283,7 @@ def test_the_question_says_when_the_account_already_holds_spy(
 
 def test_place_refuses_while_an_order_of_these_commands_is_open(broker: FakeBroker):
     """A rerun must not add a second share."""
-    broker.open = [trade('qt-paper-buy-20261204T213000Z')]
+    broker.open = [trade('qtest-moo-buy-20261204T213000Z')]
 
     with pytest.raises(PaperOnlyError, match='is open; run `moo cancel` first'):
         moo.place(broker, SETTINGS, now=NOW)
@@ -293,7 +293,7 @@ def test_place_refuses_while_an_order_of_these_commands_is_open(broker: FakeBrok
 
 def test_place_refuses_while_an_earlier_stage_is_on_record(broker: FakeBroker):
     """An earlier order may have filled; the owner looks first."""
-    moo.write_stage(moo.Stage('qt-paper-buy-old'))
+    moo.write_stage(moo.Stage('qtest-moo-buy-old'))
 
     with pytest.raises(PaperOnlyError, match='an earlier `moo place` is on record'):
         moo.place(broker, SETTINGS, now=NOW)
@@ -416,7 +416,7 @@ def test_a_fill_of_another_order_records_nothing(broker: FakeBroker, tmp_path: P
     """Only the order on record counts."""
     moo.place(broker, SETTINGS, now=NOW)
     broker.completed = [
-        trade('qt-paper-buy-other', 'Filled'),
+        trade('qtest-moo-buy-other', 'Filled'),
         trade('by hand', 'Filled'),
     ]
 
@@ -471,15 +471,15 @@ def test_cancel_cleans_up_without_a_stage_file_and_leaves_other_orders(
 ):
     """Two leftovers of these commands and one order placed by hand."""
     by_hand = trade('by hand')
-    broker.open = [trade('qt-paper-a'), by_hand, trade('qt-paper-b')]
+    broker.open = [trade('qtest-moo-a'), by_hand, trade('qtest-moo-b')]
 
     facts = moo.cancel(broker, SETTINGS)
 
     assert (facts['open_orders'], facts['cancelled']) == (2, 2)
     assert broker.open == [by_hand]
     assert [call for call in broker.calls if call.startswith('cancelOrder')] == [
-        'cancelOrder qt-paper-a',
-        'cancelOrder qt-paper-b',
+        'cancelOrder qtest-moo-a',
+        'cancelOrder qtest-moo-b',
     ]
 
 
@@ -749,7 +749,7 @@ def test_a_position_in_another_symbol_is_not_spy(broker: FakeBroker):
 def test_sell_refuses_while_an_order_of_these_commands_is_open(broker: FakeBroker):
     """Also one the record does not know."""
     bought(broker)
-    broker.open = [trade('qt-paper-buy-unknown')]
+    broker.open = [trade('qtest-moo-buy-unknown')]
 
     with pytest.raises(PaperOnlyError, match='an order is open'):
         moo.sell(broker, SETTINGS, now=LATER)
@@ -831,10 +831,12 @@ def test_check_asks_for_all_completed_orders_not_only_the_apis(broker: FakeBroke
     [
         '',
         '[]',
-        '{"reference": "qt-paper-buy-x"}',
-        '{"reference": "qt-paper-buy-x", "bought": "false", "sell_reference": null}',
+        '{"reference": "qtest-moo-buy-x"}',
+        '{"reference": "qtest-moo-buy-x", "bought": "false", "sell_reference": null}',
         '{"reference": 7, "bought": false, "sell_reference": null}',
-        '{"reference": "qt-paper-buy-x", "bought": true, "sell_reference": 3}',
+        '{"reference": "qtest-moo-buy-x", "bought": true, "sell_reference": 3}',
+        '{"reference": "qt-paper-buy-x", "bought": false, "sell_reference": null}',
+        '{"reference": "qtest-moo-buy-x", "bought": true, "sell_reference": "qt-paper-sell-x"}',
     ],
 )
 @pytest.mark.parametrize('stage', ['place', 'check', 'cancel', 'sell'])
@@ -843,7 +845,7 @@ def test_a_stage_file_that_cannot_be_read_stops_every_stage_before_anything_is_s
 ):
     """Nothing is guessed from a damaged record, and no cancel goes out first."""
     stage_file(tmp_path).write_text(text)
-    broker.open = [trade('qt-paper-buy-x')]
+    broker.open = [trade('qtest-moo-buy-x')]
     broker.held = [spy(1)]
 
     with pytest.raises(PaperOnlyError, match='cannot be read'):

@@ -38,9 +38,9 @@ OWN = Settings('127.0.0.1', 4002, OWN_CLIENT, ACCOUNT)
 SUMMARY = AccountSummary('INDIVIDUAL', 'USD', Decimal(1000), Decimal(900), Decimal(900))
 SPY = 756733
 NOW = datetime(2026, 12, 12, 20, 0, tzinfo=UTC)
-ORDER = 'qt-submit-test-20261212T200000-1'
+ORDER = 'qtest-submit-20261212T200000-1'
 RESTING = BrokerOrder(
-    'qt-paper-moo-1', 900001, 12, MOO_CLIENT, SPY, Side.BUY, 1, 'MKT', 'OPG',
+    'qtest-moo-1', 900001, 12, MOO_CLIENT, SPY, Side.BUY, 1, 'MKT', 'OPG',
     'PreSubmitted', 0,
 )  # fmt: skip
 UNANSWERED = (
@@ -221,7 +221,7 @@ def test_the_cancel_stage_leaves_an_order_of_this_command_under_another_client_i
     world = World(tmp_path)
     state = load(world.path)
     foreign = BrokerOrder(
-        'qt-submit-test-x-1', 900009, 5, 99, SPY, Side.BUY, 1, 'LMT', 'DAY',
+        'qtest-submit-x-1', 900009, 5, 99, SPY, Side.BUY, 1, 'LMT', 'DAY',
         'Submitted', 0,
     )  # fmt: skip
     state.open_orders.append(foreign)
