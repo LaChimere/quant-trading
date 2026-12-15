@@ -835,6 +835,8 @@ def test_check_asks_for_all_completed_orders_not_only_the_apis(broker: FakeBroke
         '{"reference": "qtest-moo-buy-x", "bought": "false", "sell_reference": null}',
         '{"reference": 7, "bought": false, "sell_reference": null}',
         '{"reference": "qtest-moo-buy-x", "bought": true, "sell_reference": 3}',
+        '{"reference": "qt-paper-buy-x", "bought": false, "sell_reference": null}',
+        '{"reference": "qtest-moo-buy-x", "bought": true, "sell_reference": "qt-paper-sell-x"}',
     ],
 )
 @pytest.mark.parametrize('stage', ['place', 'check', 'cancel', 'sell'])

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
+from quant_trading.broker.port import ListedOrder
 from quant_trading.ledger.store import BATCH_PREFIX, batch_id
 from tests.paper_tests import (
     cancels,
@@ -682,3 +683,14 @@ def test_no_reference_of_the_program_can_start_like_a_paper_commands():
     assert all(prefix.startswith(common.TEST_PREFIX) for prefix in owned)
     assert not moo.REFERENCE_PREFIX.startswith(submit.PREFIX)
     assert not submit.PREFIX.startswith(moo.REFERENCE_PREFIX)
+
+
+def test_the_commands_filters_leave_the_programs_order_alone():
+    """The order the first paper run sent, under another client id, is no command's."""
+    program = 'qt-paper-20261214-1-1'
+    listed = ListedOrder(program, 900001, 12, 23, 'PreSubmitted')
+    resting = SimpleNamespace(order=SimpleNamespace(orderRef=program))
+
+    assert moo.ours([resting]) == []
+    assert not submit._is_own(listed, 18)
+    assert not listed.order_ref.startswith(cancels.PAPER_PREFIX)
