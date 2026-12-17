@@ -74,7 +74,7 @@ def test_a_complete_file_is_read_with_its_hash_and_its_paths(tmp_path: Path):
         ('cap = "20000"', 'cap = "20000"\nfloor = "1"', 'unknown keys: floor'),
         ('mode = "paper"', 'mode = "demo"', 'mode must be paper or live'),
         (f'id = "{ACCOUNT}"', 'id = "U1234567"', 'must be a paper account id'),
-        ('port = 4002', 'port = 4001', 'must not be a live port'),
+        ('port = 9', 'port = 4001', 'must not be a live port'),
         (
             'label = "paper"',
             f'label = "{ACCOUNT.lower()}"',

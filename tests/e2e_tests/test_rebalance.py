@@ -17,6 +17,7 @@ import pytest
 from quant_trading.broker.port import BrokerOrder
 from quant_trading.orders.planning import Side
 from quant_trading.orders.states import BatchState, OrderState
+from quant_trading.run.config import load_config
 from tests.e2e_tests.scenario import (
     ACCOUNT,
     QQQ,
@@ -26,7 +27,16 @@ from tests.e2e_tests.scenario import (
     falling_week,
     rising,
 )
-from tests.e2e_tests.sim import CRASH_STATUS, run_auction, sent_orders
+from tests.e2e_tests.sim import (
+    CRASH_STATUS,
+    IB_STATE,
+    FileClock,
+    run_auction,
+    sent_orders,
+)
+from tests.paper_tests.common import PaperOnlyError
+from tests.paper_tests.recovery import replay
+from tests.simulation.broker import SimulatedBroker
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -243,6 +253,57 @@ def test_a_run_ended_after_sending_is_settled_from_ibs_record(scene: Scene):
     assert order_state(scene) == (OrderState.FILLED, SHARES)
     assert len(sent_orders(scene.sim)) == 1
     scene.check_rules()
+
+
+def test_a_fill_seen_before_the_completed_order_after_a_crash(scene: Scene):
+    """Keep the execution once and wait for IB to confirm the order's final state."""
+    scene.control(answer='crash_after_sending')
+    assert scene.approve(BATCH).status == CRASH_STATUS
+    scene.control()
+    open_market(scene)
+    state = scene.ib
+    completed = state.completed_orders.pop()
+    scene.change_ib(state)
+
+    for command in ('settle', 'run'):
+        assert scene.run(command).status == 1
+        assert order_state(scene) == (OrderState.SUBMIT_UNKNOWN, SHARES)
+        assert batch_state(scene) is BatchState.SENT
+
+    state.completed_orders.append(completed)
+    scene.change_ib(state)
+    assert scene.run('settle').status == 0
+    assert order_state(scene) == (OrderState.FILLED, SHARES)
+    assert batch_state(scene) is BatchState.CLOSED
+    ledger = scene.ledger()
+    try:
+        assert [fill.execution_id for fill in ledger.fills(ORDER)] == [
+            state.executions[0].execution_id
+        ]
+    finally:
+        ledger.close()
+    assert len(sent_orders(scene.sim)) == 1
+    scene.check_rules()
+
+
+def test_replay_needs_broker_evidence_even_when_the_ledger_has_the_fill(scene: Scene):
+    """The original fill must never supply the missing evidence in the replay."""
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    assert scene.run('settle').status == 0
+    config = load_config(scene.config)
+    original = config.paths.ledger.read_bytes()
+    broker = SimulatedBroker(scene.sim / IB_STATE, ACCOUNT)
+    clock = FileClock(scene.sim)
+    replay(config, broker, clock)
+
+    state = scene.ib
+    state.completed_orders.clear()
+    state.executions.clear()
+    scene.change_ib(state)
+    with pytest.raises(PaperOnlyError, match=r'submit_unknown.*matching executions: 0'):
+        replay(config, broker, clock)
+    assert config.paths.ledger.read_bytes() == original
 
 
 def test_the_kill_switch_stops_a_run_until_it_is_cleared(scene: Scene):

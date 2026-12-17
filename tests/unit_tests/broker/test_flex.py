@@ -488,6 +488,30 @@ def test_the_report_is_asked_for_and_then_fetched_with_the_reference():
     assert service.waited == [WAITS[0]]
 
 
+def test_only_the_generation_request_overrides_the_saved_period():
+    """Use inclusive calendar dates even for a one-day report."""
+    service = Service(ACCEPTED, response(statement()))
+    day = date(2026, 12, 7)
+    service.source().report(ACCOUNT, period=(day, day))
+    generation, retrieval = (parse_qs(urlsplit(url).query) for url in service.asked)
+    assert generation == {
+        't': [TOKEN],
+        'q': [QUERY],
+        'v': ['3'],
+        'fd': ['20261207'],
+        'td': ['20261207'],
+    }
+    assert retrieval == {'t': [TOKEN], 'q': ['987654321'], 'v': ['3']}
+
+
+def test_reversed_dates_are_refused_before_contacting_ib():
+    """A reversed period cannot fall back to the saved query."""
+    service = Service()
+    with pytest.raises(FlexError, match='ends before'):
+        service.source().report(ACCOUNT, period=(date(2026, 12, 8), date(2026, 12, 7)))
+    assert service.asked == []
+
+
 def test_a_statement_that_is_not_ready_is_asked_for_again():
     """Code 1019 means IB is still generating it."""
     busy = answer('Warn', ErrorCode='1019', ErrorMessage='in progress')

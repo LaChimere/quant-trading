@@ -9,6 +9,7 @@ parser; a test decides its period, when it was generated and its trades.
 
 import json
 from xml.sax.saxutils import quoteattr
+lazy from datetime import date
 lazy from pathlib import Path
 
 from quant_trading.broker.flex import (
@@ -90,8 +91,11 @@ class SimulatedFlex:
         """Remember the file that holds the report."""
         self._path = path
 
-    def report(self, account: str) -> FlexReport:
+    def report(
+        self, account: str, *, period: tuple[date, date] | None = None
+    ) -> FlexReport:
         """Parse the stored report, or raise as a service without one would."""
+        del period  # Fixtures can represent IB returning a different period.
         asked = self._path.with_suffix('.asked')
         count = int(asked.read_text(encoding='utf-8')) if asked.exists() else 0
         asked.write_text(str(count + 1), encoding='utf-8')

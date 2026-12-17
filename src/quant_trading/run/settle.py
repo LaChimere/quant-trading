@@ -9,9 +9,11 @@ closed batch needs it (design section 4.10).
 
 from dataclasses import dataclass
 from datetime import timedelta
+lazy from collections.abc import Callable
 lazy from datetime import date, datetime
 
 from quant_trading.broker.flex import REPORT_ZONE, FlexError
+from quant_trading.broker.port import StaleCompletedOrderError
 from quant_trading.common.records import Fill
 from quant_trading.ledger.reconcile import (
     cash_is_a_difference,
@@ -48,6 +50,7 @@ lazy from quant_trading.broker.port import Broker, BrokerExecution, BrokerOrder
 lazy from quant_trading.ledger.reconcile import FillDifference
 lazy from quant_trading.ledger.store import BatchRecord, Ledger, OrderRecord
 lazy from quant_trading.orders.planning import Side
+lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.schedule import Session
 
 API = 'api'
@@ -122,12 +125,19 @@ class FlexAccess:
         self._asked = False
         self._report: FlexReport | None = None
 
-    def report(self) -> FlexReport | None:
+    def _period(self, now: datetime) -> tuple[date, date]:
+        """Return the inclusive Eastern dates eligible for this settlement."""
+        today = now.astimezone(REPORT_ZONE).date()
+        return today - timedelta(days=self.period_days), today - timedelta(days=1)
+
+    def report(self, now: datetime) -> FlexReport | None:
         """Return the account's report, or None when it could not be read."""
         if not self._asked:
             self._asked = True
             try:
-                self._report = self._source.report(self._account)
+                self._report = self._source.report(
+                    self._account, period=self._period(now)
+                )
             except FlexError as error:
                 self.problem = str(error)
         return self._report
@@ -138,8 +148,8 @@ class FlexAccess:
         Not before the day after the session, and not once the session is
         older than the period the owner's query spans.
         """
-        today = now.astimezone(REPORT_ZONE).date()
-        return today - timedelta(days=self.period_days) <= day < today
+        first, last = self._period(now)
+        return first <= day <= last
 
     def notes(self) -> tuple[str, ...]:
         """Say what the report was not trusted with, and that it was not read, if so."""
@@ -156,6 +166,21 @@ def read_records(broker: Broker) -> IbRecords:
         tuple(broker.completed_orders()),
         tuple(broker.executions()),
     )
+
+
+def read_checked_records(
+    broker: Broker, lock: RunLock, reconnect: Callable[[], None]
+) -> IbRecords:
+    """Retry once with a caller that reconnects and verifies the account."""
+    try:
+        return read_records(broker)
+    except StaleCompletedOrderError:
+        broker.disconnect()
+    lock.confirm()
+    reconnect()
+    records = read_records(broker)
+    lock.confirm()
+    return records
 
 
 def _session(ledger: Ledger, record: OrderRecord) -> Session:
@@ -336,7 +361,10 @@ def _require_known_references(
 
 
 def _from_flex(
-    ledger: Ledger, record: OrderRecord, session: Session, flex: FlexAccess
+    ledger: Ledger,
+    record: OrderRecord,
+    session: Session,
+    reading: tuple[FlexAccess, datetime],
 ) -> int | None:
     """Store the Flex report's trades of one order; None if it does not settle it.
 
@@ -346,7 +374,8 @@ def _from_flex(
     One that shows fewer, or none, says that shares did not fill, and is
     believed only once an earlier report has agreed with the API.
     """
-    report = flex.report()
+    flex, now = reading
+    report = flex.report(now)
     if report is None or not report.covers(session.day):
         return None
     _require_known_references(ledger, record, session, report)
@@ -388,7 +417,7 @@ def _covered_later(
     """
     flex, now = reading
     if flex.may_cover(session.day, now):
-        return _from_flex(ledger, record, session, flex)
+        return _from_flex(ledger, record, session, reading)
     if session.day >= now.astimezone(REPORT_ZONE).date():
         return None
     message = (
@@ -800,7 +829,7 @@ def compare_with_flex(
             f'{len(late)} closed batches are older than the Flex period and were '
             f'never compared with a Flex report, the oldest {late[0]}'
         )
-    report = flex.report() if owing else None
+    report = flex.report(now) if owing else None
     if report is None:
         return []
     differences: list[str] = []
@@ -815,11 +844,18 @@ def compare_with_flex(
 
 
 def settle(
-    ledger: Ledger, account: str, broker: Broker, reading: tuple[FlexAccess, datetime]
+    ledger: Ledger,
+    account: str,
+    broker: Broker,
+    reading: tuple[FlexAccess, datetime],
+    *,
+    records: IbRecords | None = None,
 ) -> Settled:
     """Run step a for one account, over an open connection, under the run lock."""
     flex, now = reading
-    needs_owner, unfinished = recover(ledger, account, read_records(broker), reading)
+    if records is None:
+        records = read_records(broker)
+    needs_owner, unfinished = recover(ledger, account, records, reading)
     stopped = stop_ended_batches(ledger, account, now)
     if needs_owner or unfinished:
         return Settled(

@@ -40,6 +40,7 @@ from quant_trading.broker.port import (
     BrokerExecution,
     BrokerOrder,
     ListedOrder,
+    StaleCompletedOrderError,
     require_years,
 )
 from quant_trading.common.checks import MAX_CONTRACT_ID, MAX_SHARES
@@ -242,7 +243,9 @@ def listed_from(trade: Trade, account: str) -> ListedOrder:
     )
 
 
-def completed_from(trades: Iterable[Trade], account: str) -> list[BrokerOrder]:
+def completed_from(
+    trades: Iterable[Trade], account: str, *, seen_open: frozenset[int] = frozenset()
+) -> list[BrokerOrder]:
     """Build the completed orders, refusing a record that an open order left behind.
 
     ib_async keeps one record per permanent id for the whole connection.
@@ -257,16 +260,20 @@ def completed_from(trades: Iterable[Trade], account: str) -> list[BrokerOrder]:
     all of those under one record. A new connection reads the order afresh.
     """
     orders: list[BrokerOrder] = []
+    stale = False
     for trade in trades:
         perm_id = trade.order.permId or trade.orderStatus.permId
-        if trade.serverOrder is not None or perm_id == 0:
-            message = (
-                'IB lists a completed order that this connection has seen as '
-                'open, or one without a permanent id; its quantities can only '
-                'be read on a new connection'
-            )
+        if perm_id == 0:
+            message = 'IB lists a completed order without a permanent id'
             raise BrokerError(message)
         orders.append(order_from(trade, account, completed=True))
+        stale |= trade.serverOrder is not None or perm_id in seen_open
+    if stale:
+        message = (
+            'IB lists a completed order that this connection has seen as open; '
+            'its quantities can only be read on a new connection'
+        )
+        raise StaleCompletedOrderError(message)
     return orders
 
 
@@ -521,7 +528,7 @@ class IbBroker:
         so the quantities are those of this answer.
         """
 
-        def request(ib: IB) -> list[Trade]:
+        def request(ib: IB) -> list[BrokerOrder]:
             wrapper = ib.wrapper
 
             def seen_open() -> set[int]:
@@ -538,18 +545,13 @@ class IbBroker:
                     wrapper.trades.pop(perm_id, None)
             trades = ib.reqCompletedOrders(apiOnly=False)
             # An open-order message can also arrive while the request runs.
-            seen = before | seen_open()
-            if any(trade.order.permId in seen for trade in trades):
-                # A record was dropped that hid one an open-order message left.
-                message = (
-                    'IB lists a completed order that this connection has seen '
-                    'as open; its quantities can only be read on a new connection'
-                )
-                raise BrokerError(message)
-            return trades
+            return completed_from(
+                trades,
+                self._connection.account,
+                seen_open=frozenset(before | seen_open()),
+            )
 
-        trades = self._ask('the completed orders', request)
-        return completed_from(trades, self._connection.account)
+        return self._ask('the completed orders', request)
 
     def executions(self) -> list[BrokerExecution]:
         """Ask IB for the account's executions, every revision of each."""

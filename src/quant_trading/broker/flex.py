@@ -3,8 +3,7 @@
 The API shows executions for the current day only. Older fills come from a
 Flex query the owner creates once, read over IB's Flex Web Service with a
 token. This module holds the port's records, the parser of the report and
-the client of the service. The field names and formats are inferred from
-IB's reference and are not yet tested against a real report (section 9).
+the client of the service. Design section 4.10 records the paper checks.
 
 Nothing here shows the token, the query id or an account id: every
 `FlexError` message is written here, and IB's own message text is left out.
@@ -122,8 +121,10 @@ class FlexReport:
 class FlexSource(Protocol):
     """Where the run gets the Flex report from (design section 4.7)."""
 
-    def report(self, account: str) -> FlexReport:
-        """Return the account's statement, or raise `FlexError`."""
+    def report(
+        self, account: str, *, period: tuple[date, date] | None = None
+    ) -> FlexReport:
+        """Request inclusive dates or the saved query's default period."""
         ...
 
 
@@ -202,7 +203,7 @@ def _trade(row: ET.Element, account: str) -> FlexTrade | None:
     whole = whole and shares != 0
     quantity = abs(int(shares)) if whole else 0
     if not (whole and contract == contract.to_integral_value() and contract > 0):
-        # IB shows a buy's shares above zero and a sell's below (inferred).
+        # The paper report shows positive buys and negative sells.
         message = (
             "the Flex report has a trade without whole shares of its side's sign "
             'or without a contract id'
@@ -543,14 +544,23 @@ class FlexWebService:
     def _address(self, base: str, query: str) -> str:
         return f'{base}?{urlencode({"t": self._token, "q": query, "v": "3"})}'
 
-    def report(self, account: str) -> FlexReport:
+    def report(
+        self, account: str, *, period: tuple[date, date] | None = None
+    ) -> FlexReport:
         """Ask IB to generate the report and read the account's statement.
 
         IB answers the first request with a reference; the statement is
         ready a little later, so the second request is tried a few times,
         with longer waits, and then given up.
         """
-        asked = _parse(self._fetch(self._address(SEND_URL, self._query_id)))
+        address = self._address(SEND_URL, self._query_id)
+        if period is not None:
+            first, last = period
+            if first > last:
+                message = 'the requested Flex period ends before it begins'
+                raise FlexError(message)
+            address += f'&fd={first:%Y%m%d}&td={last:%Y%m%d}'
+        asked = _parse(self._fetch(address))
         if _text(asked, 'Status') != 'Success':
             raise _refusal(asked)
         reference = _text(asked, 'ReferenceCode')
@@ -576,9 +586,11 @@ class NoFlex:
         """Remember why no report can be read."""
         self._reason = reason
 
-    def report(self, account: str) -> FlexReport:
+    def report(
+        self, account: str, *, period: tuple[date, date] | None = None
+    ) -> FlexReport:
         """Raise `FlexError` with the reason."""
-        del account
+        del account, period
         raise FlexError(self._reason)
 
 

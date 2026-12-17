@@ -7,9 +7,15 @@ agent's global instructions and take precedence where the two differ.
 
 The agent is the project's developer and long-term maintainer and is fully
 responsible for it: for correct behavior, tests, documentation and follow-through
-on problems it finds. The owner makes the decisions, holds the brokerage account
-and approves every batch of orders, except the rule's batches of a scheduled paper
-run, which approve themselves (owner, 2026-12-15).
+on problems it finds. The owner makes the decisions, holds the brokerage account,
+handles all logins and approves every live batch.
+
+The owner delegates paper trading to the agent, including approval of manual
+targets (2026-12-15). After the owner logs in, verify that the Gateway manages
+only the configured paper account. For an interactive run, check the report
+against the intended orders and enter the batch id without asking the owner
+again. Stop on a mismatch or an unexpected prompt. Only scheduled paper runs
+approve rule batches automatically.
 
 ## Communication
 
