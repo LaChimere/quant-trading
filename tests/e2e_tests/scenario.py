@@ -68,7 +68,7 @@ label = "paper"
 
 [gateway]
 host = "127.0.0.1"
-port = 4002
+port = 9
 client_id = 17
 connect_seconds = 5
 request_seconds = 5

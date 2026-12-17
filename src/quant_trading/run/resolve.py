@@ -25,7 +25,7 @@ from quant_trading.run.rebalance import (
     settled_ending,
 )
 from quant_trading.run.report import append_section, eastern
-from quant_trading.run.settle import can_still_fill, read_records, recover, settle
+from quant_trading.run.settle import can_still_fill, recover
 lazy from quant_trading.ledger.store import OrderRecord
 lazy from quant_trading.run.settle import IbRecords
 
@@ -170,13 +170,9 @@ def _shown(records: IbRecords, name: str) -> tuple[object, ...]:
 
 def _resolve(context: Context, resolution: Resolution) -> Ending:
     """Recover, check that only the owner can settle the order, ask and record."""
-    ledger, broker, name = (
-        context.ledger,
-        context.ports.broker,
-        resolution.client_order_id,
-    )
+    ledger, name = context.ledger, resolution.client_order_id
     _order(context, name)
-    records = read_records(broker)
+    records = context.records()
     asked_with = (
         _reason(recover(ledger, context.account, records, context.reading())[0], name),
         _shown(records, name),
@@ -202,7 +198,7 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
         return Ending(1, f'stopped: order {name} was left as it is')
     # The owner may have taken any time to answer: the lock and IB are asked again.
     context.lock.confirm()
-    records = read_records(broker)
+    records = context.records()
     since = (
         _reason(recover(ledger, context.account, records, context.reading())[0], name),
         _shown(records, name),
@@ -242,9 +238,7 @@ def _resolve(context: Context, resolution: Resolution) -> Ending:
 
 def _settled(context: Context) -> Ending:
     """Settle as `settle` does: reconcile and close what is finished."""
-    settled = settle(
-        context.ledger, context.account, context.ports.broker, context.reading()
-    )
+    settled = context.settle()
     say_settled(context.console, settled)
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 

@@ -69,11 +69,15 @@ class Flex:
         """Start as an installation without a Flex query."""
         self.answer: FlexReport | FlexError = FlexError('no Flex query is set up')
         self.asked = 0
+        self.period: tuple[date, date] | None = None
 
-    def report(self, account: str) -> FlexReport:
+    def report(
+        self, account: str, *, period: tuple[date, date] | None = None
+    ) -> FlexReport:
         """Return the report or raise the failure."""
         assert account == ACCOUNT
         self.asked += 1
+        self.period = period
         if isinstance(self.answer, FlexError):
             raise self.answer
         return self.answer
@@ -693,6 +697,15 @@ def test_a_report_generated_on_the_session_day_does_not_cover_it(desk: Desk):
     assert desk.settled.notes == ()
 
 
+def test_flex_dates_change_at_eastern_midnight(desk: Desk):
+    """UTC Tuesday still belongs to Monday until New York reaches midnight."""
+    midnight = datetime(2026, 12, 8, 5, tzinfo=UTC)
+    desk.settle(midnight - timedelta(seconds=1))
+    assert desk.flex.asked == 0
+    desk.settle(midnight)
+    assert desk.flex.period == (date(2026, 12, 1), date(2026, 12, 7))
+
+
 def test_a_report_whose_period_lacks_the_session_does_not_cover_it(desk: Desk):
     """The owner's query spans other days than the configuration says."""
     desk.flex.answer = FlexReport(date(2026, 12, 8), date(2026, 12, 8), NEXT_DAY, ())
@@ -733,6 +746,7 @@ def test_the_last_day_of_the_flex_period_is_still_read(proven: Desk):
     proven.flex.answer = FlexReport(date(2026, 12, 7), date(2026, 12, 13), late, ())
 
     assert proven.settle(late) == ()
+    assert proven.flex.period == (date(2026, 12, 7), date(2026, 12, 13))
 
     assert proven.order == (OrderState.EXPIRED, 0)
 
@@ -880,6 +894,7 @@ def test_a_batch_closed_from_the_api_is_compared_with_flex_the_next_day(desk: De
     assert desk.settled.clean
     assert owing(desk) == []
     assert desk.flex.asked == 1
+    assert desk.flex.period == (date(2026, 12, 1), date(2026, 12, 7))
     desk.settle(NEXT_DAY)
     assert desk.flex.asked == 1
 

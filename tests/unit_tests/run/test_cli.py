@@ -50,7 +50,7 @@ def live(folder: Path, port: int) -> Path:
     text = CONFIG.format(account='U7654321', spy=SPY, window=WINDOW)
     text = text.replace('mode = "paper"', 'mode = "live"')
     config = folder / 'live.toml'
-    config.write_text(text.replace('port = 4002', f'port = {port}'))
+    config.write_text(text.replace('port = 9', f'port = {port}'))
     return config
 
 
@@ -163,7 +163,8 @@ def test_a_paper_command_without_a_gateway_ends_with_one_line(
     text = CONFIG.format(account=ACCOUNT, spy=SPY, window=WINDOW)
     config = tmp_path / 'paper.toml'
     # Port 9 is the discard service, which nothing listens on here.
-    config.write_text(text.replace('port = 4002', 'port = 9'))
+    assert 'port = 9\n' in text
+    config.write_text(text)
 
     ran = program(command, '--config', str(config))
 

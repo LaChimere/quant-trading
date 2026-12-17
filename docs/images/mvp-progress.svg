@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="932" viewBox="0 0 1120 932"
+     role="img" aria-labelledby="title description">
+  <title id="title">Quant Trading MVP progress, December 17, 2026 at 09:44 ET</title>
+  <desc id="description">All four paper checks passed. The recovered order filled once. Only the December 17 Flex comparison remains pending.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; fill: #142f43 }
+      .label { font-size: 15px; font-weight: 700; letter-spacing: 1.5px }
+      .heading { font-size: 24px; font-weight: 700 }
+      .body { font-size: 18px; fill: #405769 }
+      .name { font-size: 20px; font-weight: 600 }
+      .small { font-size: 16px; fill: #506678 }
+      .pass { fill: #086b56 }
+      .white { fill: white }
+      .light { fill: #c5d7e4 }
+      .rule { stroke: #dbe4e9 }
+    </style>
+    <g id="check">
+      <circle r="13" fill="#0c8067"/>
+      <path d="M-6 0l4 4 8-9" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <rect width="1120" height="932" fill="#f3f6f8"/>
+  <rect width="1120" height="150" fill="#122f44"/>
+  <text x="46" y="39" class="label light">QUANT TRADING  /  MVP</text>
+  <text x="1074" y="39" text-anchor="end" class="small light">17 Dec 2026 · 09:44 ET</text>
+  <text x="44" y="94" class="white" font-size="42" font-weight="700">4 of 4 paper checks passed</text>
+  <text x="46" y="128" class="light" font-size="19">The original order filled once. The position matched and the batch closed.</text>
+
+  <!-- Milestones follow the rollout order in design sections 6 and 7. -->
+  <path d="M60 200H413" stroke="#0c8067" stroke-width="4"/>
+  <path d="M413 200H785" stroke="#afc0cc" stroke-width="3" stroke-dasharray="7 7"/>
+  <use href="#check" x="60" y="200"/>
+  <use href="#check" x="413" y="200"/>
+  <circle cx="785" cy="200" r="11" fill="#f3f6f8" stroke="#91a5b3" stroke-width="3"/>
+  <text x="46" y="244" class="name">Engine built</text>
+  <text x="46" y="271" class="body">2,378 tests and all static checks passed</text>
+  <text x="399" y="244" class="name">Paper acceptance</text>
+  <text x="399" y="271" class="body">All four checks passed</text>
+  <text x="771" y="244" class="name">First live buy</text>
+  <text x="771" y="271" class="body">Live submission disabled</text>
+
+  <rect x="40" y="302" width="1040" height="338" rx="16" fill="#fff" stroke="#dbe4e9"/>
+  <text x="68" y="344" class="heading">Paper acceptance checks</text>
+  <text x="1052" y="342" text-anchor="end" class="small">Design §7 · IBKR paper account</text>
+  <path class="rule" d="M68 363H1052 M68 429H1052 M68 495H1052 M68 561H1052"/>
+  <use href="#check" x="82" y="396"/>
+  <text x="111" y="403" class="name">Buy and settle</text>
+  <text x="345" y="402" class="label pass">PASSED</text>
+  <text x="528" y="403" class="body">15 Dec · The opening buy filled and the batch closed.</text>
+  <use href="#check" x="82" y="462"/>
+  <text x="111" y="469" class="name">Kill switch</text>
+  <text x="345" y="468" class="label pass">PASSED</text>
+  <text x="528" y="469" class="body">The switch blocked a run. Clearing it restored access.</text>
+  <use href="#check" x="82" y="528"/>
+  <text x="111" y="535" class="name">Sell and settle</text>
+  <text x="345" y="534" class="label pass">PASSED</text>
+  <text x="528" y="535" class="body">16 Dec · The sell filled. Settlement succeeded on retry.</text>
+  <use href="#check" x="82" y="596"/>
+  <text x="111" y="603" class="name">Submission recovery</text>
+  <text x="345" y="602" class="label pass">PASSED</text>
+  <text x="528" y="589" class="body">17 Dec · Repeat settlement kept one fill and one closure.</text>
+  <text x="528" y="613" class="body">The API replay matched the original execution.</text>
+
+  <text x="46" y="688" class="heading">Submission recovery drill</text>
+  <text x="1074" y="686" text-anchor="end" class="small">Design §4.1 · IBKR paper account</text>
+  <rect x="40" y="707" width="1040" height="96" rx="13" fill="#e2edf9"/>
+  <path d="M375 721L395 755L375 789M716 721L736 755L716 789" fill="none" stroke="#a3bdd9" stroke-width="2"/>
+  <text x="66" y="744" class="label">BEFORE SENDING</text>
+  <text x="66" y="777" class="name">Retry blocked</text>
+  <text x="424" y="744" class="label">AFTER ACKNOWLEDGMENT</text>
+  <text x="424" y="777" class="name">Original order recovered</text>
+  <text x="763" y="744" class="label">AFTER THE OPEN</text>
+  <text x="763" y="777" class="name">Fill recorded once</text>
+  <text x="46" y="846" class="name">Flex reports</text>
+  <text x="234" y="846" class="body">Flex matched the 15 and 16 Dec fills. The 17 Dec fill awaits a later report.</text>
+  <path class="rule" d="M46 868H1074"/>
+  <text x="46" y="901" class="name">Before live</text>
+  <text x="234" y="901" class="body">Verify safeguards and confirm the dedicated account and capital.</text>
+</svg>
