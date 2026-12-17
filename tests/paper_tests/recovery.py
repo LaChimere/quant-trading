@@ -3,6 +3,7 @@
 import argparse
 import os
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
@@ -26,7 +27,12 @@ from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import cli
 from quant_trading.run.config import Mode, check_paths_are_private, load_config
-from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
+from quant_trading.run.lock import (
+    RunLock,
+    RunLockHeldError,
+    RunLockLostError,
+    lock_path,
+)
 from quant_trading.run.settle import FlexAccess, read_checked_records, settle
 from quant_trading.submit.port import Outcome, SubmitterError
 from tests.paper_tests import gateway
@@ -292,6 +298,8 @@ if __name__ == '__main__':
         SubmitterError,
         BrokerError,
         RunLockHeldError,
+        RunLockLostError,
+        subprocess.TimeoutExpired,
         sqlite3.Error,
     ) as error:
         gateway.stop(type(error).__name__)
