@@ -81,8 +81,11 @@ the numbers `status` shows. It records only when the ledger and IB agree on ever
 afterwards, and it asks before it writes.
 On a configuration whose mode is `live`, `run`, `resolve` and `adjust` are refused with status 2.
 `status` and `settle` run there, and so do `kill`, `cancel` and `clear` below, which only cancel.
-Fills older than a day are read from a Flex query, which the owner creates once;
-design section 4.10 lists the steps and the exact fields to tick. Its query id and token go into `QT_FLEX_QUERY_ID`
+Settlement requests historical executions when it needs to recover an older
+order or check a closed batch. It asks for the previous `flex.period_days`
+calendar days through yesterday in US Eastern time, even if the portal
+shows Today. A batch waits until the returned report covers its fill date.
+Design section 4.10 lists the query settings. Its query id and token go into `QT_FLEX_QUERY_ID`
 and `QT_FLEX_TOKEN`, in the environment or a git-ignored `.env`. Without them the
 commands run and say that the Flex report was not read.
 The configuration file, the ledger, the snapshots and the reports must be
@@ -111,9 +114,10 @@ cancels go out at the first look, and the time after that only confirms them. It
 take two acknowledgment timeouts and 20 seconds more.
 
 A known dead end: when `kill` ends a run between two orders, the order that was not
-sent stays unsettled. `settle` then holds it as `submit_unknown`, which only the Flex
-report can settle, and that is not built yet. Until it is, `clear` is refused for
-that account.
+sent stays unsettled. While the order is `submit_unknown`, the account refuses
+`clear`. A proven Flex query can establish that the order never filled once its
+report covers the session. Otherwise the owner must review the evidence and
+use `resolve` if the order can no longer fill (design sections 4.1 and 4.10).
 
 ### Scheduled paper runs
 
