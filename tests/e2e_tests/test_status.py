@@ -166,7 +166,7 @@ def test_a_mistake_in_the_strategy_does_not_hide_the_state(scene: Scene):
     assert scene.approve(BATCH).status == 0
     text = scene.config.read_text(encoding='utf-8')
     text = text.replace('[strategy]', '[strategy]\nunknown = 1')
-    text = text.replace('port = 4002', 'port = "none"')
+    text = text.replace('port = 9', 'port = "none"')
     text = text.replace(
         'acknowledgment_timeout_seconds = 10', 'acknowledgment_timeout_seconds = 0'
     )
