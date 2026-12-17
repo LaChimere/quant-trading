@@ -25,7 +25,7 @@ from quant_trading.run.rebalance import (
     say_settled,
     settled_ending,
 )
-from quant_trading.run.settle import CASH_BELOW_ZERO, read_records, recover, settle
+from quant_trading.run.settle import CASH_BELOW_ZERO, recover
 lazy from quant_trading.ledger.store import Difference
 
 WORD = 'adjust'
@@ -202,9 +202,8 @@ def _record(context: Context, request: Request) -> None:
 def _adjust(context: Context, request: Request) -> Ending:
     """Recover, check that the adjustment agrees with IB, ask and record."""
     _check(request)
-    ledger, broker = context.ledger, context.ports.broker
     needs_owner, unfinished = recover(
-        ledger, context.account, read_records(broker), context.reading()
+        context.ledger, context.account, context.records(), context.reading()
     )
     if needs_owner or unfinished:
         return Ending(
@@ -225,7 +224,7 @@ def _adjust(context: Context, request: Request) -> Ending:
             f'stopped: the ledger was left as it is, because since the question {error}',
         )
     _record(context, request)
-    settled = settle(ledger, context.account, broker, context.reading())
+    settled = context.settle()
     say_settled(context.console, settled)
     for note in _warnings(context, proposal):
         context.console.say(f'note: {note}')

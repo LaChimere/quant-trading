@@ -17,7 +17,7 @@ lazy from pathlib import Path
 lazy import polars as pl
 
 from quant_trading.broker.hours import HoursError
-from quant_trading.broker.port import BrokerError
+from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
 from quant_trading.common.records import Target
 from quant_trading.data.checks import (
     CheckOutcome,
@@ -63,7 +63,7 @@ from quant_trading.run.schedule import (
     current_rebalance,
     exchange_sessions,
 )
-from quant_trading.run.settle import FlexAccess, settle
+from quant_trading.run.settle import FlexAccess, read_records, settle
 from quant_trading.strategy.signals import moving_average_signal
 from quant_trading.strategy.targets import (
     Weight,
@@ -81,7 +81,7 @@ lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
-lazy from quant_trading.run.settle import Settled
+lazy from quant_trading.run.settle import IbRecords, Settled
 lazy from quant_trading.strategy.signals import MovingAverageSignal
 lazy from quant_trading.submit.port import Submitter
 
@@ -157,6 +157,33 @@ class Context:
         flex = FlexAccess(self.ports.flex, self.account, self.config.flex_period_days)
         return flex, self.now()
 
+    def records(self) -> IbRecords:
+        """Discard a stale snapshot and retry only the reads on a checked connection."""
+        broker = self.ports.broker
+        try:
+            return read_records(broker)
+        except StaleCompletedOrderError:
+            self.console.say(
+                'note: stale completed order; reading IB again on a new connection'
+            )
+        broker.disconnect()
+        self.lock.confirm()
+        connect(self)
+        records = read_records(broker)
+        self.lock.confirm()
+        return records
+
+    def settle(self) -> Settled:
+        """Finish collecting the broker records before changing the ledger."""
+        records = self.records()
+        return settle(
+            self.ledger,
+            self.account,
+            self.ports.broker,
+            self.reading(),
+            records=records,
+        )
+
 
 class RunStopError(ValueError):
     """The run stops here; the message says why, for the one line it shows."""
@@ -218,9 +245,7 @@ def settle_only(context: Context) -> Ending:
     """Run step a alone: the `settle` command."""
     connect(context)
     try:
-        settled = settle(
-            context.ledger, context.account, context.ports.broker, context.reading()
-        )
+        settled = context.settle()
     finally:
         context.ports.broker.disconnect()
     say_settled(context.console, settled)
@@ -836,7 +861,7 @@ def _decide_and_send(context: Context, prepared: _Prepared) -> Ending:
 def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     """Run steps a to g over an open connection."""
     ledger = context.ledger
-    settled = settle(ledger, context.account, context.ports.broker, context.reading())
+    settled = context.settle()
     say_settled(context.console, settled)
     ending = settled_ending(settled)
     if ending is not None:

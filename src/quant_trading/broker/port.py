@@ -38,6 +38,10 @@ class BrokerError(RuntimeError):
     """
 
 
+class StaleCompletedOrderError(BrokerError):
+    """An open-order record obscured a completion on this connection."""
+
+
 class AccountFigure(StrEnum):
     """The account figures the program reads, by IB's account-summary tag."""
 

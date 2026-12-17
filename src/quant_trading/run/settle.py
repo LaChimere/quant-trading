@@ -826,11 +826,18 @@ def compare_with_flex(
 
 
 def settle(
-    ledger: Ledger, account: str, broker: Broker, reading: tuple[FlexAccess, datetime]
+    ledger: Ledger,
+    account: str,
+    broker: Broker,
+    reading: tuple[FlexAccess, datetime],
+    *,
+    records: IbRecords | None = None,
 ) -> Settled:
     """Run step a for one account, over an open connection, under the run lock."""
     flex, now = reading
-    needs_owner, unfinished = recover(ledger, account, read_records(broker), reading)
+    if records is None:
+        records = read_records(broker)
+    needs_owner, unfinished = recover(ledger, account, records, reading)
     stopped = stop_ended_batches(ledger, account, now)
     if needs_owner or unfinished:
         return Settled(
