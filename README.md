@@ -54,7 +54,7 @@ GitHub Actions runs the gate and the tests on every pull request
 
 ## Run
 
-The owner starts a rebalance with one command and one configuration file per
+Start a rebalance with one command and one configuration file per
 account (design section 4.7):
 
 ```sh
@@ -131,8 +131,11 @@ is one tick. It starts `settle` during a session from 09:41 Eastern on a regular
 and `run` from 12 minutes after an evaluation day's close until its cutoff, each once
 a day, and again 30 minutes after a failure, three times at most. It works out the
 times from the exchange calendar, so the Mac's time zone does not matter. A scheduled
-run approves the rule's batch itself; a manual target and every live account stay
-with the owner. A tick with nothing to start prints nothing.
+run approves the rule's batch itself. A tick with nothing to start prints nothing.
+
+Manual targets use interactive `run`. Once the owner logs in to the paper
+Gateway, the agent can verify the account, review the report and approve the
+batch by entering its id. The owner handles all logins and all live trading.
 
 To install the launchd agent on the Mac, from the repository's root:
 
@@ -245,6 +248,45 @@ was printed in words, including a `stopped:` line; do not share the files, trace
 or screenshots.
 Run `history daily` again on a later day and once more after SPY's next ex-dividend
 date: how the answers change is what matters most.
+
+### Paper recovery drill
+
+Run from the repository root with `.env` and `config/paper.toml` pointing
+to the same paper account and Gateway. The run uses the configuration's
+client id and account lock. Start flat, with no working orders, after the
+close and before the next opening cutoff. Check the approval report before
+typing the batch id. Exit 86 marks the interruption. Any other exit needs
+inspection before proceeding.
+
+1. Run `uv run --locked python -m tests.paper_tests.recovery before`.
+   This stage cannot send. Its ledger and reports live in `recovery-before/`
+   next to the regular ledger. Check for one planned order. Repeat the
+   command and expect exit 1 with that order in `submit_unknown`. Check
+   that no other batch appeared and IB received no order.
+2. With the paper Gateway accepting orders, run
+   `uv run --locked python -m tests.paper_tests.recovery after` once.
+   This uses the regular paper ledger. Confirm the paper account suffix
+   and the single SPY opening buy at the terminal. An acknowledgment
+   interrupts the process before it can record the answer.
+3. Check the regular ledger for one planned order. Use
+   `uv run --locked python -m quant_trading settle --config config/paper.toml`
+   to recover it. While it rests, expect one matching order at IB and an
+   unfinished order in the ledger. If the command stops unexpectedly,
+   keep the reason locally and inspect IB and the ledger before retrying
+   settlement. Never repeat the buy to find out whether it went through.
+4. After the opening fill, repeat settlement and check `status`. Verify
+   one submission, one recorded copy of each execution, a closed batch
+   and no reconciliation difference. The paper account now holds SPY.
+
+While the Gateway still lists the completed order and its executions, run
+`uv run --locked python -m tests.paper_tests.recovery replay` to check
+same-day recovery without sending an order. This requires one closed batch
+for today's Eastern session with a single filled order and a clear ledger.
+It reads the regular ledger, rebuilds the batch through planning in a
+temporary ledger and settles it twice using the API alone. A missing API
+record can leave the replay at `submit_unknown` even after the original
+batch closed. Keep the original ledger and check the Flex report when
+available. A replay does not count as the crash drill.
 
 ### The first order test
 

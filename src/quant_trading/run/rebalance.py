@@ -17,7 +17,7 @@ lazy from pathlib import Path
 lazy import polars as pl
 
 from quant_trading.broker.hours import HoursError
-from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
+from quant_trading.broker.port import BrokerError
 from quant_trading.common.records import Target
 from quant_trading.data.checks import (
     CheckOutcome,
@@ -63,7 +63,7 @@ from quant_trading.run.schedule import (
     current_rebalance,
     exchange_sessions,
 )
-from quant_trading.run.settle import FlexAccess, read_records, settle
+from quant_trading.run.settle import FlexAccess, read_checked_records, settle
 from quant_trading.strategy.signals import moving_average_signal
 from quant_trading.strategy.targets import (
     Weight,
@@ -159,19 +159,14 @@ class Context:
 
     def records(self) -> IbRecords:
         """Discard a stale snapshot and retry only the reads on a checked connection."""
-        broker = self.ports.broker
-        try:
-            return read_records(broker)
-        except StaleCompletedOrderError:
+
+        def reconnect() -> None:
             self.console.say(
                 'note: stale completed order; reading IB again on a new connection'
             )
-        broker.disconnect()
-        self.lock.confirm()
-        connect(self)
-        records = read_records(broker)
-        self.lock.confirm()
-        return records
+            connect(self)
+
+        return read_checked_records(self.ports.broker, self.lock, reconnect)
 
     def settle(self) -> Settled:
         """Finish collecting the broker records before changing the ledger."""

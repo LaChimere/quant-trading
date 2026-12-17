@@ -9,9 +9,11 @@ closed batch needs it (design section 4.10).
 
 from dataclasses import dataclass
 from datetime import timedelta
+lazy from collections.abc import Callable
 lazy from datetime import date, datetime
 
 from quant_trading.broker.flex import REPORT_ZONE, FlexError
+from quant_trading.broker.port import StaleCompletedOrderError
 from quant_trading.common.records import Fill
 from quant_trading.ledger.reconcile import (
     cash_is_a_difference,
@@ -48,6 +50,7 @@ lazy from quant_trading.broker.port import Broker, BrokerExecution, BrokerOrder
 lazy from quant_trading.ledger.reconcile import FillDifference
 lazy from quant_trading.ledger.store import BatchRecord, Ledger, OrderRecord
 lazy from quant_trading.orders.planning import Side
+lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.schedule import Session
 
 API = 'api'
@@ -163,6 +166,21 @@ def read_records(broker: Broker) -> IbRecords:
         tuple(broker.completed_orders()),
         tuple(broker.executions()),
     )
+
+
+def read_checked_records(
+    broker: Broker, lock: RunLock, reconnect: Callable[[], None]
+) -> IbRecords:
+    """Retry once with a caller that reconnects and verifies the account."""
+    try:
+        return read_records(broker)
+    except StaleCompletedOrderError:
+        broker.disconnect()
+    lock.confirm()
+    reconnect()
+    records = read_records(broker)
+    lock.confirm()
+    return records
 
 
 def _session(ledger: Ledger, record: OrderRecord) -> Session:

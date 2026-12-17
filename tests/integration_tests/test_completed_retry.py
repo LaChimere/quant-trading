@@ -10,6 +10,7 @@ import pytest
 
 from quant_trading.broker.ib import IbBroker
 from quant_trading.orders.states import BatchState, OrderState
+from quant_trading.run.config import load_config
 from tests.e2e_tests.scenario import Scene, eastern, rising
 from tests.e2e_tests.sim import FileClock, sent_orders
 from tests.e2e_tests.test_rebalance import (
@@ -19,7 +20,9 @@ from tests.e2e_tests.test_rebalance import (
     ORDER,
     SATURDAY,
     SHARES,
+    open_market,
 )
+from tests.paper_tests.recovery import replay
 from tests.unit_tests.broker.test_ib import (
     CONNECTION,
     OTHER,
@@ -129,3 +132,32 @@ def test_settle_rechecks_the_connection_before_recovery(
             assert ledger.batch(BATCH).state is BatchState.SENT
             assert ledger.order(ORDER).state is OrderState.SUBMITTED
             assert ledger.fills(ORDER) == []
+
+
+def test_replay_retries_stale_records_without_touching_the_original(tmp_path: Path):
+    """A stale first read must not prevent the two independent replay settlements."""
+    scene = Scene(tmp_path)
+    scene.set_closes(rising(FRIDAY))
+    scene.set_clock(eastern(SATURDAY, '12:00'))
+    assert scene.approve(BATCH).status == 0
+    open_market(scene)
+    assert scene.run('settle').status == 0
+    config = load_config(scene.config)
+    original = config.paths.ledger.read_bytes()
+    gateway = Gateway('fresh')
+    (execution,) = scene.ib.executions
+    gateway.answers['reqExecutions'] = [
+        fill(
+            orderRef=ORDER,
+            execId=execution.execution_id,
+            time=execution.at,
+            price=execution.price,
+            shares=Decimal(SHARES),
+            cumQty=Decimal(SHARES),
+        )
+    ]
+    broker = IbBroker(replace(CONNECTION, port=9), gateway=cast('IB', gateway))
+    replay(config, broker, FileClock(scene.sim))
+    assert len(gateway.called('connect')) == 2
+    assert len(gateway.called('reqExecutions')) == 2
+    assert config.paths.ledger.read_bytes() == original
