@@ -129,7 +129,11 @@ uv run --locked python -m quant_trading scheduled --config config/paper.toml
 
 is one tick. It starts `settle` during a session from 09:41 Eastern on a regular day,
 and `run` from 12 minutes after an evaluation day's close until its cutoff, each once
-a day, and again 30 minutes after a failure, three times at most. It works out the
+a day, and again 30 minutes after a failure, three times at most. If only a missing Yahoo dividend
+event blocks both runs before a batch exists, the last retry waits for the final 90 minutes
+before the next open and requires confirmation from Yahoo. The same safeguards apply
+if the second run starts after a single missing event and cannot record its outcome.
+The tick works out the
 times from the exchange calendar, so the Mac's time zone does not matter. A scheduled
 run approves the rule's batch itself. A tick with nothing to start prints nothing.
 

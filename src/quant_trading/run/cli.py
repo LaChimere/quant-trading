@@ -14,6 +14,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 lazy from collections.abc import Sequence
@@ -39,7 +40,7 @@ from quant_trading.run.lock import (
     lock_path,
 )
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
-from quant_trading.run.report import eastern
+from quant_trading.run.report import append_section, eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
 from quant_trading.run.schedule import sessions_near
 lazy from quant_trading.run.config import Config
@@ -338,7 +339,7 @@ def _under_lock(
     lock: RunLock,
     arguments: argparse.Namespace,
     *,
-    unattended: bool = False,
+    attempt: scheduled.Attempts | None = None,
 ) -> Ending:
     """Open the ledger and run the command; the caller holds the run lock."""
     try:
@@ -348,7 +349,7 @@ def _under_lock(
         kind = _failure(error) if isinstance(error, OSError) else type(error).__name__
         return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
     try:
-        context = Context(config, ports, ledger, lock, console, unattended)
+        context = Context(config, ports, ledger, lock, console, attempt)
         if arguments.command == SETTLE:
             return settle_only(context)
         if arguments.command == RESOLVE:
@@ -411,7 +412,7 @@ def _locked(
     console: StreamConsole,
     arguments: argparse.Namespace,
     *,
-    unattended: bool = False,
+    attempt: scheduled.Attempts | None = None,
 ) -> Ending:
     """Take the run lock and run the command under it."""
     try:
@@ -432,9 +433,7 @@ def _locked(
             f'be used: {_failure(error)}',
         )
     try:
-        return _under_lock(
-            config, ports, console, lock, arguments, unattended=unattended
-        )
+        return _under_lock(config, ports, console, lock, arguments, attempt=attempt)
     finally:
         lock.release()
 
@@ -499,10 +498,12 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
         if due is None:
             return Ending(0, '')
         attempts = scheduled.read_attempts(path)
-        if not scheduled.should_start(attempts, due, now):
+        if not scheduled.should_start(
+            attempts, due, now, send_margin=config.timing.send_margin
+        ):
             return Ending(0, '')
         attempt = scheduled.next_attempt(attempts.get(due.job), due, now)
-        attempts[due.job] = attempt
+        attempts[due.job] = attempt.start_record()
         scheduled.write_attempts(path, attempts)
     except (scheduled.AttemptsFileError, OSError) as error:
         return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
@@ -514,21 +515,17 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     quiet = StreamConsole(io.StringIO(''), console.stdout)
     job = argparse.Namespace(command=due.job.value, manual_target=None)
     try:
-        ending = _locked(config, ports, quiet, job, unattended=True)
+        ending = _locked(config, ports, quiet, job, attempt=attempt)
     except BaseException:
         # Interrupted (SIGINT): the gap to a retry counts from now. A SIGTERM,
         # such as from `kill` or `launchctl bootout`, ends the process without
         # this, and the gap counts from the attempt's start.
-        ended = scheduled.Attempts(
-            attempt.day, attempt.count, ports.clock.now(), done=False
-        )
-        attempts[due.job] = ended
+        attempts[due.job] = replace(attempts[due.job], last=ports.clock.now())
         with contextlib.suppress(Exception):
             scheduled.write_attempts(path, attempts)
         raise
-    attempts[due.job] = scheduled.Attempts(
-        attempt.day, attempt.count, ports.clock.now(), done=ending.status == 0
-    )
+    ended, note = _finish_attempt(config, due, attempt, ending, ports.clock.now())
+    attempts[due.job] = ended
     try:
         scheduled.write_attempts(path, attempts)
     except OSError as error:
@@ -537,7 +534,35 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
             f'{ending.line}; stopped: the attempts file was not updated, so a '
             f'later tick may start {due.job} again: {_failure(error)}',
         )
+    if note:
+        console.say(note)
+        if ending.check_report:
+            append_section(ending.check_report, 'Scheduled run', [note])
     return ending
+
+
+def _finish_attempt(
+    config: Config,
+    due: scheduled.Due,
+    attempt: scheduled.Attempts,
+    ending: Ending,
+    finished: datetime,
+) -> tuple[scheduled.Attempts, str]:
+    """Keep the evidence required on the next retry and describe its timing."""
+    ended = replace(attempt, last=finished, done=ending.status == 0)
+    note = ''
+    if ending.status == 0 or attempt.count == scheduled.MAX_ATTEMPTS:
+        ended = replace(ended, pending=None)
+        if (attempt.pending or ending.missing_dividends) and ending.check_report:
+            note = 'Dividend retry stopped by data checks. No attempts remain.'
+    elif ending.missing_dividends and due.window:
+        window = due.window
+        ended = ended.failed_dividend_check(window, ending.missing_dividends)
+        retry = ended.retry_at(window)
+        note = f'Yahoo lacks the evaluation-day dividend. Earliest retry: {eastern(retry)}.'
+        if retry >= window.cutoff - config.timing.send_margin:
+            note = 'Yahoo lacks the evaluation-day dividend. No time remains before the send margin.'
+    return ended, note
 
 
 def _paper_config(path: Path) -> Config:

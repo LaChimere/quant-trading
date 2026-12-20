@@ -24,8 +24,8 @@
 
     <rect x="40" y="296" width="460" height="86" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="270" y="318" font-weight="600">Ask the attempts file for that job and day</text>
-    <text x="270" y="338">done already, 3 attempts made,</text>
-    <text x="270" y="356">less than 30 minutes since one failed, or a later day?</text>
+    <text x="270" y="338">Done, 3 attempts used, a later day recorded,</text>
+    <text x="270" y="356">under 30 min, or too early or late for a deferred or uncertain retry?</text>
     <text x="270" y="374">otherwise record the attempt first</text>
 
     <rect x="40" y="412" width="460" height="68" rx="6" fill="#eef4fb" stroke="#444"/>
