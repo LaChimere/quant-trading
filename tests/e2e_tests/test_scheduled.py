@@ -11,7 +11,7 @@ import os
 import plistlib
 import shutil
 import subprocess
-from datetime import date, timedelta
+from datetime import UTC, date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -24,8 +24,8 @@ from quant_trading.run.config import Config, Mode
 from quant_trading.run.lock import RunLock
 from quant_trading.run.rebalance import Ending
 from tests.e2e_tests import command
-from tests.e2e_tests.scenario import ACCOUNT, ROOT, Ran, Scene, eastern, rising
-from tests.e2e_tests.sim import run_auction, sent_orders
+from tests.e2e_tests.scenario import ACCOUNT, ROOT, SPY, Ran, Scene, eastern, rising
+from tests.e2e_tests.sim import CRASH_STATUS, YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
 
 FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
@@ -352,3 +352,400 @@ def test_an_unattended_live_batch_is_stopped_at_the_approval(
     assert 'only a scheduled paper batch of the rule approves itself' in ran.last_line
     assert batch_state(scene) is BatchState.STOPPED
     assert sent_orders(scene.sim) == []
+
+
+EVALUATION = date(2026, 12, 18)
+FILL = date(2026, 12, 21)
+DECEMBER_BATCH = 'qt-paper-20261218-1'
+
+
+def dividend_scene(
+    scene: Scene, *, confirmed: bool = False, evaluation: date = EVALUATION
+) -> None:
+    """Give SPY a synthetic one percent dividend step on the evaluation day."""
+    state = scene.ib
+    hours = state.hours[SPY]
+    state.hours[SPY] = dataclasses.replace(
+        hours,
+        liquid_hours='20261221:0930-20261221:1600',
+        trading_hours='20261221:0400-20261221:2000',
+    )
+    scene.change_ib(state)
+    closes = rising(evaluation)
+    adjusted = {
+        day: close if day == evaluation else close * Decimal('0.99')
+        for day, close in closes.items()
+    }
+    scene.set_closes(closes, adjusted=adjusted)
+    if confirmed:
+        path = scene.sim / YAHOO
+        answer = json.loads(path.read_text())
+        answer['SPY']['dividend_days'] = [evaluation.isoformat()]
+        path.write_text(json.dumps(answer))
+
+
+@pytest.fixture
+def delayed(scene: Scene, capsys: pytest.CaptureFixture[str]) -> Scene:
+    """Stop twice while the event is missing, each tick reading the attempts file."""
+    dividend_scene(scene)
+    for clock in ('16:12', '16:42'):
+        scene.set_clock(eastern(EVALUATION, clock))
+        ran = tick(scene, capsys)
+        assert ran.status == 1, ran.output
+        assert 'a data check failed' in ran.output
+    return scene
+
+
+def test_late_dividend_waits_for_monday_then_sends_once(delayed: Scene):
+    """A restart over the weekend cannot use the last attempt early or twice."""
+    dividend_scene(delayed, confirmed=True)
+    for day, clock in ((EVALUATION, '17:12'), (FILL, '07:59')):
+        delayed.set_clock(eastern(day, clock))
+        assert delayed.run('scheduled').output == ''
+    assert attempts(delayed)['run']['count'] == 2
+    delayed.set_clock(eastern(FILL, '08:00'))
+    ran = delayed.run('scheduled')
+    assert ran.status == 0, ran.output
+    assert 'attempt 3 of 3' in ran.output
+    assert f'approved {DECEMBER_BATCH} by the schedule' in ran.output
+    delayed.set_clock(eastern(FILL, '08:35'))
+    assert delayed.run('scheduled').output == ''
+    assert len(sent_orders(delayed.sim)) == 1
+    delayed.check_rules(settled=False)
+
+
+@pytest.mark.parametrize(
+    'answer', ['missing', 'unavailable', 'incomplete', 'both_disappear', 'price']
+)
+def test_a_deferred_tick_needs_positive_confirmation_and_clean_checks(
+    delayed: Scene, capsys: pytest.CaptureFixture[str], answer: str
+):
+    """A warning or the disappearance of both signals cannot establish recovery."""
+    path = delayed.sim / YAHOO
+    if answer == 'both_disappear':
+        delayed.set_closes(rising(EVALUATION))
+    elif answer == 'unavailable':
+        path.unlink()
+    elif answer in {'price', 'incomplete'}:
+        dividend_scene(delayed, confirmed=True)
+        data = json.loads(path.read_text())
+        closes = data['SPY']['closes']
+        if answer == 'price':
+            closes[str(EVALUATION)] = '1'
+        else:
+            del closes[str(EVALUATION)]
+        path.write_text(json.dumps(data))
+
+    delayed.set_clock(eastern(FILL, '08:15'))
+    ran = tick(delayed, capsys)
+    assert ran.status == 1, ran.output
+    assert 'No attempts remain' in ran.output
+    assert attempts(delayed)['run']['count'] == 3
+    dividend_scene(delayed, confirmed=True)
+    delayed.set_clock(eastern(FILL, '09:00'))
+    assert tick(delayed, capsys).output == ''
+    assert sent_orders(delayed.sim) == []
+    ledger = delayed.ledger()
+    try:
+        assert ledger.batches_on(ACCOUNT, EVALUATION) == []
+        assert ledger.confirmations(ACCOUNT) == []
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize('failure_time', ['16:12', '16:42'])
+def test_a_report_write_error_cannot_erase_a_missing_dividend(
+    scene: Scene, capsys: pytest.CaptureFixture[str], failure_time: str
+):
+    """A report already on disk makes exclusive creation fail on either check."""
+    dividend_scene(scene)
+    stamp = eastern(EVALUATION, failure_time).astimezone(UTC)
+    report = scene.folder / 'state/reports' / f'run-{stamp:%Y%m%dT%H%M%SZ}.md'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text('existing report')
+    for clock in ('16:12', '16:42'):
+        scene.set_clock(eastern(EVALUATION, clock))
+        ran = tick(scene, capsys)
+        assert ran.status == 1
+        if clock == failure_time:
+            assert 'FileExistsError' in ran.output
+            assert 'Earliest retry' in ran.output
+    assert report.read_text() == 'existing report'
+    dividend_scene(scene, confirmed=True)
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    assert scene.run('scheduled').output == ''
+    assert attempts(scene)['run']['count'] == 2
+    assert sent_orders(scene.sim) == []
+    scene.set_clock(eastern(FILL, '08:00'))
+    assert 'attempt 3 of 3' in scene.run('scheduled').output
+    assert len(sent_orders(scene.sim)) == 1
+
+
+@pytest.mark.parametrize('failure', ['write', 'exit'])
+def test_restart_without_the_second_result_waits_for_the_last_window(
+    scene: Scene,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+):
+    """Lose the ending after both checks fail, then restart with a usable event."""
+    dividend_scene(scene)
+    scene.set_clock(eastern(EVALUATION, '16:12'))
+    assert tick(scene, capsys).status == 1
+    scene.set_clock(eastern(EVALUATION, '16:42'))
+    write = scheduled.write_attempts
+    started = False
+
+    def lose_ending(*arguments: Any) -> None:
+        nonlocal started
+        if started:
+            if failure == 'exit':
+                raise SystemExit(CRASH_STATUS)
+            raise PermissionError(13, 'Permission denied')
+        write(*arguments)
+        started = True
+
+    monkeypatch.setattr(scheduled, 'write_attempts', lose_ending)
+    if failure == 'exit':
+        with pytest.raises(SystemExit):
+            tick(scene, capsys)
+    else:
+        ran = tick(scene, capsys)
+        assert ran.status == 1
+        assert 'a data check failed' in ran.output
+        assert 'the attempts file was not updated' in ran.output
+    assert attempts(scene)['run']['count'] == 2
+    dividend_scene(scene, confirmed=True)
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    early = scene.run('scheduled')
+    assert early.output == ''
+    assert sent_orders(scene.sim) == []
+    pending = attempts(scene)['run']['pending']
+    assert isinstance(pending, dict)
+    assert pending['deferred'] is None
+    scene.set_clock(eastern(FILL, '08:00'))
+    ran = scene.run('scheduled')
+    assert ran.status == 0, ran.output
+    assert 'attempt 3 of 3' in ran.output
+    assert len(sent_orders(scene.sim)) == 1
+
+
+def test_second_attempt_crash_after_handoff_cannot_send_again(
+    scene: Scene, capsys: pytest.CaptureFixture[str]
+):
+    """A real process exits after the broker receives the order on attempt two."""
+    dividend_scene(scene)
+    scene.set_clock(eastern(EVALUATION, '16:12'))
+    assert tick(scene, capsys).status == 1
+    dividend_scene(scene, confirmed=True)
+    scene.set_clock(eastern(EVALUATION, '16:42'))
+    scene.control(answer='crash_after_sending')
+    assert scene.run('scheduled').status == CRASH_STATUS
+    scene.control()
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    assert scene.run('scheduled').output == ''
+    scene.set_clock(eastern(FILL, '08:00'))
+    assert 'attempt 3 of 3' in scene.run('scheduled').output
+    assert len(sent_orders(scene.sim)) == 1
+
+
+@pytest.mark.parametrize('second', ['QQQ', 'both'])
+def test_multiple_missing_contracts_keep_the_gap_and_require_both_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], second: str
+):
+    """Neither a change of contract nor two repeated events qualify."""
+    scene = Scene(tmp_path, second_instrument=True)
+    dividend_scene(scene)
+    path = scene.sim / YAHOO
+    data = json.loads(path.read_text())
+    first = 'both' if second == 'both' else 'SPY'
+    for clock, missing in (('16:12', first), ('16:42', second)):
+        for symbol, answer in data.items():
+            answer['dividend_days'] = (
+                [] if missing in {symbol, 'both'} else [str(EVALUATION)]
+            )
+        path.write_text(json.dumps(data))
+        scene.set_clock(eastern(EVALUATION, clock))
+        assert tick(scene, capsys).status == 1
+    pending = attempts(scene)['run']['pending']
+    assert isinstance(pending, dict)
+    assert pending['contracts'] == sorted(scene.instruments)
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    scene.set_closes(rising(EVALUATION))
+    ran = tick(scene, capsys)
+    assert 'attempt 3 of 3' in ran.output
+    assert 'No attempts remain' in ran.output
+    assert sent_orders(scene.sim) == []
+
+
+def test_mixed_failure_on_the_second_attempt_keeps_the_normal_gap(
+    scene: Scene, capsys: pytest.CaptureFixture[str]
+):
+    """A price discrepancy alongside the dividend disqualifies the second stop."""
+    dividend_scene(scene)
+    scene.set_clock(eastern(EVALUATION, '16:12'))
+    assert tick(scene, capsys).status == 1
+    path = scene.sim / YAHOO
+    data = json.loads(path.read_text())
+    data['SPY']['closes'][str(EVALUATION)] = '1'
+    path.write_text(json.dumps(data))
+    scene.set_clock(eastern(EVALUATION, '16:42'))
+    assert tick(scene, capsys).status == 1
+
+    pending = attempts(scene)['run']['pending']
+    assert isinstance(pending, dict)
+    assert pending['deferred'] is False
+
+    dividend_scene(scene, confirmed=True)
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    assert 'attempt 3 of 3' in tick(scene, capsys).output
+    assert len(sent_orders(scene.sim)) == 1
+
+
+def test_late_second_attempt_and_report_use_the_later_of_both_limits(
+    scene: Scene, capsys: pytest.CaptureFixture[str]
+):
+    """A sleeping machine first wakes for the retry at 07:50 Eastern."""
+    dividend_scene(scene)
+    scene.set_clock(eastern(EVALUATION, '16:12'))
+    assert tick(scene, capsys).status == 1
+    scene.set_clock(eastern(FILL, '07:50'))
+    assert tick(scene, capsys).status == 1
+    reports = sorted((scene.folder / 'state/reports').glob('run-*.md'))
+    assert '2026-12-18 16:42:00 EST' in reports[0].read_text()
+    assert '2026-12-21 08:20:00 EST' in reports[1].read_text()
+    assert ACCOUNT not in reports[1].read_text()
+    scene.set_clock(eastern(FILL, '08:19:59'))
+    assert tick(scene, capsys).output == ''
+    scene.set_clock(eastern(FILL, '08:20'))
+    assert 'attempt 3 of 3' in tick(scene, capsys).output
+
+
+def test_sleep_past_the_margin_expires_the_retry(
+    delayed: Scene, capsys: pytest.CaptureFixture[str]
+):
+    """A late wake neither consumes the last run nor displaces settlement."""
+    dividend_scene(delayed, confirmed=True)
+    for clock in ('09:27:30', '09:28', '09:30'):
+        delayed.set_clock(eastern(FILL, clock))
+        assert tick(delayed, capsys).output == ''
+    delayed.set_clock(eastern(FILL, '09:41'))
+    assert 'settle for 2026-12-21' in tick(delayed, capsys).output
+    assert attempts(delayed)['run']['count'] == 2
+    assert sent_orders(delayed.sim) == []
+
+
+@pytest.mark.parametrize('crash', [False, True])
+def test_an_intervening_batch_cannot_be_replaced(
+    delayed: Scene, capsys: pytest.CaptureFixture[str], *, crash: bool
+):
+    """Reconcile a planned order or respect a stopped batch left by an interactive run."""
+    dividend_scene(delayed, confirmed=True)
+    if crash:
+        delayed.control(answer='crash_before_sending')
+        assert delayed.approve(DECEMBER_BATCH).status == CRASH_STATUS
+    else:
+        delayed.control(start_fails=True)
+        assert delayed.approve(DECEMBER_BATCH).status == 1
+        assert batch_state(delayed, DECEMBER_BATCH) is BatchState.STOPPED
+    delayed.control()
+    delayed.set_clock(eastern(FILL, '08:00'))
+    ran = tick(delayed, capsys)
+    assert ran.status == 1
+    assert ('submit_unknown' if crash else 'a batch already exists') in ran.output
+    assert sent_orders(delayed.sim) == []
+
+
+def test_concurrent_last_ticks_and_crash_after_handoff(delayed: Scene):
+    """Only one process hands over an order and the crash consumes attempt three."""
+    dividend_scene(delayed, confirmed=True)
+    delayed.control(answer='crash_after_sending')
+    delayed.set_clock(eastern(FILL, '08:00'))
+    processes = [delayed.start('scheduled') for _ in range(2)]
+    for process in processes:
+        process.communicate(timeout=120)
+    assert sorted(process.returncode for process in processes) == [0, CRASH_STATUS]
+    assert attempts(delayed)['run']['count'] == 3
+    delayed.control()
+    delayed.set_clock(eastern(FILL, '08:31'))
+    assert delayed.run('scheduled').output == ''
+    assert len(sent_orders(delayed.sim)) == 1
+
+
+@pytest.mark.parametrize(
+    ('evaluation', 'first', 'fill'),
+    [
+        (date(2026, 10, 30), '16:12', date(2026, 11, 2)),
+        (date(2026, 12, 24), '13:12', date(2026, 12, 28)),
+    ],
+)
+def test_exchange_open_controls_the_retry_across_dst_and_christmas(
+    scene: Scene,
+    capsys: pytest.CaptureFixture[str],
+    evaluation: date,
+    first: str,
+    fill: date,
+):
+    """Use the next exchange open after the clock change or early close and holiday."""
+    dividend_scene(scene, evaluation=evaluation)
+    start = eastern(evaluation, first)
+    for minute in (0, 30):
+        scene.set_clock(start + timedelta(minutes=minute))
+        ran = tick(scene, capsys)
+        assert ran.status == 1, ran.output
+    assert f'{fill} 08:00:00 EST' in ran.output
+    for moment in (start + timedelta(days=1), eastern(fill, '07:59:59')):
+        scene.set_clock(moment)
+        assert tick(scene, capsys).output == ''
+    scene.set_clock(eastern(fill, '08:00'))
+    assert 'attempt 3 of 3' in tick(scene, capsys).output
+
+
+@pytest.mark.parametrize('count', [2, 3])
+def test_old_attempts_keep_their_budget(
+    scene: Scene, capsys: pytest.CaptureFixture[str], count: int
+):
+    """An old record has no evidence of a dividend failure, even on December 18."""
+    locks = scene.folder / 'state/locks'
+    locks.mkdir(parents=True)
+    path = scheduled.attempts_path(locks, ACCOUNT)
+    old: dict[str, object] = {
+        'day': str(EVALUATION),
+        'count': count,
+        'last': eastern(EVALUATION, '16:42').isoformat(),
+        'done': False,
+    }
+    path.write_text(json.dumps({'run': old}))
+    dividend_scene(scene)
+    scene.set_clock(eastern(EVALUATION, '17:12'))
+    ran = tick(scene, capsys)
+    if count == scheduled.MAX_ATTEMPTS:
+        assert ran.output == ''
+    else:
+        assert 'attempt 3 of 3' in ran.output
+    scene.set_clock(eastern(FILL, '08:00'))
+    assert tick(scene, capsys).output == ''
+    assert attempts(scene)['run']['count'] == 3
+    assert sent_orders(scene.sim) == []
+
+
+def test_pending_retry_cannot_move_to_another_fill_or_evaluation(
+    delayed: Scene, capsys: pytest.CaptureFixture[str]
+):
+    """A changed fill suppresses the retry. A new evaluation has its own budget."""
+    records = attempts(delayed)
+    pending = records['run']['pending']
+    assert isinstance(pending, dict)
+    pending['fill'] = '2026-12-22'
+    path = scheduled.attempts_path(delayed.folder / 'state/locks', ACCOUNT)
+    path.write_text(json.dumps(records))
+    delayed.set_clock(eastern(FILL, '08:00'))
+    assert tick(delayed, capsys).output == ''
+    assert attempts(delayed) == records
+
+    next_evaluation = date(2026, 12, 24)
+    delayed.set_clock(eastern(next_evaluation, '13:12'))
+    dividend_scene(delayed, evaluation=next_evaluation)
+    ran = tick(delayed, capsys)
+    assert 'run for 2026-12-24, attempt 1 of 3' in ran.output
+    assert sent_orders(delayed.sim) == []
