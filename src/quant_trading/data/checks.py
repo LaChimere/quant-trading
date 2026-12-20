@@ -136,6 +136,9 @@ class CheckOutcome:
     adjusted_factor: float | None = None
     """What ADJUSTED_LAST's history was multiplied by since the last snapshot, if compared."""
 
+    yahoo_dividend: bool | None = None
+    """Whether Yahoo reports a dividend on the evaluation day, or None for an unusable answer."""
+
     @property
     def verdict(self) -> Verdict:
         """Return the one thing the run does next."""
@@ -584,6 +587,9 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
                 'which yfinance does not confirm',
             )
     return CheckOutcome(
+        yahoo_dividend=evaluation_day in usable.dividend_days
+        if usable is not None
+        else None,
         failures=tuple(found.failures),
         warnings=tuple(found.warnings),
         dividend_steps=tuple(steps),

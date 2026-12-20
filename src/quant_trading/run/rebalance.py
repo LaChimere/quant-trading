@@ -23,6 +23,7 @@ from quant_trading.data.checks import (
     CheckOutcome,
     Download,
     Evidence,
+    Rule,
     Verdict,
     check_download,
 )
@@ -81,6 +82,7 @@ lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
+lazy from quant_trading.run.scheduled import Attempts
 lazy from quant_trading.run.settle import IbRecords, Settled
 lazy from quant_trading.strategy.signals import MovingAverageSignal
 lazy from quant_trading.submit.port import Submitter
@@ -120,6 +122,8 @@ class Ending:
 
     status: int
     line: str
+    missing_dividends: frozenset[int] = frozenset()
+    check_report: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,13 +135,12 @@ class Context:
     ledger: Ledger
     lock: RunLock
     console: Console
-    unattended: bool = False
-    """A scheduled paper run: it approves its own batch and asks nothing.
+    attempt: Attempts | None = None
 
-    A question of the data checks stops it for the owner, unanswered and
-    unrecorded. A batch the owner rejected for the evaluation day stops it
-    too: the schedule does not approve another in its place.
-    """
+    @property
+    def unattended(self) -> bool:
+        """Only the scheduled command supplies an attempt."""
+        return self.attempt is not None
 
     @property
     def account(self) -> str:
@@ -261,7 +264,14 @@ def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Endi
             f'settled: the cutoff of {eastern(window.cutoff)} for the evaluation '
             f'day {day} has passed, so no batch is prepared',
         )
+    if context.attempt and context.attempt.day != day:
+        return Ending(1, 'stopped: the scheduled evaluation day changed')
     batches = context.ledger.batches_on(context.account, day)
+    if context.attempt and context.attempt.pending:
+        if context.attempt.pending.deferred and batches:
+            return Ending(1, f'stopped: a batch already exists for {day}')
+        if not context.attempt.allows(window, context.now(), config.timing.send_margin):
+            return Ending(1, 'stopped: outside the dividend retry window')
     sent = [batch.batch_id for batch in batches if batch.state in _SENT_STATES]
     if sent:
         return Ending(
@@ -346,21 +356,89 @@ def _confirm(context: Context, downloads: list[_Downloaded]) -> list[str]:
     return confirmed
 
 
+def _missing_dividends(checks: dict[int, CheckOutcome], day: date) -> frozenset[int]:
+    """Identify only IB steps missing from a complete Yahoo answer on this day."""
+    missing: set[int] = set()
+    for contract, check in checks.items():
+        if check.yahoo_dividend is None:
+            return frozenset()
+        if check.verdict is Verdict.PROCEED:
+            continue
+        if (
+            check.yahoo_dividend
+            or not any(step.day == day for step in check.dividend_steps)
+            or len(check.failures) != 1
+            or len(check.needs_owner) != 1
+        ):
+            return frozenset()
+        failure, question = check.failures[0], check.needs_owner[0]
+        if (
+            failure.rule is not Rule.YFINANCE
+            or failure.series is not None
+            or failure.day != day
+            or question.rule is not Rule.DIVIDEND_STEP
+            or question.day != day
+        ):
+            return frozenset()
+        missing.add(contract)
+    return frozenset(missing)
+
+
+def _dividends_confirmed(
+    checks: dict[int, CheckOutcome], day: date, pending: frozenset[int]
+) -> bool:
+    """Require both the IB step and Yahoo event for every pending contract."""
+    if any(check.yahoo_dividend is None for check in checks.values()):
+        return False
+    return pending.issubset(
+        contract
+        for contract, check in checks.items()
+        if check.yahoo_dividend
+        and any(step.day == day for step in check.dividend_steps)
+    )
+
+
 def _check_and_store(
     context: Context, evaluation_day: date
-) -> tuple[list[_Downloaded], list[SnapshotUse], list[str]]:
+) -> tuple[list[_Downloaded], list[SnapshotUse], list[str]] | Ending:
     """Step b: download, check, ask, and only then store the snapshots."""
     config = context.config
     downloads = [
         _download_one(context, instrument.contract_id, evaluation_day)
         for instrument in config.instruments
     ]
-    if any(item.outcome.verdict is Verdict.STOP for item in downloads):
+    checks = {item.contract_id: item.outcome for item in downloads}
+    pending = context.attempt.pending if context.attempt else None
+    unconfirmed = pending is not None and not _dividends_confirmed(
+        checks, evaluation_day, pending.contracts
+    )
+    if unconfirmed or any(check.verdict is Verdict.STOP for check in checks.values()):
         path = config.paths.reports / f'run-{context.now().strftime(_STAMP)}.md'
-        checks = {item.contract_id: item.outcome for item in downloads}
-        write_report(path, run_report(evaluation_day, checks))
-        message = f'a data check failed; the findings are in {path}'
-        raise RunStopError(message)
+        report = run_report(evaluation_day, checks)
+        if unconfirmed:
+            report += '\nThe two sources still do not confirm the pending dividend.\n'
+        missing = frozenset[int]()
+        if context.unattended and not context.ledger.batches_on(
+            context.account, evaluation_day
+        ):
+            missing = _missing_dividends(checks, evaluation_day)
+        try:
+            write_report(path, report)
+        except OSError as error:
+            if not missing:
+                raise
+            return Ending(
+                1,
+                'stopped: a data check failed; the report could not be written '
+                f'({type(error).__name__})',
+                missing,
+            )
+        return Ending(
+            1,
+            f'stopped: a data check failed; the findings are in {path}',
+            missing,
+            path,
+        )
     confirmed = _confirm(context, downloads)
     used = [
         SnapshotUse(
@@ -549,11 +627,14 @@ def _terms(config: Config) -> OrderTerms:
 
 def _prepare(
     context: Context, window: RebalanceWindow, manual: dict[int, int] | None
-) -> _Prepared:
+) -> _Prepared | Ending:
     """Run steps b to d: store the batch as prepared and write its report."""
     config, ledger = context.config, context.ledger
     day = window.evaluation.day
-    downloads, used, confirmed = _check_and_store(context, day)
+    checked = _check_and_store(context, day)
+    if isinstance(checked, Ending):
+        return checked
+    downloads, used, confirmed = checked
     by_contract = {item.contract_id: item for item in downloads}
     prices = {
         contract_id: _last_close(item.download.trades)
@@ -882,6 +963,8 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     if isinstance(window, Ending):
         return window
     prepared = _prepare(context, window, manual)
+    if isinstance(prepared, Ending):
+        return prepared
     if ledger.batch(prepared.batch_id).state is BatchState.NO_ORDERS:
         return Ending(
             0,

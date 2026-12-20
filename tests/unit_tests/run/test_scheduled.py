@@ -1,6 +1,7 @@
 """When a timer starts `settle` and `run` without the owner (design section 4.7)."""
 
 import dataclasses
+import json
 import plistlib
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -188,6 +189,44 @@ def test_an_attempts_file_that_cannot_be_read_is_refused(tmp_path: Path, text: s
     """A broken or loosely typed file stops the tick instead of being guessed at."""
     path = tmp_path / 'attempts.json'
     path.write_text(text, encoding='utf-8')
+    with pytest.raises(AttemptsFileError, match='cannot be read'):
+        read_attempts(path)
+
+
+@pytest.mark.parametrize(
+    ('job', 'count', 'change'),
+    [
+        ('settle', 2, {}),
+        ('run', 1, {}),
+        ('run', 2, {'deferred': 1}),
+        ('run', 1, {'deferred': None}),
+        ('run', 3, {'deferred': None}),
+        ('run', 2, {'deferred': None, 'contracts': [123, 456]}),
+        ('run', 2, {'fill': '2026-12-11'}),
+        ('run', 2, {'contracts': []}),
+        ('run', 2, {'contracts': [True]}),
+        ('run', 2, {'extra': True}),
+    ],
+)
+def test_invalid_dividend_state_cannot_fall_back_to_an_ordinary_retry(
+    tmp_path: Path, job: str, count: int, change: dict[str, object]
+):
+    """An invalid extension is a broken file, even with four valid base fields."""
+    path = tmp_path / 'attempts.json'
+    pending: dict[str, object] = {
+        'fill': str(MONDAY),
+        'deferred': True,
+        'contracts': [123],
+    }
+    pending.update(change)
+    entry: dict[str, object] = {
+        'day': str(FRIDAY),
+        'last': at(FRIDAY, '16:42').isoformat(),
+        'count': count,
+        'done': False,
+        'pending': pending,
+    }
+    path.write_text(json.dumps({job: entry}))
     with pytest.raises(AttemptsFileError, match='cannot be read'):
         read_attempts(path)
 

@@ -13,15 +13,15 @@ import os
 import plistlib
 import re
 import tempfile
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 lazy from collections.abc import Sequence
 
 from quant_trading.run.schedule import rebalance_window
-lazy from quant_trading.run.schedule import Frequency, Session
+lazy from quant_trading.run.schedule import Frequency, RebalanceWindow, Session
 
 SETTLE_AFTER_OPEN = timedelta(minutes=11)
 """`settle` reads the opening auction's fills this long after the open, on the fill day."""
@@ -29,6 +29,7 @@ RUN_AFTER_CLOSE = timedelta(minutes=12)
 """`run` starts this long after the evaluation day's close, once its bar is final."""
 MAX_ATTEMPTS = 3
 """How often one job is started for one day before the tick gives it up."""
+DIVIDEND_LEAD = timedelta(minutes=90)
 RETRY_GAP = timedelta(minutes=30)
 """How long the tick waits after an attempt ended with a status other than 0."""
 TICK_SECONDS = 300
@@ -52,6 +53,18 @@ class Due:
     job: Job
     day: date
     """The session for `settle`; the evaluation day for `run`."""
+    window: RebalanceWindow | None = field(default=None, compare=False)
+    """A run uses this tick's calendar for both eligibility and reporting."""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingDividend:
+    """The contracts whose evaluation-day event still needs a usable Yahoo answer."""
+
+    fill: date
+    contracts: frozenset[int]
+    deferred: bool | None
+    """None while the second attempt's outcome is unknown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +77,49 @@ class Attempts:
     """When the last attempt started, or ended once it has."""
     done: bool
     """The last attempt ended with status 0."""
+    pending: PendingDividend | None = None
+
+    def start_record(self) -> Attempts:
+        """Guard the last retry until the second result replaces this record."""
+        if (
+            self.count == MAX_ATTEMPTS - 1
+            and self.pending
+            and len(self.pending.contracts) == 1
+        ):
+            return replace(self, pending=replace(self.pending, deferred=None))
+        return self
+
+    def failed_dividend_check(
+        self, window: RebalanceWindow, missing: frozenset[int]
+    ) -> Attempts:
+        """Defer only a repeat of the first failure. Keep every event to recheck."""
+        deferred = (
+            self.count == MAX_ATTEMPTS - 1
+            and self.pending is not None
+            and len(missing) == 1
+            and self.pending.contracts == missing
+        )
+        if self.pending:
+            missing |= self.pending.contracts
+        pending = PendingDividend(window.fill.day, missing, deferred=deferred)
+        return replace(self, pending=pending)
+
+    def retry_at(self, window: RebalanceWindow) -> datetime:
+        """Return the earliest next tick, including the gap from the end."""
+        earliest = self.last.astimezone(UTC) + RETRY_GAP
+        if self.pending and self.pending.deferred is not False:
+            return max(earliest, window.fill.opens - DIVIDEND_LEAD)
+        return earliest
+
+    def allows(self, window: RebalanceWindow, now: datetime, margin: timedelta) -> bool:
+        """Keep the retry in the original rebalance even after sleep or a calendar change."""
+        if self.pending is None:
+            return True
+        if self.day != window.evaluation.day or self.pending.fill != window.fill.day:
+            return False
+        if self.pending.deferred is not False:
+            return window.fill.opens - DIVIDEND_LEAD <= now < window.cutoff - margin
+        return True
 
 
 class AttemptsFileError(ValueError):
@@ -94,11 +150,17 @@ def due_job(
         now, sessions, frequency=frequency, cutoff_lead=cutoff_lead
     )
     if not window.cutoff_passed and now >= window.evaluation.closes + RUN_AFTER_CLOSE:
-        return Due(Job.RUN, window.evaluation.day)
+        return Due(Job.RUN, window.evaluation.day, window)
     return None
 
 
-def should_start(attempts: dict[Job, Attempts], due: Due, now: datetime) -> bool:
+def should_start(
+    attempts: dict[Job, Attempts],
+    due: Due,
+    now: datetime,
+    *,
+    send_margin: timedelta = timedelta(0),
+) -> bool:
     """Say whether a tick starts the job that is due.
 
     A job is started once a day, and again `RETRY_GAP` after a failure
@@ -115,13 +177,21 @@ def should_start(attempts: dict[Job, Attempts], due: Due, now: datetime) -> bool
         return True
     if previous.done or previous.count >= MAX_ATTEMPTS:
         return False
-    return now - previous.last >= RETRY_GAP
+    if previous.pending and (
+        due.window is None or not previous.allows(due.window, now, send_margin)
+    ):
+        return False
+    return now.astimezone(UTC) - previous.last.astimezone(UTC) >= RETRY_GAP
 
 
 def next_attempt(previous: Attempts | None, due: Due, now: datetime) -> Attempts:
     """Return the record of the attempt that starts now, before its ending is known."""
-    count = 1 if previous is None or previous.day != due.day else previous.count + 1
-    return Attempts(due.day, count, now, done=False)
+    if previous is None or previous.day != due.day:
+        return Attempts(due.day, 1, now, done=False)
+    pending = previous.pending
+    if pending and pending.deferred is None:
+        pending = replace(pending, deferred=True)
+    return Attempts(due.day, previous.count + 1, now, done=False, pending=pending)
 
 
 def attempts_path(locks: Path, account: str) -> Path:
@@ -152,7 +222,8 @@ def read_attempts(path: Path) -> dict[Job, Attempts]:
         raise AttemptsFileError(message) from error
     try:
         return {
-            Job(job): _entry(entry) for job, entry in _object(json.loads(text)).items()
+            Job(job): _entry(Job(job), entry)
+            for job, entry in _object(json.loads(text)).items()
         }
     except (ValueError, TypeError, KeyError) as error:
         message = (
@@ -170,10 +241,10 @@ def _object(raw: object) -> dict[str, object]:
     return cast('dict[str, object]', raw)
 
 
-def _entry(raw: object) -> Attempts:
+def _entry(job: Job, raw: object) -> Attempts:
     """Read one job's record, refusing any field of the wrong type or range."""
     entry = _object(raw)
-    if set(entry) != {'day', 'count', 'last', 'done'}:
+    if set(entry) - {'pending'} != {'day', 'count', 'last', 'done'}:
         message = 'a record without exactly day, count, last and done'
         raise TypeError(message)
     day, count, last, done = entry['day'], entry['count'], entry['last'], entry['done']
@@ -190,21 +261,75 @@ def _entry(raw: object) -> Attempts:
     if moment.utcoffset() is None:
         message = 'a time without a time zone'
         raise ValueError(message)
-    return Attempts(date.fromisoformat(day), count, moment, done=done)
+    attempt = Attempts(date.fromisoformat(day), count, moment, done=done)
+    if 'pending' not in entry:
+        return attempt
+    return replace(attempt, pending=_pending(job, attempt, _object(entry['pending'])))
+
+
+def _pending(
+    job: Job, attempt: Attempts, pending: dict[str, object]
+) -> PendingDividend:
+    """Refuse a malformed retry instead of treating it as an ordinary run."""
+    if (
+        job is not Job.RUN
+        or attempt.done
+        or set(pending) != {'fill', 'contracts', 'deferred'}
+    ):
+        message = 'invalid pending dividend record'
+        raise ValueError(message)
+    fill, contracts, deferred = (
+        pending['fill'],
+        pending['contracts'],
+        pending['deferred'],
+    )
+    if not isinstance(fill, str) or date.fromisoformat(fill) <= attempt.day:
+        message = 'the fill must follow the evaluation day'
+        raise ValueError(message)
+    if deferred is not None and type(deferred) is not bool:
+        message = 'deferred must be true, false or null'
+        raise TypeError(message)
+    if deferred and attempt.count < MAX_ATTEMPTS - 1:
+        message = 'only the last retry can be deferred'
+        raise ValueError(message)
+    if (
+        not isinstance(contracts, list)
+        or not contracts
+        or any(
+            type(item) is not int or item <= 0
+            for item in cast('list[object]', contracts)
+        )
+    ):
+        message = 'expected positive contract ids'
+        raise ValueError(message)
+    ids = frozenset(cast('list[int]', contracts))
+    if deferred is None and (attempt.count != MAX_ATTEMPTS - 1 or len(ids) != 1):
+        message = 'only a second attempt for one missing event can be unresolved'
+        raise ValueError(message)
+    return PendingDividend(date.fromisoformat(fill), ids, deferred=deferred)
+
+
+def _record(entry: Attempts) -> dict[str, object]:
+    """Keep the four original fields for jobs without a pending dividend."""
+    record: dict[str, object] = {
+        'day': entry.day.isoformat(),
+        'count': entry.count,
+        'last': entry.last.isoformat(),
+        'done': entry.done,
+    }
+    if entry.pending:
+        record['pending'] = {
+            'fill': entry.pending.fill.isoformat(),
+            'contracts': sorted(entry.pending.contracts),
+            'deferred': entry.pending.deferred,
+        }
+    return record
 
 
 def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
     """Replace the attempts file in one step, so a crash leaves the old or the new."""
     text = json.dumps(
-        {
-            job.value: {
-                'day': entry.day.isoformat(),
-                'count': entry.count,
-                'last': entry.last.isoformat(),
-                'done': entry.done,
-            }
-            for job, entry in sorted(attempts.items())
-        },
+        {job.value: _record(entry) for job, entry in sorted(attempts.items())},
         indent=2,
     )
     descriptor, name = tempfile.mkstemp(
