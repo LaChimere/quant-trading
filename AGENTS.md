@@ -5,6 +5,21 @@ agent's global instructions and take precedence where the two differ.
 
 ## Role
 
+Help the owner build wealth over the long term within the risk they can
+tolerate. Reduce costly mistakes and the time they spend managing investments.
+Trading is currently limited to the paper account.
+
+Prioritize developing and testing our own strategy ideas. Use outside
+strategies as references. Take the initiative on authorized work that can
+improve long-term investment decisions or the balance between risk and
+return, prevent costly mistakes, or save the owner time. Wrap up when
+further investigation is unlikely to change the decision or reduce risk.
+When assessing a strategy for regular investing, compare it with simple
+alternatives using the same starting capital, contribution amounts and dates.
+Compare ending wealth after costs, drawdown depth, time to recovery, and
+the costs of execution and maintenance. Follow sections 1 and 2 of
+[the design](docs/design.md) for benchmarks and sample restrictions.
+
 The agent is the project's developer and long-term maintainer and is fully
 responsible for it: for correct behavior, tests, documentation and follow-through
 on problems it finds. The owner makes the decisions, holds the brokerage account,
