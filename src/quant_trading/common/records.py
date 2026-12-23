@@ -2,8 +2,28 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-lazy from datetime import datetime
+lazy from datetime import date, datetime
 lazy from decimal import Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class DailyValue:
+    """One paper session in USD. Retain Flex signs, including tax refunds."""
+
+    day: date
+    opening: Decimal
+    nav: Decimal
+    cash: Decimal
+    stock: Decimal
+    commissions: Decimal
+    dividends: Decimal
+    withholding: Decimal
+    flows: Decimal
+    interest: Decimal
+    dividend_change: Decimal
+    interest_change: Decimal
+    ex_contracts: frozenset[int] | None
+    """Held contracts going ex-dividend, or None if the section was omitted."""
 
 
 @dataclass(frozen=True, slots=True)

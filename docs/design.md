@@ -17,8 +17,9 @@
 
 | Item | Scope |
 |---|---|
-| What | A personal system that computes signals and target positions for US ETFs, turns them into orders and places them at Interactive Brokers (IBKR). Pre-tax |
+| What | A personal system that computes signals and target positions for US ETFs, turns them into orders and places them at Interactive Brokers (IBKR). All earlier research results are pre-tax |
 | Instruments | US ETFs, not leveraged or inverse. Options come after the MVP, standalone or on top of ETF holdings; the first option phase is covered calls, cash-secured puts, protective puts and collars |
+| Research | US ETFs, individual US stocks, futures and options on US markets. Exclude crypto and non-US markets. Expanding implementation beyond ETFs needs a separate decision |
 | Frequency | Daily, weekly or monthly, chosen per strategy. No intraday or high-frequency trading |
 | Objectives | Excess return, risk-adjusted return and drawdown control, compared side by side; none chosen in advance |
 | Benchmarks | SPY and QQQ buy-and-hold with dividends reinvested, two separate lines for every strategy |
@@ -28,10 +29,10 @@
 
 ## 2. Constraints
 
-- **Out-of-sample lock.** Research reads only data dated 2020-12-31 or earlier (owner, 2026-11-29; dates in `research/prototypes/periods.json`). Raw data is downloaded in full. The lock covers research and strategy selection, not the operating pipeline (O5):
-  - Research code reads prices only through one loader that cuts the data off at the lock date, with a test of the cutoff. Reading later rows needs the owner's approval and an explicit loader argument. The loader is built before strategy research; the MVP does not use it.
-  - The operating pipeline reads current prices without asking, because it does not choose or tune strategies.
-  - Paper and live results are not evidence for choosing or tuning a strategy, and batch reports show no performance statistics over the locked period.
+- **Out-of-sample lock (O5).** Set each candidate's rules and acceptance test using data through 2020-12-31. Register them before opening the holdout. Only a candidate that passes the initial screen gets one test on data from 2021 onward. Record the result and never use that sample to revise or rerank candidates. The research loader enforces the cutoff by default. Its explicit holdout override requires owner approval.
+- **Screening data.** Initial screens may use unofficial free data such as Yahoo. Record coverage gaps, survivorship bias and any revisions, split or dividend adjustments that could affect the result. Operating data still follow D8 and section 4.6.
+- **Operating results.** The operating pipeline reads current data. Paper results can pass or fail a preregistered strategy against section 7.1. Never use paper or live results to select or tune strategies. Batch approval reports omit performance statistics.
+- **Tax.** Keep signed dividends and withholding, including refunds, to check whether expected refunds arrived. Earlier results exclude tax.
 - **Keep research light.** No heavy installs and no data purchases without the owner's agreement.
 - **Accounts and keys.** The owner registers all accounts. Keys reach the code only through environment variables or a git-ignored `.env`. Before an experiment that needs an account, key or paid trial, list what it needs and what it costs. The assistant does not log in to the brokerage and does nothing on the live account; the owner runs anything that touches it. On the paper account, once the owner has logged in, the assistant runs the tests of section 9 itself, order stages included (owner, 2026-12-12).
 - **Schwab.** No automated access to Schwab websites (owner's rule). Schwab's developer portal terms also forbid it.
@@ -124,7 +125,7 @@
   7. **Cancel requests.** The first request's time is kept, an order that is final or was not sent takes none, and a request cannot be withdrawn.
   8. **Adjustment events.** Each has a source, a kind as free text, an evidence reference, and either an instrument with a signed share change or neither. A difference is closed by naming an adjustment event of the same account; the ledger does not check that the event explains it. Several events and the differences they close can be recorded in one transaction, all or nothing; each difference then names the first of the events.
   9. **Kill switch.** Setting and clearing are both records with a reason; the last record written for the account decides.
-  10. **The file.** One file may hold several accounts, paper and live. It is created once and opened afterwards; a missing or read-only file, another schema version, or tables, indexes or a journal mode that are not exactly the ledger's are refused, and the file is not changed. It uses SQLite's rollback journal, and a write waits five seconds for another connection before it fails with SQLite's own error and is undone, so a program that holds a read transaction open on the file can stop a run. A creation that is killed half-way leaves an empty file for the owner to delete.
+  10. **The file.** One file may hold several accounts, paper and live. It is created once and opened afterwards; a missing or read-only file, an unsupported schema version, or tables, indexes or a journal mode that are not exactly the ledger's are refused, and the file is not changed. It uses SQLite's rollback journal, and a write waits five seconds for another connection before it fails with SQLite's own error and is undone, so a program that holds a read transaction open on the file can stop a run. A creation that is killed half-way leaves an empty file for the owner to delete.
   11. **What the run adds to a batch** (designed before it is built, for section 4.7). A batch records the configuration's version and hash, and one snapshot name for each instrument and series it was computed from, in place of the single snapshot name. Its first event may carry a note.
   12. **Batch ids.** The ledger gives out the next number for an account and evaluation day, one more than the batches already stored for them, and lists those batches. A helper builds the id as `qt-<label>-<evaluation day as YYYYMMDD>-<number>`; the label is 1 to 12 lowercase letters and digits from the configuration, must not be the account id in lower case, and must be used by one account only in a ledger file: two accounts sharing a label get the same id, and the second batch is refused when it is stored. The ledger itself accepts any id, as before.
   13. **Confirmations and the Flex comparison.** Each answer the owner gives to a question of the data checks is stored with its time, rule, the question and the answer, and the series and day if the question has them. An answer is tied to the account and its time, not to a batch, because it is given before a batch exists. Every closed batch counts as owing its comparison with the Flex query until an outcome is recorded for it: compared, nothing to compare, or waived and why. The run records the second at once for a batch without fills or one settled from Flex; a waiver, such as for a paper account without Flex, is the owner's.
@@ -476,7 +477,7 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 | D5 | One batch | Recover, prepare, approve, recompute, submit, wait for acknowledgment, disconnect; a later run settles (section 4). Conditional on the paper tests; fallback is an in-session day order | 2026-12-06, rev. 12-08 | Staying connected until the fill; approve and submit as separate steps; a process running across days |
 | D6 | Control rollout | Tiers in section 6 | 2026-12-06, rev. 12-08 | none |
 | D7 | Backtest | Nautilus backtest with our target and order functions. Adjusted prices stand in for dividends. The wrapper swaps auction orders for market orders and feeds each daily bar as flat open and close points. It holds an opening-auction order until the next open point, and a closing-auction order until the next close point. Built for strategy research, not the MVP. Accepted only if it reproduces research note 10's results within a few bp a year and parameter sweeps finish within a time the owner sets. Otherwise the alternatives in O2 are reconsidered | 2026-12-07, rev. 12-08 | Self-written backtest ledger; vectorbt; bt |
-| D8 | Price data | IB for history and live signals through our ib_async script (`ADJUSTED_LAST`, `TRADES`); yfinance as an automatic cross-check only (O4) | 2026-12-07 | Tiingo; paid data; yfinance as a source |
+| D8 | Operating price data | IB for history and live signals through our ib_async script (`ADJUSTED_LAST`, `TRADES`); yfinance as an automatic cross-check only (O4) | 2026-12-07 | Tiingo; paid data; yfinance as a source |
 | D9 | Fill timing | Signals from the evaluation day's close. Next-day open (MOO/LOO) and close (MOC/LOC) both supported; each strategy picks one by backtest | 2026-12-07 | Fill at the signal day's close (deferred) |
 | D10 | Approval | On the command line, with a Markdown approval report per batch: holdings, targets, orders, blocked orders, decision | 2026-12-07 | Local web page; phone message |
 | D11 | Notifications | None in the MVP; the command line, logs and reports | 2026-12-07 | Email or push (before automatic live) |
@@ -492,7 +493,7 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 - **D2.** pysystemtrade, LEAN (`PortfolioTarget`), QuantRocket Moonshot and qlib all compute orders from targets at execution time (b). Lumibot's unified order API emulates some order types only while the program runs. StrateQueue had a position desync (#31), and its signals agreed across engines only 61% to 82% of the time (#15) (b). Moonshot and Nautilus put strategy or batch ids in IB's `orderRef`. Research note 20.
 - **D3.** Among 10,000+ star repositories that trade live at IBKR, only Nautilus and LEAN fit (research note 19). Nautilus supports MOO, MOC, LOO and LOC, writes `orderRef`, and has per-order value caps. It cannot cancel orders placed outside it ([R7]). LEAN does not write `orderRef` (#255), ignores TWS fills (#264) and can lose fills in a disconnect (#249). Its IB module sends machine and user details for a licence check (research note 18). Nautilus 2.0 was at rc10 with eight open IB issues. Recheck both before the first live run.
 - **D7.** Nautilus does not book equity dividends in backtests (c09af0c; b). Its matching engine rejects at-the-open and at-the-close orders ([R5]). Without a latency model, a market order sent while bar N is processed fills at bar N's close, at the same timestamp (`crates/backtest/src/engine.rs` lines 1069 to 1083, `exchange.rs` lines 1001 to 1006; b). Splitting bars alone therefore fills at the signal day's close, so the wrapper holds each order. A fixed latency fails across weekends and holidays (a, model, 2026-12-08). The wrapper has not run in Nautilus (c). A self-written engine matched bt within 2.3 bp a year (a, research note 04); the owner rejected it as reinventing the wheel.
-- **D8.** The Nautilus IB adapter requests only `TRADES` bars, because `AdjustedLast` is not wired ([R1]). `ADJUSTED_LAST` needs an empty end date and is "up to now" ([R2]). IB has no delisted securities, so IB-only backtests have survivorship bias. IB's pacing limit is 60 requests per 10 minutes ([R3]). yfinance is not used as a source for three reasons: Yahoo's terms §2(d)(ix) forbid automated collection, it has no delisted ETFs, and it does not back off on HTTP 429 (research notes 01 and 12). ib_async 3.0.0 (2026-12-02) needs IB Gateway 10.51 or later, and 2.x is unsupported after December 2026 (b).
+- **D8.** The Nautilus IB adapter requests only `TRADES` bars, because `AdjustedLast` is not wired ([R1]). `ADJUSTED_LAST` needs an empty end date and is "up to now" ([R2]). IB has no delisted securities, so IB-only backtests have survivorship bias. IB's pacing limit is 60 requests per 10 minutes ([R3]). In operation, yfinance is not used as a primary source for three reasons: Yahoo's terms §2(d)(ix) forbid automated collection, it has no delisted ETFs, and it does not back off on HTTP 429 (research notes 01 and 12). ib_async 3.0.0 (2026-12-02) needs IB Gateway 10.51 or later, and 2.x is unsupported after December 2026 (b).
 - **D9 and D14.** SPY 210-day rule, 1993-12-02 to 2020-12-31, 5 bp one-way cost (a, research note 10):
 
   | Evaluation | Order days per year | Cost drag (pp/yr) | Sharpe, next open | Sharpe, next close | Return, close minus open (pp/yr) |
@@ -509,7 +510,7 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 | Done before | Controls |
 |---|---|
 | First paper run | The automated tests of section 11, layers 1 to 3; disconnect and fill read-back tests (section 9), with D5's fallback if either fails; IBKR precautionary settings on the paper account, with the bypass setting off; IB Gateway 10.51 or later; the Flex query; data checks; versioned limits; minimum trade size and cash buffer; approval expiry and a conservative cutoff; the run lock; Gateway's resubmit-on-reconnect setting off; dedup id in `orderRef` and IB ids in the ledger; order states, recovery, reconciliation and adjustment events; account binding and filtering; kill switch with clearing and single-order cancel; recompute before submit |
-| First live run | IBKR precautionary settings, with the Gateway's "bypass order precautions for API orders" setting off and recorded in configuration; dividend reinvestment off in the program's account; a written manual cancel procedure; recheck of Nautilus 2.0 status and IB issues; the program's own account opened as a margin account (O3, D16) and funded; capital size decided (section 8.3) |
+| First live run | All five paper checks in section 7.1, IBKR precautionary settings, with the Gateway's "bypass order precautions for API orders" setting off and recorded in configuration; dividend reinvestment off in the program's account; a written manual cancel procedure; recheck of Nautilus 2.0 status and IB issues; the program's own account opened as a margin account (O3, D16) and funded; capital size decided (section 8.3) |
 | Strategy research | The research loader and its cutoff test (section 2); the backtest wrapper and its acceptance check (D7) |
 | Automatic live run | Change records and staged rollout; an override procedure; the automatic approval rule |
 
@@ -519,6 +520,24 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 2. **Live.** After step 1 and the "first live run" tier. At least one buy, approved, submitted by the program, read back and reconciled. If the rule says cash at go-live, the owner sets a small manual target at or above the minimum trade size (O7). The next regular run sells it, which also tests a live sell. This buy can be the small live order that the cutoff test in section 9 needs.
 
 After both pass, D14's rule is replaced by researched strategies.
+
+### 7.1 Paper evidence before live trading
+
+![Paper evidence and checks](images/paper-evidence.svg)
+
+Require all five checks in addition to the drills in section 7. Missing evidence yields "尚无数据". Only the owner can authorize a live batch.
+
+1. Cover every closed exchange session since launch. Keep one Activity Flex row per account and session with ending net asset value (NAV), cash, stock market value, commissions, dividends, withholding tax and net deposits or withdrawals. Backfill to launch.
+2. Observe each path at least twice on distinct dates. Count executed buys and sells, rotations between SPY and the designated short Treasury ETF, each fund's ex-dividend days with a position, early closes with a successful scheduled job and successful retries after delayed data. Count both legs of a rotation together.
+3. For four consecutive weeks, complete every due scheduled settlement and rule run in its window (section 4.7), with no unexplained reconciliation differences. Check deadlines in the preceding 28 days against the exchange calendar, including sessions without orders. Match attempts to the current configuration hash. An incomplete rule order fails the check. An outstanding Flex comparison leaves it undecided.
+4. Keep the absolute cumulative difference between paper NAV and the same instructions at model prices and costs at or below 0.3%.
+5. Keep maximum daily drawdown since launch at or below 20%.
+
+`paper-backfill` reads local Activity Flex XML, separate from the execution query. Use daily statements in USD. Never spread a period total over several days. The first import fixes the launch session. An import adds missing days atomically and refuses conflicting amounts. It upgrades an exact version 1 ledger to version 2 in that transaction. Both versions remain readable. Scheduled jobs record their times and outcome after updating the retry file. A missing record leaves a gap and never changes a job's outcome.
+
+`paper-replay` starts with the first statement's opening NAV and a flat account. Match corrected executions to the recorded target and order. Use the executed shares at the fill session's IB TRADES open for opening orders or close for closing orders. Charge the preregistered one-way cost of 0.02% of turnover instead of actual commissions. Mark holdings at each close. Apply Flex dividends, withholding, interest and changes in dividend and interest accruals to both paths. Count external cash flows at day end. Chain daily returns after removing those flows from ending NAV. Compare actual cumulative growth divided by model growth minus one. Rank dates by absolute daily return difference. Compute drawdown from the actual growth index's running peak, including opening capital.
+
+`paper-readiness` and `paper-replay` use a read-only ledger snapshot and local prices. Missing sessions, ambiguous fills, unsupported position adjustments or missing bars prevent a complete comparison. Neither command can approve a batch.
 
 ## 8. Deferred and open items
 
@@ -542,7 +561,7 @@ After both pass, D14's rule is replaced by researched strategies.
 
 ### 8.3 Other open decisions for the owner
 
-- **Maximum drawdown.** Fix the measure first. In our data, daily drawdowns are 1.5 to 4.4 pp deeper than month-end ones (a, `research/prototypes/decision-drawdowns/`). QQQ's figure depends on whether 2000 to 2002 is included.
+- **Research drawdown.** Fix the measure for each study. Section 7.1 uses daily NAV for the paper gate. In our data, daily drawdowns are 1.5 to 4.4 pp deeper than month-end ones (a, `research/prototypes/decision-drawdowns/`). QQQ's figure depends on whether 2000 to 2002 is included.
 - **Capital size.** Needed before the first live run. It sets the per-order cap and the buy size. Whole-share rounding error grows with price divided by capital, and options need 100 shares per contract.
 - **Option level.** The IBKR option permission level, needed before the options phase. The account type is decided (D16).
 

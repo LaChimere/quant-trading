@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -19,6 +19,7 @@ lazy from collections.abc import Generator, Sequence
 lazy from pathlib import Path
 
 from quant_trading.common.records import (
+    DailyValue,
     Fill,
     IbIds,
     OrderTerms,
@@ -37,7 +38,7 @@ from quant_trading.orders.states import (
     check_order_transition,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_SECONDS = 5.0
 """How long a write waits for another connection before it fails."""
 _MAX_INTEGER = 2**63 - 1
@@ -61,7 +62,7 @@ def _one_of(values: type[StrEnum]) -> str:
     return ', '.join(f"'{value}'" for value in values)
 
 
-SCHEMA = f"""
+ORIGINAL_SCHEMA = f"""
 CREATE TABLE batch (
     batch_id TEXT PRIMARY KEY,
     account TEXT NOT NULL,
@@ -168,11 +169,61 @@ CREATE TABLE kill_switch_event (
 """
 
 
-def _expected_schema() -> frozenset[tuple[str, str, str]]:
+_PAPER_SCHEMA = """
+CREATE TABLE paper_launch (
+    account TEXT PRIMARY KEY,
+    day TEXT NOT NULL
+) STRICT;
+CREATE TABLE paper_day (
+    account TEXT NOT NULL REFERENCES paper_launch,
+    day TEXT NOT NULL,
+    opening TEXT NOT NULL,
+    nav TEXT NOT NULL,
+    cash TEXT NOT NULL,
+    stock TEXT NOT NULL,
+    commissions TEXT NOT NULL,
+    dividends TEXT NOT NULL,
+    withholding TEXT NOT NULL,
+    flows TEXT NOT NULL,
+    interest TEXT NOT NULL,
+    dividend_change TEXT NOT NULL,
+    interest_change TEXT NOT NULL,
+    ex_contracts TEXT,
+    PRIMARY KEY (account, day)
+) STRICT;
+CREATE TABLE paper_job (
+    account TEXT NOT NULL,
+    job TEXT NOT NULL CHECK (job IN ('run', 'settle')),
+    day TEXT NOT NULL,
+    started TEXT NOT NULL,
+    finished TEXT NOT NULL,
+    succeeded INTEGER NOT NULL CHECK (succeeded IN (0, 1)),
+    delayed INTEGER NOT NULL CHECK (delayed IN (0, 1)),
+    config_hash TEXT NOT NULL,
+    PRIMARY KEY (account, job, day, started)
+) STRICT;
+"""
+SCHEMA = ORIGINAL_SCHEMA + _PAPER_SCHEMA
+
+
+@dataclass(frozen=True, slots=True)
+class PaperJob:
+    """An observed scheduled attempt, independent of the retry counter."""
+
+    job: str
+    day: date
+    started: datetime
+    finished: datetime
+    succeeded: bool
+    delayed: bool
+    config_hash: str
+
+
+def _expected_schema(schema: str) -> frozenset[tuple[str, str, str]]:
     """Return the type, name and SQL of every object a ledger file holds."""
     scratch = sqlite3.connect(':memory:')
     try:
-        for statement in SCHEMA.split(';'):
+        for statement in schema.split(';'):
             if statement.strip():
                 scratch.execute(statement)
         return _schema_of(scratch)
@@ -226,6 +277,10 @@ class LedgerError(ValueError):
 
 class LedgerBusyError(LedgerError):
     """Another connection kept the file locked for longer than a reader waits."""
+
+
+class BackfillError(LedgerError):
+    """An import conflict that can be reported without exposing the account."""
 
 
 def is_busy(error: sqlite3.Error) -> bool:
@@ -682,9 +737,11 @@ class Ledger:
     def _problem(connection: sqlite3.Connection) -> str:
         """Say what is wrong with an opened file, or return an empty string."""
         (version,) = connection.execute('PRAGMA user_version').fetchone()
-        if version != SCHEMA_VERSION:
+        if version not in (1, SCHEMA_VERSION):
             return f'schema version {version}, not {SCHEMA_VERSION}'
-        if _schema_of(connection) != _expected_schema():
+        if _schema_of(connection) != _expected_schema(
+            ORIGINAL_SCHEMA if version == 1 else SCHEMA
+        ):
             return "its tables are not the ledger's"
         (journal,) = connection.execute('PRAGMA journal_mode').fetchone()
         if journal != 'delete':
@@ -706,6 +763,116 @@ class Ledger:
             if self._db.in_transaction:
                 self._db.execute('ROLLBACK')
             raise
+
+    def _legacy(self) -> bool:
+        return self._db.execute('PRAGMA user_version').fetchone()[0] == 1
+
+    def paper_launch(self, account: str) -> date | None:
+        """Return the first expected session even if its report is missing."""
+        if self._legacy():
+            return None
+        row = self._db.execute(
+            'SELECT day FROM paper_launch WHERE account = ?', (account,)
+        ).fetchone()
+        return date.fromisoformat(row[0]) if row else None
+
+    def daily_values(self, account: str) -> dict[date, DailyValue]:
+        """Read the account's imported sessions in date order."""
+        if self._legacy():
+            return {}
+        values: dict[date, DailyValue] = {}
+        for _, day, *amounts, contracts in self._db.execute(
+            'SELECT * FROM paper_day WHERE account = ? ORDER BY day', (account,)
+        ):
+            session = date.fromisoformat(day)
+            ex = None if contracts is None else frozenset(map(int, contracts.split()))
+            values[session] = DailyValue(
+                session, *map(Decimal, amounts), ex_contracts=ex
+            )
+        return values
+
+    def backfill(self, account: str, launch: date, days: Sequence[DailyValue]) -> int:
+        """Upgrade and insert together. Exact repeats are inert, conflicts roll back."""
+        inserted = 0
+        with self._transaction():
+            if self._legacy():
+                for statement in _PAPER_SCHEMA.split(';'):
+                    if statement.strip():
+                        self._db.execute(statement)
+                self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+            first = self._db.execute(
+                'SELECT min(evaluation_day) FROM batch WHERE account = ?', (account,)
+            ).fetchone()[0]
+            if not days or (first and launch.isoformat() > first):
+                message = 'supply statements and a launch no later than the first batch'
+                raise BackfillError(message)
+            if self.paper_launch(account) not in (None, launch):
+                message = 'the launch session differs from the first import'
+                raise BackfillError(message)
+            self._db.execute(
+                'INSERT OR IGNORE INTO paper_launch VALUES (?, ?)',
+                (account, launch.isoformat()),
+            )
+            known = self.daily_values(account)
+            for value in days:
+                if value.day < launch or known.get(value.day, value) != value:
+                    message = (
+                        f'pre-launch or conflicting Activity statement on {value.day}'
+                    )
+                    raise BackfillError(message)
+                if value.day in known:
+                    continue
+                contracts = value.ex_contracts
+                self._db.execute(
+                    'INSERT INTO paper_day VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        account,
+                        value.day.isoformat(),
+                        *map(str, astuple(value)[1:-1]),
+                        None
+                        if contracts is None
+                        else ' '.join(map(str, sorted(contracts))),
+                    ),
+                )
+                known[value.day] = value
+                inserted += 1
+        return inserted
+
+    def record_paper_job(self, account: str, job: PaperJob) -> None:
+        """Append an outcome after the scheduler has made its retry decision."""
+        with self._transaction():
+            self._db.execute(
+                'INSERT INTO paper_job VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    account,
+                    job.job,
+                    _day('day', job.day),
+                    _moment('start', job.started),
+                    _moment('finish', job.finished),
+                    job.succeeded,
+                    job.delayed,
+                    job.config_hash,
+                ),
+            )
+
+    def paper_jobs(self, account: str) -> list[PaperJob]:
+        """Return attempts in start order. Old ledgers have no history."""
+        if self._legacy():
+            return []
+        return [
+            PaperJob(
+                job,
+                date.fromisoformat(day),
+                datetime.fromisoformat(start),
+                datetime.fromisoformat(end),
+                bool(success),
+                bool(delay),
+                digest,
+            )
+            for _, job, day, start, end, success, delay, digest in self._db.execute(
+                'SELECT * FROM paper_job WHERE account = ? ORDER BY started', (account,)
+            )
+        ]
 
     # Batches.
 

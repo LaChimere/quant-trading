@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from typing import Protocol
 lazy from collections.abc import Sequence
@@ -23,9 +24,9 @@ lazy from typing import TextIO
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
-from quant_trading.ledger.store import Ledger
+from quant_trading.ledger.store import Ledger, PaperJob
 from quant_trading.orders.states import OrderState
-from quant_trading.run import kill_cli, scheduled, status
+from quant_trading.run import kill_cli, paper, scheduled, status
 from quant_trading.run.adjust import Request, adjust
 from quant_trading.run.config import (
     ConfigError,
@@ -147,6 +148,31 @@ def _reason(text: str) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
+    for name, description in (
+        (paper.BACKFILL, 'import local daily Activity Flex XML into the paper ledger'),
+        (paper.REPLAY, 'compare actual and model NAV since paper launch'),
+        (
+            paper.READINESS,
+            'show evidence for the five paper checks before live trading',
+        ),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument('--config', type=Path, required=True)
+        if name == paper.BACKFILL:
+            command.add_argument(
+                '--since', type=date.fromisoformat, required=True, help='launch session'
+            )
+            command.add_argument(
+                '--flex',
+                type=Path,
+                nargs='+',
+                required=True,
+                help='XML files or directories',
+            )
+        if name == paper.READINESS:
+            command.add_argument(
+                '--treasury', help='configured symbol of the short Treasury ETF'
+            )
     for name, summary in (
         (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
         (SETTLE, 'only settle what earlier runs left'),
@@ -388,6 +414,8 @@ def _command(
     console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
+    if arguments.command in paper.COMMANDS:
+        return Ending(*paper.command(arguments))
     if arguments.command == status.STATUS:
         # It reads the ledger and asks who holds the lock; it needs no port.
         return Ending(*status.command(arguments, console))
@@ -534,6 +562,20 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
             f'{ending.line}; stopped: the attempts file was not updated, so a '
             f'later tick may start {due.job} again: {_failure(error)}',
         )
+    evidence = PaperJob(
+        due.job,
+        due.day,
+        now,
+        ended.last,
+        ended.done and (due.job is scheduled.Job.SETTLE or ending.evaluated),
+        ending.late_bars or bool(ending.missing_dividends),
+        config.file_hash,
+    )
+    try:
+        with contextlib.closing(Ledger.open(config.paths.ledger)) as ledger:
+            ledger.record_paper_job(config.account, evidence)
+    except OSError, ValueError, sqlite3.Error:
+        console.say('paper evidence: job outcome unavailable')
     if note:
         console.say(note)
         if ending.check_report:

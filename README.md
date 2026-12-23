@@ -175,6 +175,43 @@ id out of the configuration file's path: launchd shows both.
 The ticks record what they started in `<account>.scheduled.json` in the locks folder;
 delete it only if a tick says it cannot be read.
 
+### Paper performance
+
+Use the existing paper ledger and private, local Activity Flex XML files.
+The three commands below work offline. Keep their output private.
+
+```sh
+uv run --locked python -m quant_trading paper-backfill --config config/paper.toml \
+    --since YYYY-MM-DD --flex /private/path/to/daily-statements
+uv run --locked python -m quant_trading paper-replay --config config/paper.toml
+uv run --locked python -m quant_trading paper-readiness --config config/paper.toml \
+    --treasury SYMBOL
+```
+
+Use the launch session for `--since` every time. Supply one or more XML files or
+directories of `*.xml` files. Export one Activity statement per trading day
+in USD with YYYYMMDD dates. Keep the Trade Confirmation query used by
+settlement separate. Include these Activity fields.
+
+| Section | XML fields |
+|---|---|
+| FlexStatement and AccountInformation | accountId, fromDate, toDate, currency |
+| EquitySummaryByReportDateInBase | reportDate, total, cash, stock |
+| ChangeInNAV | startingValue, endingValue, commissions, dividends, withholdingTax, depositsWithdrawals, interest, changeInDividendAccruals, changeInInterestAccruals |
+| ChangeInDividendAccruals for ex-date evidence | exDate, conid, quantity |
+
+Back up the ledger before the first import. It upgrades version 1 in the
+same transaction as the daily rows. Older builds refuse version 2. Repeat
+the import when each statement becomes available. The command reports
+gaps through the last closed session and refuses conflicting rows.
+
+Both reports are read-only. Replay requires checked IB `TRADES` snapshots
+covering every fill and held day. The next scheduled download may supply
+a missing bar. For readiness, replace `SYMBOL` with the configured symbol
+of the short Treasury ETF. Omit the option until one is designated.
+Readiness exits successfully when it can print the five checks, even when
+some fail or show "尚无数据" (insufficient evidence). See design section 7.1.
+
 ## Paper tests
 
 These are commands run against the **paper** account (design section 9.1). The owner

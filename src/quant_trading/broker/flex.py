@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 lazy from collections.abc import Callable, Iterable, Mapping
 lazy from pathlib import Path
 
+from quant_trading.common.records import DailyValue
 from quant_trading.orders.planning import Side
 
 _SERVICE = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
@@ -267,6 +268,81 @@ def _parse(data: bytes) -> ET.Element:
     except ET.ParseError:
         message = 'the Flex service sent an answer that is not XML'
         raise FlexError(message) from None
+
+
+def _one(parent: ET.Element, path: str) -> ET.Element:
+    rows = parent.findall(path)
+    if len(rows) != 1:
+        message = f'expected one {path} per daily Activity statement'
+        raise FlexError(message)
+    return rows[0]
+
+
+def _ex_contracts(statement: ET.Element, day: date) -> frozenset[int] | None:
+    if statement.find('ChangeInDividendAccruals') is None:
+        return None
+    contracts: set[int] = set()
+    for row in _one(statement, 'ChangeInDividendAccruals'):
+        if row.tag != 'ChangeInDividendAccrual':
+            message = 'unexpected dividend accrual row'
+            raise FlexError(message)
+        if (
+            _day(_field(row, 'exDate'), 'ex date') != day
+            or _number(row, 'quantity') <= 0
+        ):
+            continue
+        contract = _field(row, 'conid')
+        if not (contract.isascii() and contract.isdigit() and int(contract) > 0):
+            message = 'invalid dividend contract'
+            raise FlexError(message)
+        contracts.add(int(contract))
+    return frozenset(contracts)
+
+
+def _daily_value(statement: ET.Element, account: str) -> DailyValue:
+    day = _day(_field(statement, 'fromDate'), 'first day')
+    if _day(_field(statement, 'toDate'), 'last day') != day:
+        message = 'Activity Flex requires one statement per day'
+        raise FlexError(message)
+    if any(row.get('accountId', account) != account for row in statement.iter()) or (
+        _field(statement, 'accountId') != account
+        or _field(_one(statement, 'AccountInformation'), 'currency') != 'USD'
+    ):
+        message = 'expected the configured paper account in USD'
+        raise FlexError(message)
+    equity = _one(statement, 'EquitySummaryInBase/EquitySummaryByReportDateInBase')
+    change = _one(statement, 'ChangeInNAV')
+    nav = _number(equity, 'total')
+    if _day(_field(equity, 'reportDate'), 'report date') != day or (
+        nav != _number(change, 'endingValue')
+    ):
+        message = f'Activity date or NAV mismatch on {day}'
+        raise FlexError(message)
+    return DailyValue(
+        day,
+        _number(change, 'startingValue'),
+        nav,
+        _number(equity, 'cash'),
+        _number(equity, 'stock'),
+        _number(change, 'commissions'),
+        _number(change, 'dividends'),
+        _number(change, 'withholdingTax'),
+        _number(change, 'depositsWithdrawals'),
+        _number(change, 'interest'),
+        _number(change, 'changeInDividendAccruals'),
+        _number(change, 'changeInInterestAccruals'),
+        _ex_contracts(statement, day),
+    )
+
+
+def activity_days(data: bytes, account: str) -> list[DailyValue]:
+    """Read daily Activity statements. A period's cash totals cannot fill daily rows."""
+    root = _parse(data)
+    statements = root.findall('FlexStatements/FlexStatement')
+    if root.tag != 'FlexQueryResponse' or root.get('type') != 'AF' or not statements:
+        message = 'expected Activity Flex XML with daily statements'
+        raise FlexError(message)
+    return [_daily_value(statement, account) for statement in statements]
 
 
 def _local(element: ET.Element) -> str:
