@@ -678,6 +678,19 @@ def _weights(strategy: Strategy, *, above: bool) -> list[Weight]:
     ]
 
 
+def _held(strategy: Strategy, read: _AccountRead) -> dict[int, int]:
+    """Return the shares the rule's instruments will have once open orders fill."""
+    ids = [strategy.contract_id]
+    if strategy.reserve is not None:
+        ids.append(strategy.reserve.contract_id)
+    return {
+        contract_id: read.account.positions.get(contract_id, 0)
+        + read.working_buys.get(contract_id, 0)
+        - read.working_sells.get(contract_id, 0)
+        for contract_id in ids
+    }
+
+
 def _capital(config: Config, read: _AccountRead, prices: dict[int, Decimal]) -> Decimal:
     """Return the capital that weights apply to.
 
@@ -720,12 +733,7 @@ def _targets(
     )
     if reserve is None:
         return fresh, ''
-    held = {
-        weight.contract_id: read.account.positions.get(weight.contract_id, 0)
-        + read.working_buys.get(weight.contract_id, 0)
-        - read.working_sells.get(weight.contract_id, 0)
-        for weight in weights
-    }
+    held = _held(strategy, read)
     if due.finishes:
         ledger = context.ledger
         selling = {
@@ -783,8 +791,11 @@ def _prepare(
     if manual is None:
         targets, basis = _targets(context, read, prices, capital, signal, due)
     else:
-        # The owner's targets replace the rule's (O7).
+        # The owner's targets replace the rule's (O7). They may name one
+        # instrument, so with a reserve the other one stays as it is held.
         basis = ''
+        if config.strategy.reserve is not None:
+            manual = _held(config.strategy, read) | manual
         targets = [
             Target(MANUAL_STRATEGY, contract_id, shares, prices[contract_id])
             for contract_id, shares in sorted(manual.items())

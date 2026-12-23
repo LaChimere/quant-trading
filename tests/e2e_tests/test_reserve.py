@@ -494,3 +494,20 @@ def test_a_reserve_configured_after_the_weekly_sell_is_bought_the_same_week(
     assert rotation.tick(MONDAY, '16:12').status == 0
 
     assert rotation.sent() == [(FIRST, 'sell', SPY, 1), (SECOND, 'buy', SGOV, 197)]
+
+
+@pytest.mark.parametrize(
+    ('shares', 'orders'), [(40, []), (39, [(FIRST, 'sell', SPY, 1)])]
+)
+def test_a_manual_target_leaves_the_other_holding_alone(
+    rotation: Rotation, shares: int, orders: list[tuple[str, str, int, int]]
+):
+    """One target can be named, and the rule holds two instruments."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    rotation.scene.set_clock(eastern(FRIDAY, '16:12'))
+
+    ran = rotation.scene.approve(FIRST, 'run', '--manual-target', f'{SPY}={shares}')
+
+    assert ran.status == 0, ran.output
+    assert rotation.sent() == orders
