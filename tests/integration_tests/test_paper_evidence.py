@@ -17,7 +17,8 @@ import pytest
 from quant_trading.broker import flex
 from quant_trading.broker.flex import FlexError, activity_days
 from quant_trading.data.snapshots import Bar, Series, write_snapshot
-from quant_trading.ledger.performance import Execution, drawdown, replay
+from quant_trading.ledger.income import detail_gap, refunds
+from quant_trading.ledger.performance import Execution, drawdown, replay, strategy_days
 from quant_trading.ledger.store import ORIGINAL_SCHEMA, Ledger, LedgerError, PaperJob
 from quant_trading.run import paper
 from quant_trading.run.cli import main
@@ -96,7 +97,17 @@ def populated(scene: Scene) -> Path:
     scene.set_clock(eastern(MONDAY, '09:41'))
     assert scene.run('scheduled').status == 0
     path = scene.folder / 'activity.xml'
-    path.write_bytes(xml(STATEMENT, PURCHASE))
+    with closing(scene.ledger()) as ledger:
+        (order,) = ledger.account_orders(ACCOUNT)
+        (fill,) = ledger.fills(order.client_order_id)
+    trade = (
+        f'<Trades><Trade conid="{SPY}" ibExecID="{fill.execution_id}" '
+        f'orderReference="{order.client_order_id}" currency="USD" '
+        'levelOfDetail="EXECUTION" ibCommission="-1"/></Trades>'
+    )
+    path.write_bytes(
+        xml(STATEMENT, PURCHASE.replace('</FlexStatement>', trade + '</FlexStatement>'))
+    )
     return path
 
 
@@ -129,9 +140,9 @@ def test_end_to_end_with_a_missing_bar_then_a_complete_read_only_replay(tmp_path
     before = config.paths.ledger.read_bytes()
     status, result = run(scene, 'paper-replay')
     assert status == 0
-    assert '50045.00   50088.04' in result
-    assert 'cumulative gap -0.0859%' in result
-    assert 'largest daily gaps: 2026-12-07 -0.0861%' in result
+    assert '20045.00   20088.04' in result
+    assert 'cumulative gap -0.2143%' in result
+    assert 'largest daily gaps: 2026-12-07 -0.2152%' in result
     status, result = run(scene, 'paper-readiness')
     assert status == 0
     assert 'daily records PASS' in result
@@ -156,14 +167,17 @@ def test_legacy_ledger_rolls_back_upgrade_on_conflict_and_preserves_history(
     with closing(Ledger.open(path)) as ledger:
         ledger.open_difference(ACCOUNT, 'earlier difference', at=NOW)
         with pytest.raises(LedgerError, match='backup is required'):
-            ledger.backfill(ACCOUNT, FRIDAY, [first])
+            ledger.backfill(ACCOUNT, FRIDAY, [first], capital=Decimal(20000))
         with pytest.raises(FileExistsError):
-            ledger.backfill(ACCOUNT, FRIDAY, [first], backup=path)
+            ledger.backfill(
+                ACCOUNT, FRIDAY, [first], capital=Decimal(20000), backup=path
+            )
         with pytest.raises(LedgerError, match='conflicting'):
             ledger.backfill(
                 ACCOUNT,
                 FRIDAY,
                 [first, replace(first, cash=Decimal(1))],
+                capital=Decimal(20000),
                 backup=tmp_path / 'failed.bak',
             )
     with closing(sqlite3.connect(path)) as db:
@@ -172,16 +186,32 @@ def test_legacy_ledger_rolls_back_upgrade_on_conflict_and_preserves_history(
         assert ledger.daily_values(ACCOUNT) == {}
     with closing(Ledger.open(path)) as ledger:
         assert (
-            ledger.backfill(ACCOUNT, FRIDAY, [second], backup=tmp_path / 'original.bak')
+            ledger.backfill(
+                ACCOUNT,
+                FRIDAY,
+                [second],
+                capital=Decimal(20000),
+                backup=tmp_path / 'original.bak',
+            )
             == 1
         )
         with pytest.raises(LedgerError, match='conflicting'):
-            ledger.backfill(ACCOUNT, FRIDAY, [first, replace(second, nav=Decimal(9))])
-        assert ledger.daily_values(ACCOUNT) == {MONDAY: second}
-        assert ledger.backfill(ACCOUNT, FRIDAY, [first, second]) == 1
+            ledger.backfill(
+                ACCOUNT,
+                FRIDAY,
+                [first, replace(second, nav=Decimal(9))],
+                capital=Decimal(20000),
+            )
+        assert ledger.daily_values(ACCOUNT) == {
+            MONDAY: replace(second, capital=Decimal(20000))
+        }
+        assert (
+            ledger.backfill(ACCOUNT, FRIDAY, [first, second], capital=Decimal(20000))
+            == 1
+        )
         assert ledger.open_differences(ACCOUNT)[0].description == 'earlier difference'
     with closing(Ledger.open_read_only(tmp_path / 'original.bak')) as restored:
-        assert restored.needs_paper_upgrade()
+        assert restored.version() == 1
         assert restored.open_differences(ACCOUNT)[0].description == 'earlier difference'
 
 
@@ -202,8 +232,13 @@ def test_download_restarts_after_the_last_verified_session_and_backs_up_once(
         db.executescript(ORIGINAL_SCHEMA)
         db.execute('PRAGMA user_version = 1')
     original = path.read_bytes()
+    purchase = PURCHASE.replace(
+        '</FlexStatement>',
+        f'<Trades><Trade conid="{SPY}" ibExecID="buy.01" orderReference="buy" '
+        'currency="USD" levelOfDetail="EXECUTION" ibCommission="-1"/></Trades></FlexStatement>',
+    )
     service = Service(
-        ACCEPTED, xml(STATEMENT), ACCEPTED, xml(STATEMENT), ACCEPTED, xml(PURCHASE)
+        ACCEPTED, xml(STATEMENT), ACCEPTED, xml(STATEMENT), ACCEPTED, xml(purchase)
     )
     monkeypatch.setenv('QT_FLEX_TOKEN', TOKEN)
     monkeypatch.setenv('QT_FLEX_QUERY_ID', '999')
@@ -229,7 +264,7 @@ def test_download_restarts_after_the_last_verified_session_and_backs_up_once(
     assert backup.stat().st_mode & 0o077 == 0
     assert backup.read_bytes() == original
     with closing(Ledger.open_read_only(backup)) as restored:
-        assert restored.needs_paper_upgrade()
+        assert restored.version() == 1
     with closing(scene.ledger()) as ledger:
         assert list(ledger.daily_values(ACCOUNT)) == [FRIDAY, MONDAY]
 
@@ -305,7 +340,7 @@ def test_a_late_report_does_not_starve_older_gaps(
         xml(STATEMENT.replace('20261204', '20261203'), STATEMENT), ACCOUNT
     )
     with closing(scene.ledger()) as ledger:
-        ledger.backfill(ACCOUNT, thursday, [first])
+        ledger.backfill(ACCOUNT, thursday, [first], capital=Decimal(20000))
     source = Mock()
     source.activity.side_effect = [FlexError('not ready'), friday]
     monkeypatch.setattr(paper, 'activity_source', Mock(return_value=source))
@@ -336,7 +371,7 @@ def test_backup_write_failure_prevents_migration(
     assert status == 1
     assert 'private detail' not in message
     with closing(scene.ledger()) as ledger:
-        assert ledger.needs_paper_upgrade()
+        assert ledger.version() == 1
     status, message = run(scene, *command)
     assert status == 0
     assert 'version 1 backup suffix' in message
@@ -385,11 +420,17 @@ def test_nav_flows_accruals_and_refunds(tmp_path: Path):
         )
     )
     (row,) = activity_days(xml(statement), ACCOUNT)
+    row = replace(row, capital=Decimal(50000))
     assert row.ex_contracts == {SPY}
     assert replay([row], [], tmp_path)[0].model == 50002
-    first = replace(row, nav=Decimal(90000), flows=Decimal(50000))
+    first = replace(row, nav=Decimal(90000), cash=Decimal(90010), flows=Decimal(50000))
     second = replace(
-        row, day=MONDAY, opening=first.nav, nav=Decimal(40000), flows=Decimal(-50000)
+        row,
+        day=MONDAY,
+        opening=first.nav,
+        nav=Decimal(40000),
+        cash=Decimal(40020),
+        flows=Decimal(-50000),
     )
     assert drawdown([first, second]) == Decimal('0.2')
 
@@ -473,7 +514,10 @@ def test_rotations_require_a_later_batch_of_the_same_signal():
 def test_replay_charges_each_leg_once_and_respects_closing_orders(tmp_path: Path):
     """Price the opening purchase and closing sale independently of actual commissions."""
     first, second = activity_days(xml(STATEMENT, PURCHASE), ACCOUNT)
-    values = [replace(first, stock=Decimal(1010)), replace(second, stock=Decimal(0))]
+    values = [
+        replace(first, stock=Decimal(1010), capital=Decimal(50000)),
+        replace(second, stock=Decimal(0), capital=Decimal(50000)),
+    ]
     trades = [
         Execution(FRIDAY, 'buy', SPY, 10, 10, at_open=True, complete=True),
         Execution(MONDAY, 'sell', SPY, -10, 0, at_open=False, complete=True),
@@ -532,7 +576,13 @@ def test_gate_limits_are_inclusive(tmp_path: Path, nav: str, deviation: str, los
         downloaded_at=NOW,
     )
     (first,) = activity_days(xml(STATEMENT), ACCOUNT)
-    value = replace(first, nav=Decimal(nav), stock=Decimal(5000))
+    value = replace(
+        first,
+        nav=Decimal(nav),
+        cash=Decimal(nav) - 5000,
+        stock=Decimal(5000),
+        capital=Decimal(50000),
+    )
     trade = Execution(FRIDAY, 'one', SPY, 50, 50, at_open=True, complete=True)
     data = paper.Evidence(
         exchange_sessions(FRIDAY, FRIDAY), [value], [trade], '', [], 0
@@ -540,3 +590,211 @@ def test_gate_limits_are_inclusive(tmp_path: Path, nav: str, deviation: str, los
     lines = paper._readiness(data, config, None, NOW)
     assert f'deviation {deviation}' in lines
     assert f'drawdown {loss}' in lines
+
+
+def test_idle_cash_cannot_hide_a_strategy_loss_or_price_gap(tmp_path: Path):
+    """On a million-dollar account, a 4,200 loss on a 20,000 allocation is 21%."""
+    config = load_config(Scene(tmp_path).config)
+    config.paths.snapshots.mkdir(parents=True)
+    write_snapshot(
+        config.paths.snapshots,
+        contract_id=SPY,
+        series=Series.TRADES,
+        bars=[Bar(FRIDAY, Decimal(100), Decimal(100), Decimal(79), Decimal(80))],
+        downloaded_at=NOW,
+    )
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    value = replace(
+        first,
+        opening=Decimal(1000000),
+        nav=Decimal(995800),
+        cash=Decimal(979800),
+        stock=Decimal(16000),
+        capital=Decimal(20000),
+    )
+    trade = Execution(FRIDAY, 'one', SPY, 200, 200, at_open=True, complete=True)
+    data = paper.Evidence(
+        exchange_sessions(FRIDAY, FRIDAY), [value], [trade], '', [], 0
+    )
+    lines = paper._readiness(data, config, None, NOW)
+    assert 'strategy deviation FAIL' in lines
+    assert 'strategy drawdown FAIL | 21.0000%' in lines
+    (comparison,) = replay([value], [trade], config.paths.snapshots)
+    assert comparison.actual == 15800
+    assert comparison.model == 15996
+    assert comparison.allocation.idle_cash == 980000
+
+
+def test_strategy_interest_and_cap_transfers_exclude_idle_wealth(tmp_path: Path):
+    """A 2% opening share receives two dollars. Neither capital transfer is a gain."""
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    one = replace(
+        first,
+        opening=Decimal(1000000),
+        nav=Decimal(1000100),
+        interest=Decimal(100),
+        cash=Decimal(1000100),
+        capital=Decimal(20000),
+    )
+    two = replace(
+        first,
+        day=MONDAY,
+        opening=one.nav,
+        nav=Decimal(1100100),
+        flows=Decimal(100000),
+        cash=Decimal(1100100),
+        capital=Decimal(30000),
+    )
+    three = replace(
+        first,
+        day=date(2026, 12, 8),
+        opening=two.nav,
+        nav=two.nav,
+        cash=two.cash,
+        capital=Decimal(10000),
+    )
+    curve = strategy_days([one, two, three])
+    assert [row.nav for row in curve] == [20002, 30002, 10002]
+    assert [row.idle_cash for row in curve] == [980098, 1070098, 1090098]
+    assert drawdown([one, two, three]) == 0
+    assert replay([one, two, three], [], tmp_path)[-1].cumulative == 0
+
+
+def test_income_dates_refund_and_order_charges_survive_out_of_order_import(
+    tmp_path: Path,
+):
+    """Link a later refund by original transaction across the calendar year."""
+    ex = STATEMENT.replace(
+        '<ChangeInDividendAccruals/>',
+        '<ChangeInDividendAccruals><ChangeInDividendAccrual currency="USD" conid="2" '
+        'exDate="20261204" payDate="20261207" grossAmount="10" tax="3" quantity="5" '
+        'code="Po" actionID="A"/></ChangeInDividendAccruals>',
+    )
+    paid = (
+        STATEMENT.replace('20261204', '20261207')
+        .replace('dividends="0"', 'dividends="10"')
+        .replace('withholdingTax="0"', 'withholdingTax="-3"')
+        .replace(
+            '</FlexStatement>',
+            '<CashTransactions><CashTransaction type="Dividends" conid="2" amount="10" currency="USD" '
+            'dateTime="20261207;000000" actionID="A" transactionID="D"/>'
+            '<CashTransaction type="Withholding Tax" conid="2" amount="-3" currency="USD" '
+            'dateTime="20261207" actionID="A" transactionID="T"/></CashTransactions></FlexStatement>',
+        )
+    )
+    credit = (
+        STATEMENT.replace('20261204', '20270104')
+        .replace('withholdingTax="0"', 'withholdingTax="3"')
+        .replace(
+            '</FlexStatement>',
+            '<CashTransactions><CashTransaction type="Withholding Tax" '
+            'conid="2" amount="3" currency="USD" dateTime="20270104" transactionID="R" '
+            'originalTransactionID="T"/></CashTransactions></FlexStatement>',
+        )
+    )
+    rows = activity_days(xml(credit, paid, ex), ACCOUNT)
+    with closing(Ledger.create(tmp_path / 'book')) as ledger:
+        ledger.backfill(ACCOUNT, FRIDAY, rows, capital=Decimal(20000))
+        assert ledger.backfill(ACCOUNT, FRIDAY, rows, capital=Decimal(30000)) == 0
+        recorded = list(ledger.daily_values(ACCOUNT).values())
+    assert recorded[0].capital == 20000
+    (posting,) = recorded[0].distributions
+    assert (posting.ex_date, posting.pay_date, posting.withholding) == (
+        FRIDAY,
+        MONDAY,
+        3,
+    )
+    assert recorded[1].distributions[0].action == posting.action
+    (refund,) = refunds(recorded)
+    assert refund.original == (MONDAY, recorded[1].distributions[1])
+    assert detail_gap(recorded, []) == ''
+    assert 'unmatched tax credit' in detail_gap(recorded[2:], [])
+
+
+def test_v2_summary_requires_enrichment_and_a_preserved_snapshot(tmp_path: Path):
+    """Old summary rows get a cap without overwriting their reported amounts."""
+    from quant_trading.ledger.store import SUMMARY_SCHEMA
+
+    path = tmp_path / 'ledger'
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SUMMARY_SCHEMA)
+        db.execute('PRAGMA user_version = 2')
+        db.execute('INSERT INTO paper_launch VALUES (?, ?)', (ACCOUNT, str(FRIDAY)))
+        db.execute(
+            'INSERT INTO paper_day VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (ACCOUNT, str(FRIDAY), '50000', '50000', '50000', *(['0'] * 8), ''),
+        )
+        db.commit()
+    backup = tmp_path / 'v2.bak'
+    with closing(Ledger.open(path)) as ledger:
+        assert ledger.daily_values(ACCOUNT)[FRIDAY].capital is None
+        ledger.backfill(
+            ACCOUNT,
+            FRIDAY,
+            activity_days(xml(STATEMENT), ACCOUNT),
+            capital=Decimal(20000),
+            backup=backup,
+        )
+        assert ledger.daily_values(ACCOUNT)[FRIDAY].capital == 20000
+    with closing(Ledger.open_read_only(backup)) as ledger:
+        assert ledger.version() == 2
+
+
+def test_commissions_match_each_leg_and_cannot_move_to_another_order(tmp_path: Path):
+    """The amounts add up even when the references are switched. Reject that case."""
+
+    def statement(day: str, contract: int, reference: str) -> str:
+        return (
+            STATEMENT.replace('20261204', day)
+            .replace('commissions="0"', 'commissions="-1"')
+            .replace(
+                '</FlexStatement>',
+                f'<Trades><Trade conid="{contract}" ibExecID="{reference}.01" '
+                f'orderReference="{reference}" currency="USD" levelOfDetail="EXECUTION" '
+                'ibCommission="-1"/></Trades></FlexStatement>',
+            )
+        )
+
+    rows = activity_days(
+        xml(statement('20261204', SPY, 'sell'), statement('20261207', 2, 'buy')),
+        ACCOUNT,
+    )
+    trades = [
+        Execution(
+            FRIDAY,
+            'one',
+            SPY,
+            -10,
+            0,
+            at_open=True,
+            complete=True,
+            order='sell',
+            executions=('sell.01',),
+        ),
+        Execution(
+            MONDAY,
+            'two',
+            2,
+            5,
+            5,
+            at_open=True,
+            complete=True,
+            order='buy',
+            executions=('buy.01',),
+        ),
+    ]
+    with closing(Ledger.create(tmp_path / 'ledger')) as ledger:
+        ledger.backfill(
+            ACCOUNT,
+            FRIDAY,
+            [replace(row, fees=()) for row in rows],
+            capital=Decimal(20000),
+        )
+        assert ledger.backfill(ACCOUNT, FRIDAY, rows, capital=Decimal(30000)) == 2
+        assert ledger.backfill(ACCOUNT, FRIDAY, rows, capital=Decimal(30000)) == 0
+        recorded = list(ledger.daily_values(ACCOUNT).values())
+        assert all(row.capital == 20000 for row in recorded)
+    assert detail_gap(recorded, trades) == ''
+    assert 'unmatched commission' in detail_gap(
+        recorded, [replace(trades[0], order='buy'), trades[1]]
+    )

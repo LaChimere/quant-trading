@@ -19,13 +19,19 @@ from quant_trading.broker.flex import (
     activity_source,
 )
 from quant_trading.data.snapshots import SnapshotError
+from quant_trading.ledger.income import detail_gap, missing_detail, refunds
 from quant_trading.ledger.performance import (
     MissingEvidenceError,
     drawdown,
     executions,
     replay,
 )
-from quant_trading.ledger.store import BackfillError, Ledger, LedgerError
+from quant_trading.ledger.store import (
+    SCHEMA_VERSION,
+    BackfillError,
+    Ledger,
+    LedgerError,
+)
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run.config import (
     ConfigError,
@@ -73,14 +79,17 @@ def _store(config: Config, since: date, days: list[DailyValue]) -> tuple[int, st
     ):
         backup = None
         suffix = ''
-        if ledger.needs_paper_upgrade():
-            suffix = f'.v1-{uuid4().hex}.bak'
+        version = ledger.version()
+        if version < SCHEMA_VERSION:
+            suffix = f'.v{version}-{uuid4().hex}.bak'
             backup = path.with_name(path.name + suffix)
             if unignored_inside_a_working_copy(backup):
                 message = 'the ledger backup would be visible to git'
                 raise BackfillError(message)
-        added = ledger.backfill(config.account, since, days, backup=backup)
-    return added, (f', version 1 backup suffix {suffix}' if backup else '')
+        added = ledger.backfill(
+            config.account, since, days, capital=config.capital_cap, backup=backup
+        )
+    return added, (f', version {version} backup suffix {suffix}' if backup else '')
 
 
 def _download(
@@ -128,7 +137,11 @@ def _backfill(
     ):
         launch = ledger.paper_launch(config.account)
         first = ledger.first_evaluation(config.account)
-        known = ledger.daily_values(config.account)
+        known = {
+            day
+            for day, row in ledger.daily_values(config.account).items()
+            if not missing_detail(row)
+        }
     since = since or launch or first
     if not since:
         message = 'no launch session yet, run paper-backfill with --since'
@@ -155,10 +168,17 @@ def _backfill(
         inserted, note = _store(config, since, days)
     else:
         inserted, note = _download(
-            config, since, sorted(expected - known.keys()), scheduled=scheduled
+            config, since, sorted(expected - known), scheduled=scheduled
         )
     with closing(Ledger.open_read_only(config.paths.ledger)) as ledger:
-        missing = sorted(expected - ledger.daily_values(config.account).keys())
+        missing = sorted(
+            expected
+            - {
+                day
+                for day, row in ledger.daily_values(config.account).items()
+                if not missing_detail(row)
+            }
+        )
     return (
         f'Activity Flex {since}..{max(expected)} ET: added {inserted}, '
         f'covered {len(expected) - len(missing)}/{len(expected)} sessions'
@@ -202,6 +222,8 @@ class Evidence:
         )
         if missing:
             return f'first missing session {missing[0]}'
+        if any(row.capital is None for row in self.values):
+            return 'backfill legacy days to record strategy capital'
         for before, after in pairwise(self.values):
             if before.nav != after.opening:
                 return f'opening NAV mismatch on {after.day}'
@@ -257,11 +279,21 @@ def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
 
 
 def _comparison(rows: list[Comparison]) -> str:
-    lines = ['ET session   actual NAV   model NAV   daily gap   cumulative gap']
-    lines.extend(
-        f'{row.day}   {row.actual:.2f}   {row.model:.2f}   {row.daily:+.4%}   {row.cumulative:+.4%}'
-        for row in rows
-    )
+    lines = [
+        'ET session   strategy NAV   model NAV   daily gap   cumulative gap   account NAV   stock   strategy cash   idle cash   strategy interest   accruals'
+    ]
+    for row in rows:
+        item = row.allocation
+        lines.append(
+            f'{row.day}   {row.actual:.2f}   {row.model:.2f}   {row.daily:+.4%}   {row.cumulative:+.4%}   '
+            f'{item.statement.nav:.2f}   {item.statement.stock:.2f}   {item.cash:.2f}   {item.idle_cash:.2f}   {item.interest:.2f}   '
+            f'{item.nav - item.statement.stock - item.cash:.2f}'
+        )
+    for refund in refunds([row.allocation.statement for row in rows]):
+        original = str(refund.original[0]) if refund.original else UNKNOWN
+        lines.append(
+            f'{refund.day} tax credit {refund.credit.withholding:.2f}, contract {refund.credit.contract}, original withholding {original}'
+        )
     worst = sorted(rows, key=lambda row: abs(row.daily), reverse=True)[:WORST_DAYS]
     lines.append(f'cumulative gap {rows[-1].cumulative:+.4%} (one-way cost 0.02%)')
     lines.append(
@@ -467,11 +499,12 @@ def _readiness(
     evidence: Evidence, config: Config, symbol: str | None, now: datetime
 ) -> str:
     gap = evidence.gap()
+    record_gap = gap or detail_gap(evidence.values, evidence.trades)
     coverage = f'{len(evidence.values)}/{len(evidence.sessions)} sessions'
     if evidence.sessions:
         coverage += f' {evidence.sessions[0].day}..{evidence.sessions[-1].day} ET'
     lines = [
-        f'1. daily records {_status(passed=None if gap else True)} | {coverage} {gap}'.rstrip(),
+        f'1. daily records {_status(passed=None if record_gap else True)} | {coverage} {record_gap}'.rstrip(),
         _paths(evidence, config, symbol),
         _operations(evidence, config, now),
     ]
@@ -479,19 +512,21 @@ def _readiness(
     if rows and evidence.trades:
         deviation = rows[-1].cumulative
         lines.append(
-            f'4. deviation {_status(passed=abs(deviation) <= MAX_GAP)} | {deviation:+.4%}, limit +/-0.3%'
+            f'4. strategy deviation {_status(passed=abs(deviation) <= MAX_GAP)} | {deviation:+.4%}, limit +/-0.3%'
         )
     else:
-        lines.append(f'4. deviation {UNKNOWN} | {issue or "no executed instructions"}')
+        lines.append(
+            f'4. strategy deviation {UNKNOWN} | {issue or "no executed instructions"}'
+        )
     try:
         loss = None if gap else drawdown(evidence.values)
     except MissingEvidenceError as error:
         gap, loss = str(error), None
     if loss is None:
-        lines.append(f'5. drawdown {UNKNOWN} | {gap}')
+        lines.append(f'5. strategy drawdown {UNKNOWN} | {gap}')
     else:
         lines.append(
-            f'5. drawdown {_status(passed=loss <= MAX_DRAWDOWN)} | {loss:.4%}, limit 20%'
+            f'5. strategy drawdown {_status(passed=loss <= MAX_DRAWDOWN)} | {loss:.4%}, limit 20%'
         )
     return '\n'.join(lines)
 

@@ -180,7 +180,7 @@ delete it only if a tick says it cannot be read.
 #### One-time Activity Flex setup
 
 1. In IBKR Client Portal, open **Performance & Reports → Flex Queries**. Click **+** under **Activity Flex Query**. Name the query and select just the paper account. Keep the existing Trade Confirmation query for fills.
-2. Select the sections and fields below. Save each section. Use USD base currency, XML output, **Last Business Day** and date format `yyyyMMdd`. Include account IDs and keep all zero amounts. The client requests one date at a time.
+2. Select the sections and fields below. Save each section. Use USD base currency, XML output, **Last Business Day** and date format `yyyyMMdd`. Include account IDs, zero amounts and audit trail fields. Use `HHmmss` and a semicolon between date and time. The client requests one date at a time.
 3. Choose **Continue**, review and **Create**. Copy the new Activity **Query ID** into the existing `[flex]` section of the private `config/paper.toml` as `activity_query_id = "1234567"`, replacing the example digits. The program reuses `QT_FLEX_TOKEN` from the environment or ignored `.env`. `QT_FLEX_QUERY_ID` still identifies the Trade Confirmation query.
 
 | Activity section | Fields |
@@ -188,9 +188,13 @@ delete it only if a tick says it cannot be read.
 | Account Information | Account ID, base currency (`currency`) |
 | Net Asset Value (NAV) in Base | Report Date, Total, Cash, Stock |
 | Change in NAV | Starting Value, Ending Value, Commissions, Dividends, Withholding Tax, Deposits/Withdrawals, Interest, Change in Dividend Accruals, Change in Interest Accruals |
-| Change in Dividend Accruals | Ex Date, Conid, Quantity |
+| Change in Dividend Accruals | Currency, Ex Date, Pay Date, Conid, Quantity, Gross Amount, Tax, Code |
+| Cash Transactions, detail | Currency, Conid, Type, Date/Time, Amount, Code. Include dividends and withholding tax |
+| Trades, executions only | Currency, Conid, Level of Detail, IB Execution ID, Order Reference, IB Commission |
 
-IBKR documents [query setup](https://www.ibkrguides.com/brokerportal/performanceandstatements/activityflex.htm), [Change in NAV fields](https://www.ibkrguides.com/reportingreference/reportguide/changeinnav_fq.htm) and [date overrides](https://www.interactivebrokers.com/docs/web-api/flex-web-service/using-flex-web-service/generate-the-report).
+Where available, include Action ID, Transaction ID and Original Transaction ID for income. These identify the original debit when a refund arrives later. Keep the paper account's base currency in USD.
+
+IBKR documents [cash transactions](https://www.ibkrguides.com/reportingreference/reportguide/cash%20transactionsfq.htm), [accruals](https://www.ibkrguides.com/reportingreference/reportguide/change%20in%20dividend%20accrualsfq.htm), [trades](https://www.ibkrguides.com/reportingreference/reportguide/financialinformation_fq.htm), [query setup](https://www.ibkrguides.com/brokerportal/performanceandstatements/activityflex.htm), [Change in NAV fields](https://www.ibkrguides.com/reportingreference/reportguide/changeinnav_fq.htm) and [date overrides](https://www.interactivebrokers.com/docs/web-api/flex-web-service/using-flex-web-service/generate-the-report).
 
 #### Backfill and checks
 
@@ -221,16 +225,36 @@ and instruments when older batches lack a follow-up link. A successful exit
 means the command produced the report. Check each verdict, including
 "尚无数据" (insufficient evidence). See design section 7.1.
 
+#### Strategy capital and income
+
+Daily reports show strategy and model NAV, full account NAV, stock value,
+strategy cash, idle cash and strategy interest. The two readiness limits use
+strategy NAV. The ledger keeps the account totals for comparison. The strategy
+starts flat at `capital.cap`. Deposits and withdrawals belong to idle cash.
+Allocate interest by the opening fraction of cash inside the strategy.
+See design section 7.1 for the accrual and return calculations.
+
+Before changing the cap, backfill through the prior session under the old cap.
+Start the new cap with the next session. Both curves treat the difference as
+an opening transfer. Reimporting a day preserves its recorded cap. When
+backfilling across historical cap changes, supply the appropriate dated files
+with `--flex` under each period's configuration.
+
+The ledger keeps ex-date accruals and actual cash bookings in `paper_income`,
+and execution charges in `paper_commission`. A tax credit without a unique
+original withholding stays unresolved. Check the source records when the
+daily record check flags a missing link.
+
 #### Ledger upgrade and rollback
 
-The first import into a version 1 ledger automatically writes a private
-`<ledger>.v1-<unique-id>.bak` beside it. The importer holds a SQLite write
+The first import into a version 1 or 2 ledger automatically writes a private
+`<ledger>.v<old-version>-<unique-id>.bak` beside it. The importer holds a SQLite write
 reservation, flushes and verifies the copy before changing any tables.
-Backup failure stops the upgrade. The current build reads versions 1 and 2.
+Backup failure stops the upgrade. The current build reads versions 1, 2 and 3.
 
-1. Stop the scheduled agent and all writers using this ledger. Preserve the current version 2 ledger and configuration separately.
-2. Check the backup from that upgrade. Open it read-only with SQLite and verify `PRAGMA user_version` returns 1 and `PRAGMA integrity_check` returns `ok`. Compare all original tables with the stopped ledger, including orders, fills, differences and kill-switch events. If anything changed, keep version 2 and use a compatible build until those records are reconciled.
-3. If the original tables match, restore a copy of the backup at the ledger path with owner-only permissions. Restore the prior code and its matching configuration, which omits `activity_query_id`. Run `status` and verify the account state before restarting the scheduled agent.
+1. Stop the scheduled agent and all writers using this ledger. Preserve the current version 3 ledger and configuration separately.
+2. Check the backup from that upgrade. Open it read-only with SQLite and verify `PRAGMA user_version` returns the original version and `PRAGMA integrity_check` returns `ok`. Compare all original tables with the stopped ledger, including orders, fills, differences and kill-switch events. If anything changed, keep version 3 and use a compatible build until those records are reconciled.
+3. If the original tables match, restore a copy of the backup at the ledger path with owner-only permissions. Restore the prior code and its matching configuration. Remove `activity_query_id` from that configuration if the old build predates the option. Run `status` and verify the account state before restarting the scheduled agent.
 
 ## Paper tests
 

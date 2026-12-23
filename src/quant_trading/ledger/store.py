@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -19,7 +19,9 @@ lazy from collections.abc import Generator, Sequence
 lazy from pathlib import Path
 
 from quant_trading.common.records import (
+    Commission,
     DailyValue,
+    Distribution,
     Fill,
     IbIds,
     OrderTerms,
@@ -38,7 +40,7 @@ from quant_trading.orders.states import (
     check_order_transition,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_SECONDS = 5.0
 """How long a write waits for another connection before it fails."""
 _MAX_INTEGER = 2**63 - 1
@@ -203,7 +205,43 @@ CREATE TABLE paper_job (
     PRIMARY KEY (account, job, day, started)
 ) STRICT;
 """
-SCHEMA = ORIGINAL_SCHEMA + _PAPER_SCHEMA
+SUMMARY_SCHEMA = ORIGINAL_SCHEMA + _PAPER_SCHEMA
+_DETAIL_SCHEMA = """
+CREATE TABLE paper_cap (
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    capital TEXT NOT NULL,
+    PRIMARY KEY (account, day),
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+CREATE TABLE paper_income (
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    contract_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('accrual', 'cash')),
+    value_date TEXT NOT NULL,
+    dividend TEXT NOT NULL,
+    withholding TEXT NOT NULL,
+    ex_date TEXT,
+    pay_date TEXT,
+    action_id TEXT NOT NULL,
+    transaction_id TEXT NOT NULL,
+    original_id TEXT NOT NULL,
+    code TEXT NOT NULL,
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+CREATE TABLE paper_commission (
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    contract_id INTEGER NOT NULL,
+    execution_id TEXT NOT NULL,
+    order_ref TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    PRIMARY KEY (account, day, execution_id),
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+"""
+SCHEMA = SUMMARY_SCHEMA + _DETAIL_SCHEMA
 
 
 @dataclass(frozen=True, slots=True)
@@ -737,10 +775,10 @@ class Ledger:
     def _problem(connection: sqlite3.Connection) -> str:
         """Say what is wrong with an opened file, or return an empty string."""
         (version,) = connection.execute('PRAGMA user_version').fetchone()
-        if version not in (1, SCHEMA_VERSION):
+        if version not in (1, 2, SCHEMA_VERSION):
             return f'schema version {version}, not {SCHEMA_VERSION}'
         if _schema_of(connection) != _expected_schema(
-            ORIGINAL_SCHEMA if version == 1 else SCHEMA
+            {1: ORIGINAL_SCHEMA, 2: SUMMARY_SCHEMA, SCHEMA_VERSION: SCHEMA}[version]
         ):
             return "its tables are not the ledger's"
         (journal,) = connection.execute('PRAGMA journal_mode').fetchone()
@@ -764,13 +802,13 @@ class Ledger:
                 self._db.execute('ROLLBACK')
             raise
 
-    def needs_paper_upgrade(self) -> bool:
-        """Tell whether importing the first daily statement requires a backup."""
-        return self._db.execute('PRAGMA user_version').fetchone()[0] == 1
+    def version(self) -> int:
+        """Return the validated schema version in this transaction."""
+        return int(self._db.execute('PRAGMA user_version').fetchone()[0])
 
     def paper_launch(self, account: str) -> date | None:
         """Return the first expected session even if its report is missing."""
-        if self.needs_paper_upgrade():
+        if self.version() == 1:
             return None
         row = self._db.execute(
             'SELECT day FROM paper_launch WHERE account = ?', (account,)
@@ -779,7 +817,7 @@ class Ledger:
 
     def daily_values(self, account: str) -> dict[date, DailyValue]:
         """Read the account's imported sessions in date order."""
-        if self.needs_paper_upgrade():
+        if self.version() == 1:
             return {}
         values: dict[date, DailyValue] = {}
         for _, day, *amounts, contracts in self._db.execute(
@@ -790,7 +828,78 @@ class Ledger:
             values[session] = DailyValue(
                 session, *map(Decimal, amounts), ex_contracts=ex
             )
+        if self.version() == SCHEMA_VERSION:
+            self._read_details(account, values)
         return values
+
+    def _read_details(self, account: str, values: dict[date, DailyValue]) -> None:
+        for day, amount in self._db.execute(
+            'SELECT day, capital FROM paper_cap WHERE account = ?', (account,)
+        ):
+            session = date.fromisoformat(day)
+            values[session] = replace(values[session], capital=Decimal(amount))
+        for row in self._db.execute(
+            'SELECT * FROM paper_income WHERE account = ? ORDER BY rowid', (account,)
+        ):
+            session = date.fromisoformat(row[1])
+            item = Distribution(
+                row[2],
+                row[3],
+                date.fromisoformat(row[4]),
+                Decimal(row[5]),
+                Decimal(row[6]),
+                date.fromisoformat(row[7]) if row[7] else None,
+                date.fromisoformat(row[8]) if row[8] else None,
+                row[9],
+                row[10],
+                row[11],
+                row[12],
+            )
+            value = values[session]
+            values[session] = replace(value, distributions=(*value.distributions, item))
+        for _, day, contract, execution, order, amount in self._db.execute(
+            'SELECT * FROM paper_commission WHERE account = ? ORDER BY rowid',
+            (account,),
+        ):
+            session = date.fromisoformat(day)
+            value = values[session]
+            fee = Commission(contract, execution, order, Decimal(amount))
+            values[session] = replace(value, fees=(*value.fees, fee))
+
+    def _write_details(self, account: str, value: DailyValue, capital: Decimal) -> None:
+        day = value.day.isoformat()
+        self._db.execute(
+            'INSERT INTO paper_cap VALUES (?, ?, ?) ON CONFLICT (account, day) DO NOTHING',
+            (account, day, _amount('capital', capital)),
+        )
+        self._db.executemany(
+            'INSERT INTO paper_income VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (
+                    account,
+                    day,
+                    item.contract,
+                    item.kind,
+                    item.value_date.isoformat(),
+                    str(item.dividend),
+                    str(item.withholding),
+                    item.ex_date.isoformat() if item.ex_date else None,
+                    item.pay_date.isoformat() if item.pay_date else None,
+                    item.action,
+                    item.transaction,
+                    item.original,
+                    item.code,
+                )
+                for item in value.distributions
+            ],
+        )
+        self._db.executemany(
+            'INSERT INTO paper_commission VALUES (?, ?, ?, ?, ?, ?)',
+            [
+                (account, day, fee.contract, fee.execution, fee.order, str(fee.amount))
+                for fee in value.fees
+            ],
+        )
 
     def first_evaluation(self, account: str) -> date | None:
         """Return the earliest batch date available as launch evidence."""
@@ -802,7 +911,7 @@ class Ledger:
     def _backup_legacy(self, path: Path | None) -> None:
         """Snapshot the entire database under BEGIN IMMEDIATE before any schema write."""
         if path is None:
-            message = 'a version 1 backup is required before the paper upgrade'
+            message = 'a backup is required before the paper upgrade'
             raise BackfillError(message)
         data = self._db.serialize()
         with os.fdopen(
@@ -812,7 +921,7 @@ class Ledger:
             output.flush()
             os.fsync(output.fileno())
         if path.read_bytes() != data:
-            message = 'could not verify the version 1 backup'
+            message = 'could not verify the ledger backup'
             raise BackfillError(message)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
@@ -826,6 +935,7 @@ class Ledger:
         launch: date,
         days: Sequence[DailyValue],
         *,
+        capital: Decimal,
         backup: Path | None = None,
     ) -> int:
         """Upgrade and insert together. Exact repeats are inert, conflicts roll back."""
@@ -835,9 +945,11 @@ class Ledger:
             if not days or (first and launch > first):
                 message = 'supply statements and a launch no later than the first batch'
                 raise BackfillError(message)
-            if self.needs_paper_upgrade():
+            version = self.version()
+            if version < SCHEMA_VERSION:
                 self._backup_legacy(backup)
-                for statement in _PAPER_SCHEMA.split(';'):
+                migration = (_PAPER_SCHEMA if version == 1 else '') + _DETAIL_SCHEMA
+                for statement in migration.split(';'):
                     if statement.strip():
                         self._db.execute(statement)
                 self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
@@ -850,28 +962,70 @@ class Ledger:
             )
             known = self.daily_values(account)
             for value in days:
-                if value.day < launch or known.get(value.day, value) != value:
-                    message = (
-                        f'pre-launch or conflicting Activity statement on {value.day}'
+                previous = known.get(value.day)
+                if self._add_day(account, launch, value, previous, capital):
+                    known[value.day] = replace(
+                        value,
+                        capital=previous.capital
+                        if previous and previous.capital
+                        else capital,
                     )
-                    raise BackfillError(message)
-                if value.day in known:
-                    continue
-                contracts = value.ex_contracts
-                self._db.execute(
-                    'INSERT INTO paper_day VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                    (
-                        account,
-                        value.day.isoformat(),
-                        *map(str, astuple(value)[1:-1]),
-                        None
-                        if contracts is None
-                        else ' '.join(map(str, sorted(contracts))),
-                    ),
-                )
-                known[value.day] = value
-                inserted += 1
+                    inserted += 1
         return inserted
+
+    def _add_day(
+        self,
+        account: str,
+        launch: date,
+        value: DailyValue,
+        previous: DailyValue | None,
+        capital: Decimal,
+    ) -> bool:
+        """Fill absent sections without replacing earlier details, totals or caps."""
+        expected = value
+        if previous:
+            expected = replace(
+                value,
+                capital=previous.capital,
+                distributions=value.distributions if previous.distributions else (),
+                fees=value.fees if previous.fees else (),
+            )
+        if value.day < launch or (previous and previous != expected):
+            message = f'pre-launch or conflicting Activity statement on {value.day}'
+            raise BackfillError(message)
+        if previous and previous.capital is not None:
+            value = replace(
+                value,
+                distributions=() if previous.distributions else value.distributions,
+                fees=() if previous.fees else value.fees,
+            )
+            if not value.distributions and not value.fees:
+                return False
+        if not previous:
+            contracts = value.ex_contracts
+            self._db.execute(
+                'INSERT INTO paper_day VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    account,
+                    value.day.isoformat(),
+                    str(value.opening),
+                    str(value.nav),
+                    str(value.cash),
+                    str(value.stock),
+                    str(value.commissions),
+                    str(value.dividends),
+                    str(value.withholding),
+                    str(value.flows),
+                    str(value.interest),
+                    str(value.dividend_change),
+                    str(value.interest_change),
+                    None
+                    if contracts is None
+                    else ' '.join(map(str, sorted(contracts))),
+                ),
+            )
+        self._write_details(account, value, capital)
+        return True
 
     def record_paper_job(self, account: str, job: PaperJob) -> None:
         """Append an outcome after the scheduler has made its retry decision."""
@@ -892,7 +1046,7 @@ class Ledger:
 
     def paper_jobs(self, account: str) -> list[PaperJob]:
         """Return attempts in start order. Old ledgers have no history."""
-        if self.needs_paper_upgrade():
+        if self.version() == 1:
             return []
         return [
             PaperJob(

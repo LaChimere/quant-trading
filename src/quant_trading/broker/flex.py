@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 lazy from collections.abc import Callable, Iterable, Mapping
 lazy from pathlib import Path
 
-from quant_trading.common.records import DailyValue
+from quant_trading.common.records import Commission, DailyValue, Distribution
 from quant_trading.orders.planning import Side
 
 _SERVICE = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
@@ -40,6 +40,7 @@ REQUEST_SECONDS = 15.0
 WAITS = (2.0, 3.0, 5.0, 8.0, 12.0)
 """Seconds before each try to fetch the statement; IB allows 10 requests a minute."""
 MAX_BYTES = 20_000_000
+_CONTRACT_DIGITS = 12
 MAX_SECRET = 128
 EXECUTION = 'EXECUTION'
 _SUMMARY_LEVELS = frozenset({'ORDER', 'SYMBOL_SUMMARY'})
@@ -278,25 +279,102 @@ def _one(parent: ET.Element, path: str) -> ET.Element:
     return rows[0]
 
 
-def _ex_contracts(statement: ET.Element, day: date) -> frozenset[int] | None:
+def _contract(row: ET.Element) -> int:
+    text = _field(row, 'conid')
+    if not (
+        text.isascii()
+        and text.isdigit()
+        and len(text) <= _CONTRACT_DIGITS
+        and int(text) > 0
+    ):
+        message = 'invalid Activity instrument'
+        raise FlexError(message)
+    return int(text)
+
+
+def _currency(row: ET.Element) -> None:
+    if _field(row, 'currency') != 'USD':
+        message = 'expected USD in Activity detail'
+        raise FlexError(message)
+
+
+def _accruals(
+    statement: ET.Element, day: date
+) -> tuple[frozenset[int] | None, list[Distribution]]:
     if statement.find('ChangeInDividendAccruals') is None:
-        return None
+        return None, []
     contracts: set[int] = set()
+    accruals: list[Distribution] = []
     for row in _one(statement, 'ChangeInDividendAccruals'):
         if row.tag != 'ChangeInDividendAccrual':
             message = 'unexpected dividend accrual row'
             raise FlexError(message)
-        if (
-            _day(_field(row, 'exDate'), 'ex date') != day
-            or _number(row, 'quantity') <= 0
-        ):
+        ex = _day(_field(row, 'exDate'), 'ex date')
+        contract = _contract(row)
+        if ex == day and _number(row, 'quantity') > 0 and row.get('code') != 'Re':
+            contracts.add(contract)
+        if row.get('grossAmount') is None:
+            continue  # Legacy exports contain only the held contracts.
+        _currency(row)
+        accruals.append(
+            Distribution(
+                contract,
+                'accrual',
+                day,
+                _number(row, 'grossAmount'),
+                _number(row, 'tax'),
+                ex_date=ex,
+                pay_date=_day(_field(row, 'payDate'), 'pay date'),
+                action=row.get('actionID', ''),
+                transaction=row.get('transactionID', ''),
+                code=_field(row, 'code'),
+            )
+        )
+    return frozenset(contracts), accruals
+
+
+def _payments(statement: ET.Element) -> list[Distribution]:
+    payments: list[Distribution] = []
+    for row in statement.findall('CashTransactions/CashTransaction'):
+        kind = _field(row, 'type')
+        if kind not in {'Dividends', 'Withholding Tax'}:
             continue
-        contract = _field(row, 'conid')
-        if not (contract.isascii() and contract.isdigit() and int(contract) > 0):
-            message = 'invalid dividend contract'
+        _currency(row)
+        amount = _number(row, 'amount')
+        paid = _day(_field(row, 'dateTime').partition(';')[0], 'payment date')
+        payments.append(
+            Distribution(
+                _contract(row),
+                'cash',
+                paid,
+                amount if kind == 'Dividends' else Decimal(0),
+                amount if kind == 'Withholding Tax' else Decimal(0),
+                action=row.get('actionID', ''),
+                transaction=row.get('transactionID', ''),
+                original=row.get('originalTransactionID')
+                or row.get('origTransactionID', ''),
+                code=row.get('code', ''),
+            )
+        )
+    return payments
+
+
+def _commissions(statement: ET.Element) -> tuple[Commission, ...]:
+    charges: list[Commission] = []
+    for row in statement.findall('Trades/Trade'):
+        if _field(row, 'levelOfDetail') != EXECUTION:
+            message = 'select executions only in Activity Trades'
             raise FlexError(message)
-        contracts.add(int(contract))
-    return frozenset(contracts)
+        _currency(row)
+        charges.append(
+            Commission(
+                _contract(row),
+                _field(row, 'ibExecID'),
+                _field(row, 'orderReference'),
+                _number(row, 'ibCommission'),
+            )
+        )
+    return tuple(charges)
 
 
 def _daily_value(statement: ET.Element, account: str) -> DailyValue:
@@ -318,6 +396,7 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
     ):
         message = f'Activity date or NAV mismatch on {day}'
         raise FlexError(message)
+    contracts, accruals = _accruals(statement, day)
     return DailyValue(
         day,
         _number(change, 'startingValue'),
@@ -331,7 +410,9 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
         _number(change, 'interest'),
         _number(change, 'changeInDividendAccruals'),
         _number(change, 'changeInInterestAccruals'),
-        _ex_contracts(statement, day),
+        contracts,
+        tuple(accruals + _payments(statement)),
+        _commissions(statement),
     )
 
 

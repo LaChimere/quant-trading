@@ -7,6 +7,33 @@ lazy from decimal import Decimal
 
 
 @dataclass(frozen=True, slots=True)
+class Distribution:
+    """An accrual or cash booking. A refund keeps the reference IB supplied."""
+
+    contract: int
+    kind: str
+    value_date: date
+    dividend: Decimal
+    withholding: Decimal
+    ex_date: date | None = None
+    pay_date: date | None = None
+    action: str = ''
+    transaction: str = ''
+    original: str = ''
+    code: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class Commission:
+    """One Activity execution's signed USD charge and link to its order."""
+
+    contract: int
+    execution: str
+    order: str
+    amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class DailyValue:
     """One paper session in USD. Retain Flex signs, including tax refunds."""
 
@@ -24,6 +51,10 @@ class DailyValue:
     interest_change: Decimal
     ex_contracts: frozenset[int] | None
     """Held contracts going ex-dividend, or None if the section was omitted."""
+    distributions: tuple[Distribution, ...] = ()
+    fees: tuple[Commission, ...] = ()
+    capital: Decimal | None = None
+    """The configured cap when the statement was first attributed."""
 
 
 @dataclass(frozen=True, slots=True)

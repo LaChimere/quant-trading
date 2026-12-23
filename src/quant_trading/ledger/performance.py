@@ -34,6 +34,8 @@ class Execution:
     manual: bool = False
     follows: str | None = None
     strategies: frozenset[str] = frozenset()
+    order: str = ''
+    executions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +47,7 @@ class Comparison:
     model: Decimal
     daily: Decimal
     cumulative: Decimal
+    allocation: StrategyDay
 
 
 class MissingEvidenceError(ValueError):
@@ -94,6 +97,8 @@ def _execution(
         targets[contract],
         record.terms == MARKET_ON_OPEN,
         record.state is OrderState.FILLED,
+        order=record.client_order_id,
+        executions=tuple(fill.execution_id for fill in fills),
         manual=manual,
         follows=follows,
         strategies=frozenset(
@@ -147,23 +152,65 @@ def _prices(
     return prices
 
 
-def _growth(ending: Decimal, previous: Decimal, flow: Decimal, day: date) -> Decimal:
-    if previous <= 0 or ending - flow <= 0:
-        message = f'non-positive capital on {day}'
-        raise MissingEvidenceError(message)
-    return (ending - flow) / previous
+@dataclass(frozen=True, slots=True)
+class StrategyDay:
+    """Daily balances attributable to the strategy, including its accruals."""
+
+    statement: DailyValue
+    opening: Decimal
+    nav: Decimal
+    cash: Decimal
+    interest: Decimal
+    transfer: Decimal
+
+    @property
+    def idle_cash(self) -> Decimal:
+        """Return the residual cash outside the strategy."""
+        return self.statement.cash - self.cash
+
+
+def strategy_days(values: list[DailyValue]) -> list[StrategyDay]:
+    """Strip external flows and idle interest. Allocate a cap change before returns."""
+    result: list[StrategyDay] = []
+    total_cash = values[0].opening
+    cash = nav = cap = accrued = Decimal(0)
+    for value in values:
+        if value.capital is None:
+            message = f'missing recorded cap on {value.day}, backfill this session'
+            raise MissingEvidenceError(message)
+        transfer = value.capital - cap
+        cap = value.capital
+        opening = nav + transfer
+        cash += transfer
+        fraction = (
+            min(max(cash, Decimal(0)), total_cash) / total_cash
+            if total_cash > 0
+            else Decimal(0)
+        )
+        total_interest = value.interest + value.interest_change
+        interest = fraction * total_interest
+        # Flex cash already includes trade proceeds, fees and paid income.
+        cash += value.cash - total_cash - value.flows - value.interest * (1 - fraction)
+        accrued += value.dividend_change + value.interest_change * fraction
+        nav = cash + value.stock + accrued
+        total_cash = value.cash
+        if opening <= 0:
+            message = f'non-positive opening strategy capital on {value.day}'
+            raise MissingEvidenceError(message)
+        result.append(StrategyDay(value, opening, nav, cash, interest, transfer))
+    return result
 
 
 def drawdown(values: list[DailyValue]) -> Decimal:
-    """Measure the largest fall from a daily peak, excluding end-of-day flows."""
+    """Include the launch peak and remove transfers from strategy returns."""
     peak = growth = Decimal(1)
     worst = Decimal(0)
-    previous = values[0].opening
-    for value in values:
-        growth *= _growth(value.nav, previous, value.flows, value.day)
+    for item in strategy_days(values):
+        if item.nav <= 0:
+            return Decimal(1)
+        growth *= item.nav / item.opening
         peak = max(peak, growth)
         worst = max(worst, 1 - growth / peak)
-        previous = value.nav
     return worst
 
 
@@ -179,18 +226,19 @@ def replay(
     for trade in trades:
         by_day[trade.day].append(trade)
     positions: Counter[int] = Counter()
-    cash = previous = values[0].opening
+    cash = previous = Decimal(0)
     relative = Decimal(1)
     result: list[Comparison] = []
-    for value in values:
+    for allocation in strategy_days(values):
+        value = allocation.statement
         day = value.day
+        previous += allocation.transfer
         cash += (
-            value.flows
+            allocation.transfer
             + value.dividends
             + value.withholding
-            + value.interest
             + value.dividend_change
-            + value.interest_change
+            + allocation.interest
         )
         try:
             for trade in by_day[day]:
@@ -214,12 +262,20 @@ def replay(
         if bool(value.stock) != any(positions.values()):
             message = f'position history incomplete on {day}'
             raise MissingEvidenceError(message)
-        actual_growth = _growth(value.nav, value.opening, value.flows, day)
-        model_growth = _growth(model, previous, value.flows, day)
+        if previous <= 0 or model <= 0:
+            message = f'non-positive model capital on {day}'
+            raise MissingEvidenceError(message)
+        actual_growth = allocation.nav / allocation.opening
+        model_growth = model / previous
         relative *= actual_growth / model_growth
         result.append(
             Comparison(
-                day, value.nav, model, actual_growth - model_growth, relative - 1
+                day,
+                allocation.nav,
+                model,
+                actual_growth - model_growth,
+                relative - 1,
+                allocation,
             )
         )
         previous = model

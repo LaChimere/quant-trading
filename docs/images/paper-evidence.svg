@@ -21,7 +21,7 @@
     <text x="128" y="111">Scheduled job outcomes</text>
     <text x="128" y="176">IB daily bars</text>
     <text x="428" y="45" font-weight="bold">Paper ledger</text>
-    <text x="428" y="73">NAV and cash flows</text>
+    <text x="428" y="73">NAV, cap and cash flows</text>
     <text x="428" y="97">Targets, orders and fills</text>
     <text x="428" y="119">Jobs and differences</text>
     <text x="428" y="176">Model NAV replay</text>
@@ -29,7 +29,7 @@
     <text x="730" y="75">Session coverage</text>
     <text x="730" y="99">Path counts</text>
     <text x="730" y="123">Four weeks of operations</text>
-    <text x="730" y="147">Cumulative deviation</text>
-    <text x="730" y="171">Maximum drawdown</text>
+    <text x="730" y="147">Strategy NAV deviation</text>
+    <text x="730" y="171">Strategy drawdown</text>
   </g>
 </svg>
