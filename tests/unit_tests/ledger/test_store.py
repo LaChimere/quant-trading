@@ -1580,9 +1580,12 @@ def test_the_tables_do_not_change_without_a_new_schema_version():
     assert hashlib.sha256(ledger_module.VALIDATED_SCHEMA.encode()).hexdigest() == (
         '266d6fa8bda20f3a6a8ecd61a86a3da064b642747fec0b818fd8b666c96b3b30'
     )
+    assert hashlib.sha256(ledger_module.AUDITED_SCHEMA.encode()).hexdigest() == (
+        '12318e539c48963b7fbdbb685627ea4ad63b6f9b9e97f9314eb9189db3f7f655'
+    )
     assert (SCHEMA_VERSION, digest) == (
-        5,
-        '12318e539c48963b7fbdbb685627ea4ad63b6f9b9e97f9314eb9189db3f7f655',
+        6,
+        '0d5e9568ca444629478f5888a7ce23a85beab143ba5afd2a59b4d0f1f952b988',
     )
 
 

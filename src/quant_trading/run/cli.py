@@ -17,7 +17,7 @@ import subprocess
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, override
 lazy from collections.abc import Sequence
 lazy from datetime import datetime
 lazy from typing import TextIO
@@ -145,6 +145,22 @@ def _reason(text: str) -> str:
     return text
 
 
+class _Once(argparse.Action):
+    """Reject ambiguous single-event arguments before opening the ledger."""
+
+    @override
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f'{option_string} may be supplied only once')
+        setattr(namespace, self.dest, values)
+
+
 def _paper_arguments(command: argparse.ArgumentParser, name: str) -> None:
     if name == paper.BACKFILL:
         command.add_argument(
@@ -157,15 +173,30 @@ def _paper_arguments(command: argparse.ArgumentParser, name: str) -> None:
             help='local XML files or directories instead of the configured Activity query',
         )
     if name == paper.CAP:
-        command.add_argument('--effective', type=date.fromisoformat, required=True)
-    if name == paper.CONFIRM:
-        command.add_argument('--day', type=date.fromisoformat, required=True)
-        command.add_argument('--reason', type=_reason, required=True)
-        kind = command.add_mutually_exclusive_group(required=True)
-        kind.add_argument('--adjustment', type=_difference)
-        kind.add_argument('--statement', type=Path)
         command.add_argument(
-            '--cash-change', help='signed USD impact of an adjustment (default 0)'
+            '--effective', type=date.fromisoformat, required=True, action=_Once
+        )
+        command.add_argument(
+            '--replace', type=date.fromisoformat, action=_Once, metavar='OLD-DATE'
+        )
+        command.add_argument('--reason', type=_reason, action=_Once)
+    if name == paper.CONFIRM:
+        command.add_argument(
+            '--day', type=date.fromisoformat, required=True, action=_Once
+        )
+        command.add_argument('--reason', type=_reason, required=True, action=_Once)
+        command.add_argument(
+            '--replace', type=_difference, action=_Once, metavar='CONFIRMATION-ID'
+        )
+        kind = command.add_mutually_exclusive_group(required=True)
+        kind.add_argument('--adjustment', type=_difference, action=_Once)
+        kind.add_argument('--statement', type=Path, action=_Once)
+        kind.add_argument('--refund', type=_difference, action=_Once, metavar='NUMBER')
+        command.add_argument('--withholding', action=_Once, metavar='YYYY-MM-DD/NUMBER')
+        command.add_argument(
+            '--cash-change',
+            action=_Once,
+            help='signed USD impact of an adjustment (default 0)',
         )
     if name == paper.READINESS:
         command.add_argument(
@@ -266,6 +297,12 @@ def _resolve_arguments(command: argparse.ArgumentParser) -> None:
 
 def _adjust_arguments(command: argparse.ArgumentParser) -> None:
     """Add what the owner says happened: its kind, evidence, changes and differences."""
+    command.add_argument(
+        '--day',
+        type=date.fromisoformat,
+        action=_Once,
+        help='event session in Eastern time',
+    )
     command.add_argument(
         '--kind',
         required=True,
@@ -412,6 +449,7 @@ def _under_lock(
                     arguments.evidence,
                     tuple(arguments.change),
                     tuple(arguments.closes),
+                    arguments.day,
                 ),
             )
         return rebalance(context, _manual(arguments.manual_target))

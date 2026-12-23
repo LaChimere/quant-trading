@@ -1369,5 +1369,5 @@ def test_an_incomplete_v3_history_requires_final_activity_proof(tmp_path: Path):
             capital=Decimal(20000),
             backup=tmp_path / 'backup',
         )
-        assert ledger.version() == 5
+        assert ledger.version() == 6
         assert ledger.daily_values(ACCOUNT)[FRIDAY].generated is not None

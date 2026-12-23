@@ -445,6 +445,10 @@ def _check_activity_fields(statement: ET.Element, change: ET.Element) -> None:
         'changeInDividendAccruals',
         'changeInInterestAccruals',
         'mtm',
+        'assetTransfers',
+        'twr',
+        'realized',
+        'changeInUnrealized',
     }
     for name in change.attrib.keys() - included:
         if not re.fullmatch('[A-Za-z][A-Za-z0-9]{0,49}', name):
@@ -511,6 +515,9 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
         contracts,
         tuple(accruals + _payments(statement)),
         _commissions(statement),
+        asset_transfer=_activity_amount(change, 'assetTransfers')
+        if change.get('assetTransfers')
+        else None,
         generated=generated,
         interest_balance=interest,
         dividend_balance=dividends,

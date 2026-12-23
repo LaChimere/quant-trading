@@ -60,6 +60,7 @@ class DailyValue:
     dividend_balance: Decimal | None = None
     cash_section: bool = False
     trades_section: bool = False
+    asset_transfer: Decimal | None = None
     limit: Decimal | None = None
     """Dated configured limit. Capital holds the actual available amount."""
 

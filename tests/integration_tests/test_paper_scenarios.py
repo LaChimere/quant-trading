@@ -31,7 +31,7 @@ from quant_trading.orders.states import BatchState, OrderState, Source
 from quant_trading.run import paper
 from quant_trading.run.config import load_config
 from quant_trading.run.schedule import exchange_sessions
-from tests.e2e_tests.scenario import ACCOUNT, SPY, Scene, eastern
+from tests.e2e_tests.scenario import ACCOUNT, QQQ, SPY, Scene, eastern
 from tests.integration_tests import test_paper_evidence as fixtures
 
 FIRST = date(2026, 10, 30)
@@ -59,7 +59,13 @@ class Trial:
     """A real ledger, synthetic XML and checked daily bars, with one fault per case."""
 
     def __init__(self, folder: Path, seed: int, event: str) -> None:
-        self.scene = Scene(folder)
+        self.scene = Scene(folder, second_instrument=event == 'lost-buy')
+        if event == 'lost-buy':
+            self.scene.config.write_text(
+                self.scene.config.read_text().replace(
+                    'yahoo_symbol = "QQQ"', 'yahoo_symbol = "SGOV"'
+                )
+            )
         self.config = load_config(self.scene.config)
         self.config.paths.snapshots.mkdir(parents=True)
         self.days = [s.day for s in exchange_sessions(FIRST, LAST)]
@@ -68,6 +74,11 @@ class Trial:
         self.price = Decimal(rng.randint(81, 115))
         self.size = rng.randint(70, 115)
         self.trim = rng.randint(5, 20)
+        if event == 'free-shares':
+            self.size = rng.randint(120, 135)
+            self.price = Decimal(rng.randint(100, 115))
+        self.arrival = rng.randint(50, 85)
+        self.adjustment = 0
         self.fault_day = rng.choice(self.days[-12:-2])
         self.mark = (
             Decimal(rng.randint(1, 3)) / 100 if event == 'rounding' else Decimal(0)
@@ -92,6 +103,32 @@ class Trial:
                 'cancelled',
             ):
                 self._batch(ledger, Trade(date(2026, 11, 27), -held, 0, event))
+            if event == 'lost-buy':
+                self._batch(ledger, Trade(date(2026, 12, 4), -held, 0, 'rotate'))
+            if event in ('free-shares', 'bad-cash'):
+                self.adjustment = ledger.record_adjustment(
+                    Adjustment(
+                        ACCOUNT,
+                        eastern(LAST, '12:00'),
+                        AdjustmentSource.OWNER,
+                        'transfer',
+                        SPY,
+                        self.arrival,
+                        'invented delivery',
+                    )
+                )
+            if event == 'bad-cash':
+                ledger.record_adjustment(
+                    Adjustment(
+                        ACCOUNT,
+                        eastern(LAST, '12:01'),
+                        AdjustmentSource.OWNER,
+                        'correction',
+                        SPY,
+                        -self.arrival,
+                        'invented offset',
+                    )
+                )
             if event == 'pending':
                 self._batch(ledger, Trade(date(2026, 12, 8), 1, held + 1, 'manual'))
             self._jobs(ledger)
@@ -102,6 +139,11 @@ class Trial:
         ref = trade.name + '-1'
         manual = trade.outcome == 'manual'
         side = Side.BUY if trade.quantity > 0 else Side.SELL
+        targets = [
+            Target('manual' if manual else 'spy-ma', SPY, trade.target, self.price)
+        ]
+        if trade.outcome == 'rotate':
+            targets.append(Target('spy-ma', QQQ, self.size, self.price))
         ledger.create_batch(
             NewBatch(
                 trade.name,
@@ -114,11 +156,7 @@ class Trial:
                 1,
                 self.config.file_hash,
                 (SnapshotUse(SPY, 'trades', 'test'),),
-                (
-                    Target(
-                        'manual' if manual else 'spy-ma', SPY, trade.target, self.price
-                    ),
-                ),
+                tuple(targets),
                 (NewOrder(ref, Order(SPY, side, abs(trade.quantity)), MARKET_ON_OPEN),),
             ),
             at=at,
@@ -187,6 +225,8 @@ class Trial:
             )
 
     def _close(self, day: date) -> Decimal:
+        if self.event == 'free-shares' and day == LAST:
+            return self.price * Decimal('0.45')
         return self.price - self.drop if day >= date(2026, 11, 30) else self.price
 
     def bars(self) -> None:
@@ -204,6 +244,22 @@ class Trial:
             bars=bars,
             downloaded_at=NOW,
         )
+
+        if self.event == 'lost-buy':
+            rally = [
+                Bar(day, self.price, self.price, self.price, self.price)
+                for day in self.days
+            ]
+            for index, day in enumerate(self.days):
+                if day >= date(2026, 12, 14):
+                    rally[index] = Bar(day, *[self.price * Decimal('1.20')] * 4)
+            write_snapshot(
+                self.config.paths.snapshots,
+                contract_id=QQQ,
+                series=Series.TRADES,
+                bars=rally,
+                downloaded_at=NOW,
+            )
 
     def statements(self) -> dict[date, str]:
         """Construct cash independently from the model, using only executed quantities."""
@@ -226,6 +282,8 @@ class Trial:
             income = 200 if self.event == 'income' and day == self.fault_day else 0
             cash += income
             stock = shares * (self._close(day) + self.mark)
+            if day == LAST and self.event == 'free-shares':
+                stock += self.arrival * self._close(day)
             if day == LAST and self.event == 'adjustment':
                 stock += self.price
                 cash -= self.price
@@ -277,6 +335,9 @@ class Trial:
 
 FAULTS = {
     'missing': {1, 4, 5},
+    'free-shares': {4, 5},
+    'bad-cash': {4, 5},
+    'lost-buy': {3, 4},
     'failed': {3},
     'late-failure': {3},
     'skipped': {4},
@@ -300,12 +361,49 @@ def cases() -> list[tuple[int, str]]:
     return result
 
 
+def _check_exceptions(trial: Trial, event: str) -> list[str]:
+    if event == 'bad-cash':
+        with patch.object(fixtures, 'NOW', NOW):
+            status, message = fixtures.run(
+                trial.scene,
+                'paper-confirm',
+                '--day',
+                str(LAST),
+                '--adjustment',
+                str(trial.adjustment),
+                '--cash-change',
+                '-500',
+                '--reason',
+                'incorrect cash',
+            )
+        assert status == 1, trial.step
+        assert 'expected' in message, trial.step
+    lines = trial.run('paper-readiness').splitlines()
+    if event == 'lost-buy':
+        assert 'FAIL' in lines[3], trial.step
+        assert 'FAIL' in lines[4], trial.step
+    if event == 'free-shares':
+        trial.run(
+            'paper-confirm',
+            '--day',
+            str(LAST),
+            '--adjustment',
+            str(trial.adjustment),
+            '--reason',
+            'verified transfer',
+        )
+        after = trial.run('paper-readiness').splitlines()
+        assert '含人工确认' in after[5], trial.step
+        assert 'FAIL' in after[5], trial.step
+    return lines
+
+
 @pytest.mark.parametrize(('seed', 'event'), cases())
 def test_seeded_paper_history(tmp_path: Path, seed: int, event: str):
     """One fault per history keeps the failure report directly reproducible."""
     trial = Trial(tmp_path, seed, event)
     trial.load()
-    lines = trial.run('paper-readiness').splitlines()
+    lines = _check_exceptions(trial, event)
     if event in FAULTS:
         for number in FAULTS[event]:
             assert ' PASS' not in lines[number], (trial.step, lines[number])
@@ -484,7 +582,6 @@ def test_later_retry_is_not_counted_before_it_finishes(tmp_path: Path):
 @pytest.mark.parametrize(
     'name',
     [
-        'assetTransfers',
         'brokerFees',
         'withholding871m',
         'billPay',
@@ -647,10 +744,290 @@ def test_v4_upgrade_preserves_old_limits_and_rejects_retroactive_changes(
             Decimal(25000),
             backup=tmp_path / 'old.bak',
         )
-        assert ledger.version() == 5
+        assert ledger.version() == 6
         values = ledger.daily_values(ACCOUNT)
         assert values[FIRST].limit == 20000
         assert values[LAST].limit == 22000
     assert fixtures.run(scene, 'paper-cap', '--effective', str(LAST))[0] == 1
     with closing(Ledger.open_read_only(tmp_path / 'old.bak')) as ledger:
         assert ledger.version() == 4
+
+
+def test_adjustment_cash_must_match_the_statement_and_can_be_corrected(tmp_path: Path):
+    """A later entry may confirm a Friday event. Superseding a legacy typo retains its evidence."""
+    trial = Trial(tmp_path, SEED, 'adjustment')
+    trial.load()
+    with closing(trial.scene.ledger()) as ledger:
+        key = ledger.record_adjustment(
+            Adjustment(
+                ACCOUNT,
+                eastern(LAST + timedelta(days=1), '12:00'),
+                AdjustmentSource.OWNER,
+                'transfer',
+                SPY,
+                1,
+                'later record',
+            )
+        )
+    args = [
+        'paper-confirm',
+        '--day',
+        str(LAST),
+        '--adjustment',
+        str(key),
+        '--reason',
+        'delayed record',
+    ]
+    with patch.object(fixtures, 'NOW', eastern(LAST + timedelta(days=3), '12:00')):
+        status, message = fixtures.run(trial.scene, *args, '--cash-change', '-500')
+        assert status == 1
+        assert f'expected -{trial.price}' in message
+        assert (
+            fixtures.run(trial.scene, *args, '--cash-change', str(-trial.price))[0] == 0
+        )
+    with closing(sqlite3.connect(trial.config.paths.ledger)) as db:
+        db.execute(
+            "UPDATE paper_exception SET cash='-500' WHERE adjustment_id=?", (key,)
+        )
+        db.commit()
+    assert 'strategy deviation 尚无数据' in trial.run('paper-readiness')
+    trial.run(*args, '--cash-change', str(-trial.price), '--replace', '1')
+    output = trial.run('paper-readiness')
+    assert 'strategy deviation PASS' in output
+    assert 'superseded by #2' in output
+    assert '含人工确认 1 项' in output.splitlines()[5]
+    assert 'superseded by #2' in trial.run('paper-replay')
+
+
+def test_new_limit_replaces_wrong_date_and_retains_history(tmp_path: Path):
+    """The prior and corrected effective dates remain visible."""
+    trial = Trial(tmp_path, SEED, 'control')
+    trial.bars()
+    rows = trial.statements()
+    trial.backfill([text for day, text in rows.items() if day < date(2026, 12, 4)])
+    cfg = trial.scene.config
+    cfg.write_text(cfg.read_text().replace('cap = "20000"', 'cap = "22000"'))
+    trial.run('paper-cap', '--effective', '2072-12-05')
+    trial.run(
+        'paper-cap',
+        '--effective',
+        '2026-12-05',
+        '--replace',
+        '2072-12-05',
+        '--reason',
+        'wrong year',
+    )
+    trial.backfill(list(rows.values()))
+    with closing(trial.scene.ledger()) as ledger:
+        assert ledger.daily_values(ACCOUNT)[LAST].capital == 22000
+    for command in ('paper-readiness', 'paper-replay'):
+        out = trial.run(command)
+        assert '2072-12-05' in out
+        assert 'superseded' in out
+        assert '2026-12-05' in out
+        assert 'wrong year' in out
+
+
+def test_duplicate_identifiers_are_refused_atomically(tmp_path: Path):
+    """A repeated option cannot silently select the last adjustment."""
+    trial = Trial(tmp_path, SEED, 'control')
+    trial.load()
+    with closing(trial.scene.ledger()) as ledger:
+        for quantity in (1, -1):
+            ledger.record_adjustment(
+                Adjustment(
+                    ACCOUNT,
+                    eastern(LAST, '12:00'),
+                    AdjustmentSource.OWNER,
+                    'correction',
+                    SPY,
+                    quantity,
+                    'record',
+                )
+            )
+    with pytest.raises(SystemExit) as stopped:
+        fixtures.run(
+            trial.scene,
+            'paper-confirm',
+            '--day',
+            str(LAST),
+            '--reason',
+            'two items',
+            '--adjustment',
+            '1',
+            '--adjustment',
+            '2',
+        )
+    assert stopped.value.code == 2
+    with closing(trial.scene.ledger()) as ledger:
+        assert ledger.paper_exceptions(ACCOUNT) == []
+
+
+def test_refund_without_references_can_be_linked_and_replaced(tmp_path: Path):
+    """The operator links the credit to a specific earlier debit in the same instrument."""
+    trial = Trial(tmp_path, SEED, 'control')
+    trial.bars()
+    rows = trial.statements()
+    original = trial.days[-3]
+    for day, amount in [(original, -3), (trial.days[-2], -3), (LAST, 3)]:
+        rows[day] = (
+            rows[day]
+            .replace('withholdingTax="0"', f'withholdingTax="{amount}"')
+            .replace(
+                '</FlexStatement>',
+                f'<CashTransactions><CashTransaction currency="USD" type="Withholding Tax" '
+                f'conid="{SPY}" amount="{amount}" dateTime="{day:%Y%m%d}"/></CashTransactions></FlexStatement>',
+            )
+        )
+    trial.backfill(list(rows.values()))
+    before = trial.run('paper-readiness')
+    assert 'unmatched tax credit' in before
+    assert 'strategy drawdown 尚无数据' in before
+    args = (
+        'paper-confirm',
+        '--day',
+        str(LAST),
+        '--refund',
+        '1',
+        '--reason',
+        'checked withholding notice',
+    )
+    trial.run(*args, '--withholding', f'{original}/1')
+    after = trial.run('paper-readiness')
+    assert 'daily records PASS' in after
+    assert '含人工确认 1 项' in after.splitlines()[5]
+    assert f'original withholding {original}' in trial.run('paper-replay')
+    trial.run(*args, '--withholding', f'{trial.days[-2]}/1', '--replace', '1')
+    result = trial.run('paper-replay')
+    assert 'superseded by #2' in result
+    assert f'original withholding {trial.days[-2]}' in result
+
+
+def test_optional_display_metrics_are_ignored():
+    """Summary statistics and P&L attribution do not add cash."""
+    text = fixtures.STATEMENT.replace(
+        '<ChangeInNAV ', '<ChangeInNAV twr="1" realized="2" changeInUnrealized="-3" '
+    )
+    assert activity_days(fixtures.xml(text), ACCOUNT) == activity_days(
+        fixtures.xml(fixtures.STATEMENT), ACCOUNT
+    )
+
+
+def test_asset_transfer_is_not_strategy_profit(tmp_path: Path):
+    """A reported transfer still requires an adjustment and confirmation."""
+    trial = Trial(tmp_path, SEED, 'free-shares')
+    trial.bars()
+    rows = trial.statements()
+    transfer = trial.arrival * trial._close(LAST)
+    rows[LAST] = rows[LAST].replace(
+        '<ChangeInNAV ', f'<ChangeInNAV assetTransfers="{transfer}" '
+    )
+    trial.backfill(list(rows.values()))
+    assert 'drawdown 尚无数据' in trial.run('paper-readiness')
+    trial.run(
+        'paper-confirm',
+        '--day',
+        str(LAST),
+        '--adjustment',
+        str(trial.adjustment),
+        '--reason',
+        'custody transfer',
+    )
+    assert 'drawdown FAIL' in trial.run('paper-readiness')
+
+
+def test_deferred_target_waits_four_exchange_sessions_and_matches_only_its_signal():
+    """Thanksgiving and a weekend do not consume retry sessions."""
+    from quant_trading.ledger.instructions import Unordered, missing_instructions
+    from quant_trading.ledger.performance import Execution
+
+    sold = date(2026, 11, 25)
+    days = [s.day for s in exchange_sessions(sold, date(2026, 12, 3))]
+    goal = Unordered('decision', sold, QQQ, 50, selling=True, at_open=True)
+    sale = Execution(sold, 'decision', SPY, -10, 0, at_open=True, complete=True)
+    buy = Execution(
+        days[4],
+        'later',
+        QQQ,
+        50,
+        50,
+        at_open=True,
+        complete=True,
+        signal_batch='decision',
+    )
+    assert not missing_instructions([goal], [sale], days[:4], ())
+    assert not missing_instructions([goal], [sale, buy], days, ())
+    for other in (replace(buy, day=days[5]), replace(buy, signal_batch='unrelated')):
+        (lost,) = missing_instructions([goal], [sale, other], days, ())
+        assert lost.day == date(2026, 12, 2)
+        assert lost.target == 50
+        assert lost.shares == 0
+        assert lost.missing_order
+
+
+def test_cash_residual_excludes_fills_fees_interest_distributions_and_deposits(
+    tmp_path: Path,
+):
+    """Use a real recorded purchase and known external movements, leaving one residual."""
+    trial = Trial(tmp_path, SEED, 'control')
+    trial.load()
+    day = trial.days[1]
+    with closing(trial.scene.ledger()) as ledger:
+        values = ledger.daily_values(ACCOUNT)
+        current = values[day]
+        assert ledger.adjustment_cash(ACCOUNT, day, values) == 0
+        values[day] = replace(
+            current,
+            dividends=Decimal(100),
+            withholding=Decimal(-30),
+            flows=Decimal(500),
+            interest=Decimal(7),
+            cash=current.cash + Decimal(572),
+        )
+        assert ledger.adjustment_cash(ACCOUNT, day, values) == -5
+
+
+def test_legacy_confirmation_survives_the_version_six_upgrade(tmp_path: Path):
+    """Retain the old confirmation ID, prior statement evidence and rollback copy."""
+    from quant_trading.ledger.store import AUDITED_SCHEMA
+
+    path = tmp_path / 'ledger'
+    backup = tmp_path / 'v5.bak'
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(AUDITED_SCHEMA)
+        db.execute('PRAGMA user_version=5')
+        db.execute('INSERT INTO paper_launch VALUES (?,?)', (ACCOUNT, str(FIRST)))
+        db.execute(
+            'INSERT INTO paper_limit VALUES (?,?,?)', (ACCOUNT, str(FIRST), '20000')
+        )
+        db.execute(
+            'INSERT INTO paper_day VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (ACCOUNT, str(FIRST), '50000', '50000', '50000', *(['0'] * 8), ''),
+        )
+        db.execute(
+            'INSERT INTO paper_exception VALUES (?,?,?,?,?,?,?,?,?)',
+            (
+                7,
+                ACCOUNT,
+                str(FIRST),
+                NOW.isoformat(),
+                'original review',
+                None,
+                None,
+                'old',
+                'new',
+            ),
+        )
+        db.commit()
+    with closing(Ledger.open(path)) as ledger:
+        assert ledger.paper_exceptions(ACCOUNT)[0].number == 7
+        ledger.set_paper_limit(ACCOUNT, LAST, Decimal(22000), backup=backup)
+        assert ledger.version() == 6
+        assert ledger.paper_exceptions(ACCOUNT)[0].reason == 'original review'
+    with closing(Ledger.open_read_only(backup)) as ledger:
+        assert ledger.version() == 5
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            'SELECT id,prior_statement,revised_statement FROM paper_exception'
+        ).fetchone() == (7, 'old', 'new')
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()

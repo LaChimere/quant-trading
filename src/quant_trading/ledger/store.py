@@ -13,7 +13,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Self
@@ -33,6 +33,8 @@ from quant_trading.common.records import (
     Target,
     TimeInForce,
 )
+from quant_trading.ledger.income import refund_pair, tax_evidence
+from quant_trading.orders.fills import merge_fills
 from quant_trading.orders.planning import Order, Side
 from quant_trading.orders.states import (
     UNFINISHED_ORDER_STATES,
@@ -43,8 +45,10 @@ from quant_trading.orders.states import (
     check_batch_transition,
     check_order_transition,
 )
+from quant_trading.run.schedule import exchange_sessions
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+_AUDIT_VERSION = 5
 _VALIDATION_VERSION = 4
 _DETAIL_VERSION = 3
 BUSY_SECONDS = 5.0
@@ -282,7 +286,52 @@ CREATE TABLE paper_exception (
     FOREIGN KEY (account, day) REFERENCES paper_day
 ) STRICT;
 """
-SCHEMA = VALIDATED_SCHEMA + _AUDIT_SCHEMA
+AUDITED_SCHEMA = VALIDATED_SCHEMA + _AUDIT_SCHEMA
+_REVIEW_SCHEMA = """
+CREATE TABLE paper_exception (
+    id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    adjustment_id INTEGER REFERENCES adjustment,
+    cash TEXT,
+    prior_statement TEXT,
+    revised_statement TEXT,
+    replaces INTEGER UNIQUE REFERENCES paper_exception,
+    refund INTEGER,
+    withholding TEXT,
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+CREATE TABLE paper_limit_change (
+    id INTEGER PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES paper_launch,
+    previous TEXT NOT NULL,
+    old_amount TEXT NOT NULL,
+    effective TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    reason TEXT NOT NULL
+) STRICT;
+CREATE TABLE paper_transfer (
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    PRIMARY KEY (account, day),
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+"""
+SCHEMA = AUDITED_SCHEMA.partition('CREATE TABLE paper_exception')[0] + _REVIEW_SCHEMA
+_REVIEW_MIGRATION = (
+    'ALTER TABLE paper_exception RENAME TO prior_exception',
+    *_REVIEW_SCHEMA.split(';'),
+    (
+        'INSERT INTO paper_exception (id, account, day, recorded_at, reason, adjustment_id, cash, prior_statement, revised_statement, replaces) '
+        'SELECT *, CASE WHEN adjustment_id IS NULL THEN '
+        'lag(id) OVER (PARTITION BY account, day, adjustment_id ORDER BY id) END FROM prior_exception'
+    ),
+    'DROP TABLE prior_exception',
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +345,12 @@ class PaperException:
     contract: int | None = None
     quantity: int = 0
     cash: Decimal = Decimal(0)
+    number: int | None = None
+    replaces: int | None = None
+    superseded_by: int | None = None
+    refund: int | None = None
+    withholding: str | None = None
+    tax_evidence: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -837,7 +892,7 @@ class Ledger:
     def _problem(connection: sqlite3.Connection) -> str:
         """Say what is wrong with an opened file, or return an empty string."""
         (version,) = connection.execute('PRAGMA user_version').fetchone()
-        if version not in (1, 2, 3, 4, SCHEMA_VERSION):
+        if version not in (1, 2, 3, 4, 5, SCHEMA_VERSION):
             return f'schema version {version}, not {SCHEMA_VERSION}'
         if _schema_of(connection) != _expected_schema(
             {
@@ -845,6 +900,7 @@ class Ledger:
                 2: SUMMARY_SCHEMA,
                 3: DETAIL_SCHEMA,
                 4: VALIDATED_SCHEMA,
+                5: AUDITED_SCHEMA,
                 SCHEMA_VERSION: SCHEMA,
             }[version]
         ):
@@ -920,14 +976,25 @@ class Ledger:
                     trades_section=bool(trades),
                 )
         if self.version() == SCHEMA_VERSION:
-            limits = self._limits(account)
-            for day, value in values.items():
-                if value.capital is not None and limits:
-                    _, limit = _effective(limits, day)
-                    values[day] = replace(
-                        value, limit=limit, capital=min(limit, value.opening)
-                    )
+            for day, amount in self._db.execute(
+                'SELECT day, amount FROM paper_transfer WHERE account=?', (account,)
+            ):
+                session = date.fromisoformat(day)
+                values[session] = replace(
+                    values[session], asset_transfer=Decimal(amount)
+                )
+        if self.version() >= _AUDIT_VERSION:
+            self._apply_limits(account, values)
         return values
+
+    def _apply_limits(self, account: str, values: dict[date, DailyValue]) -> None:
+        limits = self._limits(account)
+        for day, value in values.items():
+            if value.capital is not None and limits:
+                _, limit = _effective(limits, day)
+                values[day] = replace(
+                    value, limit=limit, capital=min(limit, value.opening)
+                )
 
     def _read_details(self, account: str, values: dict[date, DailyValue]) -> None:
         for day, amount in self._db.execute(
@@ -997,6 +1064,11 @@ class Ledger:
                 value.trades_section,
             ),
         )
+        if value.asset_transfer is not None:
+            self._db.execute(
+                'INSERT OR REPLACE INTO paper_transfer VALUES (?,?,?)',
+                (account, day, str(value.asset_transfer)),
+            )
         self._db.executemany(
             'INSERT INTO paper_income VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
@@ -1054,12 +1126,13 @@ class Ledger:
                         _DETAIL_SCHEMA,
                         _VALIDATION_SCHEMA,
                         _AUDIT_SCHEMA,
+                        ';'.join(_REVIEW_MIGRATION),
                     )
                     for schema in additions[version - 1 :]:
                         for statement in schema.split(';'):
                             if statement.strip():
                                 self._db.execute(statement)
-                    if version >= _DETAIL_VERSION:
+                    if _DETAIL_VERSION <= version < _AUDIT_VERSION:
                         self._db.execute(
                             'INSERT INTO paper_limit '
                             'SELECT account, day, capital FROM (SELECT account, day, capital, '
@@ -1146,6 +1219,72 @@ class Ledger:
             )
         ]
 
+    def limit_history(self, account: str) -> list[str]:
+        """Return active effective dates and every correction in the order recorded."""
+        if self.version() < _AUDIT_VERSION:
+            return []
+        lines = [
+            f'capital limit {day} ET: {amount} (active)'
+            for day, amount in self._limits(account)
+        ]
+        if self.version() == SCHEMA_VERSION:
+            lines.extend(
+                f'capital limit {prior} ET: {old} (superseded by {effective} ET: {amount}), {reason}'
+                for prior, old, effective, amount, reason in self._db.execute(
+                    'SELECT previous,old_amount,effective,amount,reason FROM paper_limit_change WHERE account=? ORDER BY id',
+                    (account,),
+                )
+            )
+        return lines
+
+    def _replace_limit(
+        self,
+        account: str,
+        effective: date,
+        amount: Decimal,
+        previous: date,
+        reason: str,
+        at: datetime,
+    ) -> None:
+        limits = dict(self._limits(account))
+        if (
+            previous not in limits
+            or previous == self.paper_launch(account)
+            or effective <= min(limits)
+            or (effective in limits and effective != previous)
+        ):
+            message = 'select one existing non-launch limit and a distinct effective date after launch'
+            raise BackfillError(message)
+        if not reason.strip() or not reason.isprintable():
+            message = 'a limit correction requires a single-line reason'
+            raise BackfillError(message)
+        self._db.execute(
+            'INSERT INTO paper_limit_change (account,previous,old_amount,effective,amount,recorded_at,reason) VALUES(?,?,?,?,?,?,?)',
+            (
+                account,
+                previous.isoformat(),
+                str(limits[previous]),
+                effective.isoformat(),
+                _amount('capital', amount),
+                _moment('at', at),
+                reason,
+            ),
+        )
+        self._db.execute(
+            'UPDATE paper_limit SET effective=?,amount=? WHERE account=? AND effective=?',
+            (effective.isoformat(), str(amount), account, previous.isoformat()),
+        )
+        known = self.daily_values(account)
+        self._check_caps(account, known, list(known.values()), self._limits(account))
+        self._db.executemany(
+            'UPDATE paper_cap SET capital=? WHERE account=? AND day=?',
+            [
+                (str(row.capital), account, row.day.isoformat())
+                for row in known.values()
+                if row.capital is not None
+            ],
+        )
+
     def set_paper_limit(
         self,
         account: str,
@@ -1153,9 +1292,22 @@ class Ledger:
         amount: Decimal,
         *,
         backup: Path | None = None,
+        previous: date | None = None,
+        reason: str = '',
+        at: datetime | None = None,
     ) -> None:
-        """Append a dated limit without rewriting imported capital or the trading configuration."""
+        """Append a dated limit or correct a specific effective date with history."""
         with self._paper_write(backup):
+            if previous is not None:
+                self._replace_limit(
+                    account,
+                    effective,
+                    amount,
+                    previous,
+                    reason,
+                    at or datetime.now(UTC),
+                )
+                return
             limits = self._limits(account)
             if (effective, amount) in limits:
                 return
@@ -1216,6 +1368,7 @@ class Ledger:
             new,
             capital=old.capital,
             limit=old.limit,
+            asset_transfer=old.asset_transfer,
             generated=old.generated,
             distributions=old.distributions,
             fees=old.fees,
@@ -1227,6 +1380,7 @@ class Ledger:
         )
         if (
             old != comparable
+            or old.asset_transfer not in (None, new.asset_transfer)
             or old.interest_balance not in (None, new.interest_balance)
             or old.dividend_balance not in (None, new.dividend_balance)
             or not (old.ex_contracts or frozenset()).issubset(
@@ -1256,6 +1410,7 @@ class Ledger:
             )
         elif (
             old.generated
+            and old.asset_transfer == new.asset_transfer
             and not income
             and not fees
             and sections == (old.cash_section, old.trades_section)
@@ -1312,21 +1467,45 @@ class Ledger:
         self._write_details(account, value, capital)
         return True
 
-    def position_changes(self, account: str) -> dict[int, tuple[datetime, int, int]]:
-        """Return stable IDs for position exceptions, excluding cash-only entries."""
-        return {
-            key: (datetime.fromisoformat(at), contract, shares)
-            for key, at, contract, shares in self._db.execute(
-                'SELECT adjustment_id, at, contract_id, quantity FROM adjustment '
-                'WHERE account=? AND quantity IS NOT NULL AND quantity != 0',
-                (account,),
+    def position_changes(self, account: str) -> dict[int, tuple[date, int, int]]:
+        """Use explicit event dates and fall back to the recorded Eastern date."""
+        result: dict[int, tuple[date, int, int]] = {}
+        for key, at, contract, shares, note in self._db.execute(
+            'SELECT adjustment_id, at, contract_id, quantity,note FROM adjustment '
+            'WHERE account=? AND quantity IS NOT NULL AND quantity != 0',
+            (account,),
+        ):
+            day = (
+                datetime.fromisoformat(at)
+                .astimezone(ZoneInfo('America/New_York'))
+                .date()
             )
-        }
+            if re.fullmatch(r'event day [0-9]{4}-[0-9]{2}-[0-9]{2}', note):
+                day = date.fromisoformat(note.removeprefix('event day '))
+            result[key] = (day, contract, shares)
+        return result
 
     def paper_exceptions(self, account: str) -> list[PaperException]:
-        """List every decision and the event it addresses, in confirmation order."""
-        if self.version() < SCHEMA_VERSION:
+        """Return active and superseded decisions with their audit numbers."""
+        version = self.version()
+        if version < _AUDIT_VERSION:
             return []
+        if version == SCHEMA_VERSION:
+            rows = self._db.execute(
+                'SELECT e.day,e.reason,e.recorded_at,e.adjustment_id,e.cash,a.contract_id,a.quantity,e.id,'
+                'e.replaces,e.refund,e.withholding,e.revised_statement,n.id '
+                'FROM paper_exception e LEFT JOIN adjustment a ON a.adjustment_id=e.adjustment_id AND a.account=e.account '
+                'LEFT JOIN paper_exception n ON n.replaces=e.id AND n.account=e.account '
+                'WHERE e.account=? ORDER BY e.id',
+                (account,),
+            )
+        else:
+            rows = self._db.execute(
+                'SELECT e.day,e.reason,e.recorded_at,e.adjustment_id,e.cash,a.contract_id,a.quantity,e.id,'
+                'NULL,NULL,NULL,NULL,NULL FROM paper_exception e LEFT JOIN adjustment a '
+                'ON a.adjustment_id=e.adjustment_id AND a.account=e.account WHERE e.account=? ORDER BY e.id',
+                (account,),
+            )
         return [
             PaperException(
                 date.fromisoformat(day),
@@ -1336,14 +1515,174 @@ class Ledger:
                 contract,
                 quantity or 0,
                 Decimal(cash or '0'),
+                number,
+                prior,
+                next_id,
+                refund,
+                withholding,
+                proof if refund else None,
             )
-            for day, reason, at, key, cash, contract, quantity in self._db.execute(
-                'SELECT e.day,e.reason,e.recorded_at,e.adjustment_id,e.cash,a.contract_id,a.quantity '
-                'FROM paper_exception e LEFT JOIN adjustment a ON a.adjustment_id=e.adjustment_id '
-                'AND a.account=e.account WHERE e.account=? ORDER BY e.id',
-                (account,),
-            )
+            for day, reason, at, key, cash, contract, quantity, number, prior, refund, withholding, proof, next_id in rows
         ]
+
+    def adjustment_cash(
+        self, account: str, day: date, values: dict[date, DailyValue]
+    ) -> Decimal:
+        """Infer net external adjustment cash from the statement and corrected executions."""
+        value = values[day]
+        if day == self.paper_launch(account):
+            if value.interest_balance is None or value.dividend_balance is None:
+                message = 'opening cash requires both accrual balances'
+                raise BackfillError(message)
+            previous = (
+                value.opening
+                - value.interest_balance
+                + value.interest_change
+                - value.dividend_balance
+                + value.dividend_change
+            )
+        else:
+            prior_day = exchange_sessions(
+                day - timedelta(days=14), day - timedelta(days=1)
+            )[-1].day
+            if prior_day not in values or values[prior_day].nav != value.opening:
+                message = (
+                    'backfill the preceding statement before confirming adjustment cash'
+                )
+                raise BackfillError(message)
+            previous = values[prior_day].cash
+        proceeds = Decimal(0)
+        for record in self.account_orders(account):
+            if record.state is None or self.batch(record.batch_id).fill_session != day:
+                continue
+            fills = merge_fills(self.fills(record.client_order_id))
+            if (
+                record.state in UNFINISHED_ORDER_STATES
+                or sum(f.quantity for f in fills) != record.filled_quantity
+            ):
+                message = (
+                    f'settle the orders on {day} before confirming adjustment cash'
+                )
+                raise BackfillError(message)
+            sign = 1 if record.order.side is Side.SELL else -1
+            proceeds += sum(sign * f.quantity * f.price for f in fills)
+        return (
+            value.cash
+            - previous
+            - proceeds
+            - value.commissions
+            - value.dividends
+            - value.withholding
+            - value.interest
+            - value.flows
+        )
+
+    def adjustment_issue(
+        self,
+        account: str,
+        through: date,
+        values: dict[date, DailyValue],
+        items: tuple[PaperException, ...],
+    ) -> str:
+        """Recheck imported corrections and legacy confirmations against current evidence."""
+        active = [
+            item for item in items if item.adjustment_id and not item.superseded_by
+        ]
+        ids = {item.adjustment_id for item in active}
+        for key, (day, _, _) in self.position_changes(account).items():
+            if day <= through and key not in ids:
+                return f'position adjustment {key} on {day} requires paper-confirm'
+        dates = {item.day for item in active if item.day <= through}
+        for value in values.values():
+            if value.asset_transfer and value.day <= through and value.day not in dates:
+                return f'assetTransfers on {value.day} needs a confirmed position adjustment'
+        for day in dates:
+            if day not in values:
+                return f'missing statement for position adjustment on {day}'
+            try:
+                expected = self.adjustment_cash(account, day, values)
+            except BackfillError as error:
+                return str(error)
+            if sum(item.cash for item in active if item.day == day) != expected:
+                return f'confirmed cash on {day} differs from statement, expected {expected:f} USD'
+        return ''
+
+    def _check_exception(
+        self,
+        account: str,
+        item: PaperException,
+        values: dict[date, DailyValue],
+        active: list[PaperException],
+    ) -> None:
+        key = item.adjustment_id
+        event = self._db.execute(
+            'SELECT at FROM adjustment WHERE account=? AND adjustment_id=? '
+            'AND quantity IS NOT NULL AND quantity!=0',
+            (account, key),
+        ).fetchone()
+        if (
+            not event
+            or item.day
+            > datetime.fromisoformat(event[0])
+            .astimezone(ZoneInfo('America/New_York'))
+            .date()
+        ):
+            message = 'select a position adjustment of this account and a session no later than its recorded event'
+            raise BackfillError(message)
+        expected = self.adjustment_cash(account, item.day, values)
+        expected -= sum(
+            old.cash
+            for old in active
+            if old.adjustment_id and old.day == item.day and old.number != item.replaces
+        )
+        if item.cash != expected:
+            message = f'adjustment cash differs from the statement on {item.day}, expected {expected:f} USD'
+            raise BackfillError(message)
+
+    def _revision(
+        self, account: str, old: DailyValue, statement: DailyValue
+    ) -> tuple[str, str] | None:
+        if (
+            old.capital is None
+            or old.generated is None
+            or statement.day != old.day
+            or statement.generated is None
+            or statement.generated < old.generated
+        ):
+            message = 'provide a revised statement for this day, at least as recent as the stored report'
+            raise BackfillError(message)
+        revised = replace(statement, capital=old.capital, limit=old.limit)
+        if replace(revised, generated=old.generated) == old:
+            return None
+        self._revise_statement(account, revised, old.capital)
+        return json.dumps(asdict(old), default=str, sort_keys=True), json.dumps(
+            asdict(revised), default=str, sort_keys=True
+        )
+
+    def _review_item(
+        self,
+        account: str,
+        item: PaperException,
+        statement: DailyValue | None,
+        values: dict[date, DailyValue],
+        active: list[PaperException],
+    ) -> tuple[str | None, str | None] | None:
+        if statement is not None:
+            return self._revision(account, values[item.day], statement)
+        if item.refund is not None:
+            credit, _, debit = refund_pair(list(values.values()), item)
+            assigned = sum(
+                refund_pair(list(values.values()), other)[0].withholding
+                for other in active
+                if other.withholding == item.withholding
+                and other.number != item.replaces
+            )
+            if assigned + credit.withholding > -debit.withholding:
+                message = 'confirmed refunds exceed the original withholding'
+                raise BackfillError(message)
+            return None, tax_evidence(credit, debit)
+        self._check_exception(account, item, values, active)
+        return None, None
 
     def confirm_paper(
         self,
@@ -1353,39 +1692,62 @@ class Ledger:
         statement: DailyValue | None = None,
         backup: Path | None = None,
     ) -> bool:
-        """Record one reviewed event. A revision and its audit trail commit together."""
+        """Keep all versions. Only an explicit replacement may change a prior decision."""
         if (
-            (item.adjustment_id is None) == (statement is None)
+            sum(
+                (
+                    item.adjustment_id is not None,
+                    item.refund is not None,
+                    statement is not None,
+                )
+            )
+            != 1
             or not item.reason.strip()
             or not item.reason.isprintable()
         ):
             message = 'name one exception with a nonempty single-line reason'
             raise BackfillError(message)
         with self._paper_write(backup):
-            old = self.daily_values(account).get(item.day)
-            if old is None or old.capital is None or old.generated is None:
+            values = self.daily_values(account)
+            if item.day not in values or values[item.day].generated is None:
                 message = 'backfill the day before confirming an exception'
                 raise BackfillError(message)
-            before = after = None
-            if statement is not None:
-                if (
-                    statement.day != item.day
-                    or statement.generated is None
-                    or statement.generated < old.generated
-                ):
-                    message = 'provide a revised statement for this day, at least as recent as the stored report'
-                    raise BackfillError(message)
-                revised = replace(statement, capital=old.capital, limit=old.limit)
-                if replace(revised, generated=old.generated) == old:
-                    return False
-                before = json.dumps(asdict(old), default=str, sort_keys=True)
-                after = json.dumps(asdict(revised), default=str, sort_keys=True)
-                self._revise_statement(account, revised, old.capital)
-            elif not self._check_exception(account, item):
+            active = [
+                old for old in self.paper_exceptions(account) if not old.superseded_by
+            ]
+            prior = next(
+                (
+                    old
+                    for old in active
+                    if old.adjustment_id == item.adjustment_id
+                    and old.refund == item.refund
+                    and (item.adjustment_id or old.day == item.day)
+                ),
+                None,
+            )
+            if (
+                prior
+                and prior.reason == item.reason
+                and prior.day == item.day
+                and prior.cash == item.cash
+                and prior.withholding == item.withholding
+                and statement is None
+                and item.replaces in (None, prior.replaces)
+            ):
+                return False
+            if prior and statement is not None and item.replaces is None:
+                item = replace(item, replaces=prior.number)
+            if item.replaces != (prior.number if prior else None):
+                message = (
+                    'use --replace with the active confirmation number for this item'
+                )
+                raise BackfillError(message)
+            payload = self._review_item(account, item, statement, values, active)
+            if payload is None:
                 return False
             self._db.execute(
-                'INSERT INTO paper_exception (account,day,recorded_at,reason,adjustment_id,cash,prior_statement,revised_statement) '
-                'VALUES (?,?,?,?,?,?,?,?)',
+                'INSERT INTO paper_exception (account,day,recorded_at,reason,adjustment_id,cash,prior_statement,revised_statement,replaces,refund,withholding) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     account,
                     item.day.isoformat(),
@@ -1393,35 +1755,13 @@ class Ledger:
                     item.reason,
                     item.adjustment_id,
                     str(item.cash),
-                    before,
-                    after,
+                    *payload,
+                    item.replaces,
+                    item.refund,
+                    item.withholding,
                 ),
             )
         return True
-
-    def _check_exception(self, account: str, item: PaperException) -> bool:
-        key = item.adjustment_id
-        event = self.position_changes(account).get(key) if key is not None else None
-        if (
-            event is None
-            or event[0].astimezone(ZoneInfo('America/New_York')).date() != item.day
-        ):
-            message = 'position event does not match account, item and day'
-            raise BackfillError(message)
-        previous = self._db.execute(
-            'SELECT day,cash,reason FROM paper_exception WHERE account=? AND adjustment_id=?',
-            (account, key),
-        ).fetchone()
-        if previous is None:
-            return True
-        if (
-            previous[0] == item.day.isoformat()
-            and Decimal(previous[1]) == item.cash
-            and previous[2] == item.reason
-        ):
-            return False
-        message = 'adjustment already has a different confirmation'
-        raise BackfillError(message)
 
     def _revise_statement(
         self, account: str, value: DailyValue, capital: Decimal
@@ -1454,6 +1794,7 @@ class Ledger:
         )
         self._db.execute('DELETE FROM paper_income WHERE account=? AND day=?', key)
         self._db.execute('DELETE FROM paper_commission WHERE account=? AND day=?', key)
+        self._db.execute('DELETE FROM paper_transfer WHERE account=? AND day=?', key)
         self._db.execute('DELETE FROM paper_validation WHERE account=? AND day=?', key)
         self._write_details(account, value, capital)
 

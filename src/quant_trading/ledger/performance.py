@@ -38,6 +38,7 @@ class Execution:
     order: str = ''
     executions: tuple[str, ...] = ()
     signal_batch: str | None = None
+    missing_order: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +86,7 @@ def _execution(
         message = f'unsupported order terms on {day}'
         raise MissingEvidenceError(message)
     sign = 1 if record.order.side is Side.BUY else -1
-    note = ledger.batch_events(record.batch_id)[0].note
+    note = ledger.batch_events(record.batch_id)[0].note.split('; ')[-1]
     follows = (
         note.removeprefix('Follows batch ').removesuffix(', which sold first')
         if note.startswith('Follows batch ')
@@ -146,12 +147,6 @@ def executions(
             )
         except MissingEvidenceError as error:
             issue = str(error)
-    confirmed = {item.adjustment_id for item in ledger.paper_exceptions(account)}
-    for key, (at, _, _) in ledger.position_changes(account).items():
-        day = at.astimezone(REPORT_ZONE).date()
-        if day <= through and key not in confirmed:
-            issue = f'position adjustment {key} on {day} requires paper-confirm'
-            break
     return result, issue
 
 
@@ -238,14 +233,53 @@ def strategy_days(values: list[DailyValue]) -> list[StrategyDay]:
     return result
 
 
-def drawdown(values: list[DailyValue]) -> Decimal:
+def adjustment_flows(
+    values: list[DailyValue], confirmations: tuple[PaperException, ...], prices: Prices
+) -> dict[date, Decimal]:
+    """Exclude end-of-session contributions from returns, keeping invested NAV intact."""
+    changes = _position_changes(confirmations)
+    flows: dict[date, Decimal] = {}
+    for row in values:
+        items = changes[row.day]
+        if row.asset_transfer and not items:
+            message = (
+                f'assetTransfers on {row.day} needs a confirmed position adjustment'
+            )
+            raise MissingEvidenceError(message)
+        if not items:
+            continue
+        try:
+            market = sum(
+                (
+                    item.quantity * prices[item.contract][row.day][1]
+                    for item in items
+                    if item.contract is not None
+                ),
+                Decimal(0),
+            )
+        except KeyError:
+            message = f'missing adjustment valuation on {row.day}'
+            raise MissingEvidenceError(message) from None
+        if row.asset_transfer and market * row.asset_transfer <= 0:
+            message = f'assetTransfers and confirmed shares disagree on {row.day}'
+            raise MissingEvidenceError(message)
+        flows[row.day] = (row.asset_transfer or market) + sum(
+            item.cash for item in items
+        )
+    return flows
+
+
+def drawdown(
+    values: list[DailyValue], *, flows: dict[date, Decimal] | None = None
+) -> Decimal:
     """Include the launch peak and remove transfers from strategy returns."""
     peak = growth = Decimal(1)
     worst = Decimal(0)
     for item in strategy_days(values):
-        if item.nav <= 0:
+        net = item.nav - (flows or {}).get(item.statement.day, Decimal(0))
+        if net <= 0:
             return Decimal(1)
-        growth *= item.nav / item.opening
+        growth *= net / item.opening
         peak = max(peak, growth)
         worst = max(worst, 1 - growth / peak)
     return worst
@@ -276,7 +310,7 @@ def _position_changes(
 ) -> dict[date, list[PaperException]]:
     changes: dict[date, list[PaperException]] = defaultdict(list)
     for item in confirmations:
-        if item.contract is not None:
+        if item.contract is not None and not item.superseded_by:
             changes[item.day].append(item)
     return changes
 
@@ -296,6 +330,7 @@ def replay(
             for contract in {trade.contract for trade in trades}
         }
     changes = _position_changes(confirmations)
+    flows = adjustment_flows(values, confirmations, prices)
     by_day: dict[date, list[Execution]] = defaultdict(list)
     for trade in trades:
         by_day[trade.day].append(trade)
@@ -342,11 +377,12 @@ def replay(
         ):
             message = f'position value inconsistent with actual fills and TRADES close on {day}'
             raise MissingEvidenceError(message)
-        if previous <= 0 or model <= 0:
+        flow = flows.get(day, Decimal(0))
+        if previous <= 0 or model - flow <= 0:
             message = f'non-positive model capital on {day}'
             raise MissingEvidenceError(message)
-        actual_growth = allocation.nav / allocation.opening
-        model_growth = model / previous
+        actual_growth = (allocation.nav - flow) / allocation.opening
+        model_growth = (model - flow) / previous
         relative *= actual_growth / model_growth
         result.append(
             Comparison(

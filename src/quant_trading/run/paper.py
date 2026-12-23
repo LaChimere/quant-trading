@@ -34,9 +34,12 @@ from quant_trading.ledger.income import (
     detail_problem,
     missing_detail,
     refunds,
+    tax_rows,
 )
+from quant_trading.ledger.instructions import missing_instructions, unordered_targets
 from quant_trading.ledger.performance import (
     MissingEvidenceError,
+    adjustment_flows,
     drawdown,
     executions,
     prices_for,
@@ -339,6 +342,9 @@ class Evidence:
     open_rule: bool = False
     lag: int = 0
     confirmations: tuple[PaperException, ...] = ()
+    limit_history: tuple[str, ...] = ()
+    adjustment_issue: str = ''
+    missing_actions: int = 0
 
     def gap(self) -> str:
         """Describe the first reason the NAV history cannot be used."""
@@ -432,6 +438,11 @@ def _read(config: Config, now: datetime) -> Evidence:
         trades, issue = executions(ledger, account, now.date())
         jobs = [job for job in ledger.paper_jobs(account) if job.finished <= now]
         confirmations = tuple(ledger.paper_exceptions(account))
+        limit_history = tuple(ledger.limit_history(account))
+        adjustment_issue = ledger.adjustment_issue(
+            account, now.date(), values, confirmations
+        )
+        goals = unordered_targets(ledger, account)
         differences = len(ledger.open_differences(account))
         decisions = _decisions(ledger, config)
         closed = [
@@ -451,6 +462,8 @@ def _read(config: Config, now: datetime) -> Evidence:
             differences,
             open_rule=open_rule,
             confirmations=confirmations,
+            limit_history=limit_history,
+            adjustment_issue=adjustment_issue,
         )
     sessions = _closed(launch, now)
     try:
@@ -470,8 +483,14 @@ def _read(config: Config, now: datetime) -> Evidence:
             differences,
             coverage_note='unreadable TRADES snapshot',
             confirmations=confirmations,
+            limit_history=limit_history,
+            adjustment_issue=adjustment_issue,
         )
     total = len(sessions)
+    missing = missing_instructions(
+        goals, trades, [s.day for s in sessions], confirmations
+    )
+    trades = sorted([*trades, *missing], key=lambda t: t.day)
     sessions, note = _cutoff(sessions, values, prices)
     lag = total - len(sessions)
     if not sessions:
@@ -485,6 +504,8 @@ def _read(config: Config, now: datetime) -> Evidence:
             coverage_note=note,
             lag=lag,
             confirmations=confirmations,
+            limit_history=limit_history,
+            adjustment_issue=adjustment_issue,
         )
     last = sessions[-1].day
     batches = [
@@ -512,11 +533,14 @@ def _read(config: Config, now: datetime) -> Evidence:
         open_rule,
         lag,
         confirmations,
+        limit_history,
+        adjustment_issue,
+        sum(t.day > now.date() - timedelta(weeks=4) for t in missing),
     )
 
 
 def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
-    gap = evidence.gap() or evidence.issue
+    gap = evidence.gap() or evidence.adjustment_issue or evidence.issue
     if gap:
         return [], gap
     try:
@@ -533,7 +557,9 @@ def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
         return [], 'unreadable TRADES snapshot'
 
 
-def _comparison(rows: list[Comparison]) -> str:
+def _comparison(
+    rows: list[Comparison], confirmations: tuple[PaperException, ...] = ()
+) -> str:
     lines = [
         f'cutoff {rows[-1].day} ET',
         'ET session   strategy NAV   model NAV   daily gap   cumulative gap   account NAV   stock   strategy cash   idle cash   strategy interest   accruals',
@@ -545,7 +571,7 @@ def _comparison(rows: list[Comparison]) -> str:
             f'{item.statement.nav:.2f}   {item.statement.stock:.2f}   {item.cash:.2f}   {item.idle_cash:.2f}   {item.interest:.2f}   '
             f'{item.nav - item.statement.stock - item.cash:.2f}'
         )
-    for refund in refunds([row.allocation.statement for row in rows]):
+    for refund in refunds([row.allocation.statement for row in rows], confirmations):
         original = str(refund.original[0]) if refund.original else UNKNOWN
         lines.append(
             f'{refund.day} tax credit {refund.credit.withholding:.2f}, contract {refund.credit.contract}, original withholding {original}'
@@ -751,6 +777,7 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
         and treasury
         and evidence.jobs
         and not evidence.issue
+        and not evidence.adjustment_issue
         and not evidence.gap()
         and all(row.ex_contracts is not None for row in evidence.values)
     )
@@ -834,7 +861,12 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
         )
     )
     verdict = True if enough else None
-    if missed or evidence.differences or evidence.failed_orders:
+    if (
+        missed
+        or evidence.differences
+        or evidence.failed_orders
+        or evidence.missing_actions
+    ):
         verdict = False
     if evidence.lag > MAX_LAG:
         verdict = None
@@ -842,21 +874,44 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
     return (
         f'3. four weeks {_status(passed=verdict)} | {start.date()}..{now.date()} ET, '
         f'{len(due)} due, {len(missed)} failed, {len(absent)} unknown, '
-        f'first gap {first}, incomplete orders {evidence.failed_orders}, '
+        f'first gap {first}, incomplete orders {evidence.failed_orders}, missing targets {evidence.missing_actions}, '
         f'unexplained differences {evidence.differences}, pending Flex {evidence.pending_comparisons}'
     )
 
 
 def _confirmation_lines(evidence: Evidence) -> list[str]:
-    lines: list[str] = []
+    lines = list(evidence.limit_history)
+    lines.extend(
+        f'{trade.day} ET: missing order for approved target in {trade.batch}, contract {trade.contract}'
+        for trade in evidence.trades
+        if trade.missing_order
+    )
     for item in evidence.confirmations:
-        kind = (
-            f'adjustment {item.adjustment_id}, cash {item.cash:+f}'
-            if item.adjustment_id
-            else 'statement revision'
+        if item.adjustment_id:
+            kind = f'adjustment {item.adjustment_id}, cash {item.cash:+f}'
+        elif item.refund:
+            kind = f'refund {item.refund} matched to {item.withholding}'
+        else:
+            kind = 'statement revision'
+        state = (
+            f'superseded by #{item.superseded_by}' if item.superseded_by else 'active'
         )
         lines.append(
-            f'{item.day} {kind}, confirmed {item.at.astimezone(REPORT_ZONE):%Y-%m-%d %H:%M:%S} ET: {item.reason}'
+            f'#{item.number} {item.day} {kind} ({state}), confirmed {item.at.astimezone(REPORT_ZONE):%Y-%m-%d %H:%M:%S} ET: {item.reason}'
+        )
+    unknown = [
+        r for r in refunds(evidence.values, evidence.confirmations) if not r.original
+    ]
+    for refund in unknown:
+        lines.append(
+            f'unmatched refund {refund.day}/{refund.number}, contract {refund.credit.contract}, amount {refund.credit.withholding}'
+        )
+        lines.extend(
+            f'withholding {row.day}/{n}, amount {debit.withholding}'
+            for row in evidence.values
+            if row.day < refund.day
+            for n, debit in enumerate(tax_rows(row, positive=False), 1)
+            if debit.contract == refund.credit.contract
         )
     return lines
 
@@ -879,7 +934,8 @@ def _readiness(
     else:
         record_gap = (
             evidence.gap()
-            or detail_gap(evidence.values, evidence.trades)
+            or detail_gap(evidence.values, evidence.trades, evidence.confirmations)
+            or evidence.adjustment_issue
             or evidence.issue
         )
         coverage = f'{len(evidence.values)}/{len(evidence.sessions)} sessions'
@@ -890,11 +946,13 @@ def _readiness(
             *_financial_checks(evidence, config),
         ]
     relevant = [
-        item for item in evidence.confirmations if cutoff and item.day <= cutoff
+        item
+        for item in evidence.confirmations
+        if cutoff and item.day <= cutoff and not item.superseded_by
     ]
-    revisions = sum(item.adjustment_id is None for item in relevant)
+    paths = sum(item.refund is None for item in relevant)
     for index, count in enumerate(
-        (len(relevant), len(relevant), 0, len(relevant), revisions)
+        (len(relevant), paths, 0, len(relevant), len(relevant))
     ):
         if count:
             lines[index] += f' | 含人工确认 {count} 项'
@@ -911,7 +969,9 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
         minimum = f'{len(evidence.values)}/{MIN_SESSIONS} sessions, {count}/{MIN_COUNT} filled rule orders'
     rows, issue = _compare(evidence, config.paths.snapshots)
     pending = evidence.open_rule
-    integrity = evidence.gap() or detail_gap(evidence.values, evidence.trades)
+    integrity = evidence.gap() or detail_gap(
+        evidence.values, evidence.trades, evidence.confirmations
+    )
     reasons = [
         reason
         for reason in (
@@ -932,9 +992,18 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
     else:
         gap = f'{UNKNOWN} | {gap}'
     lines = [f'4. strategy deviation {gap}']
-    reason = integrity or minimum
+    reason = integrity or minimum or evidence.adjustment_issue
     try:
-        loss = None if reason else drawdown(evidence.values)
+        loss = (
+            None
+            if reason
+            else drawdown(
+                evidence.values,
+                flows=adjustment_flows(
+                    evidence.values, evidence.confirmations, evidence.prices or {}
+                ),
+            )
+        )
     except MissingEvidenceError as error:
         reason, loss = str(error), None
     if loss is None:
@@ -949,6 +1018,16 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
 def _exception(
     args: argparse.Namespace, config: Config, now: datetime
 ) -> tuple[PaperException, DailyValue | None]:
+    if args.day > now.astimezone(REPORT_ZONE).date() or not exchange_sessions(
+        args.day, args.day
+    ):
+        message = '--day must be a non-future exchange session'
+        raise BackfillError(message)
+    if bool(args.refund) != bool(args.withholding) or (
+        args.cash_change is not None and not args.adjustment
+    ):
+        message = 'pair --refund with --withholding, and use --cash-change only with --adjustment'
+        raise ConfigError(message)
     statement = None
     if args.statement:
         rows = _local_activity(args.statement, config.account)
@@ -963,7 +1042,16 @@ def _exception(
         message = 'expected a signed decimal cash change'
         raise ConfigError(message)
     cash = require_amount('cash change', Decimal(raw), negative=True)
-    item = PaperException(args.day, args.reason, now, args.adjustment, cash=cash)
+    item = PaperException(
+        args.day,
+        args.reason,
+        now,
+        args.adjustment,
+        cash=cash,
+        replaces=args.replace,
+        refund=args.refund,
+        withholding=args.withholding,
+    )
     return item, statement
 
 
@@ -981,7 +1069,13 @@ def _record(args: argparse.Namespace, config: Config, now: datetime) -> tuple[in
         backup = backup_path(config, ledger.version())
         if exception is None:
             ledger.set_paper_limit(
-                config.account, args.effective, config.capital_cap, backup=backup
+                config.account,
+                args.effective,
+                config.capital_cap,
+                backup=backup,
+                previous=args.replace,
+                reason=args.reason or '',
+                at=now,
             )
             return 0, f'paper limit effective {args.effective} ET'
         item, statement = exception
@@ -1011,7 +1105,11 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
                 return 2, 'usage: designate a configured short Treasury ETF'
             return 0, _readiness(evidence, config, arguments.treasury, now)
         rows, issue = _compare(evidence, config.paths.snapshots)
-        summary = f'{UNKNOWN} | {issue}' if issue else _comparison(rows)
+        summary = (
+            f'{UNKNOWN} | {issue}'
+            if issue
+            else _comparison(rows, evidence.confirmations)
+        )
         return int(bool(issue)), '\n'.join(
             filter(
                 None, [summary, evidence.coverage_note, *_confirmation_lines(evidence)]

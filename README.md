@@ -64,7 +64,7 @@ uv run --locked python -m quant_trading run --config config/paper.toml
 uv run --locked python -m quant_trading resolve --config config/paper.toml \
     --order <client order id> --state expired --filled 0 --evidence "<where you saw it>"
 uv run --locked python -m quant_trading adjust --config config/paper.toml \
-    --kind "opening position" --evidence "<where you saw it>" \
+    --day YYYY-MM-DD --kind "opening position" --evidence "<where you saw it>" \
     --change <contract id>=+<shares> --closes <difference number>
 ```
 
@@ -78,7 +78,10 @@ blocks the account; it asks before it writes, and what it writes stays.
 `adjust` records what the program's orders do not explain, such as a position the
 account already held, a trade by hand or a split, and closes the differences it names by
 the numbers `status` shows. It records only when the ledger and IB agree on every position
-afterwards, and it asks before it writes.
+afterwards, and it asks before it writes. Use `--day` for the event's actual
+exchange session. On trading days it defaults to today's Eastern date.
+On weekends and holidays the date is required. The event note retains the
+session and the audit timestamp retains the time of entry.
 On a configuration whose mode is `live`, `run`, `resolve` and `adjust` are refused with status 2.
 `status` and `settle` run there, and so do `kill`, `cancel` and `clear` below, which only cancel.
 Settlement requests historical executions when it needs to recover an older
@@ -187,7 +190,7 @@ delete it only if a tick says it cannot be read.
 |---|---|
 | Account Information | Account ID, base currency (`currency`) |
 | Net Asset Value (NAV) in Base | Report Date, Total, Cash, Stock, Interest Accruals, Dividend Accruals |
-| Change in NAV | Starting Value, Ending Value, Commissions, Dividends, Withholding Tax, Deposits/Withdrawals, Interest, Change in Dividend Accruals, Change in Interest Accruals |
+| Change in NAV | Starting Value, Ending Value, Asset Transfers (`assetTransfers`), Commissions, Dividends, Withholding Tax, Deposits/Withdrawals, Interest, Change in Dividend Accruals, Change in Interest Accruals |
 | Change in Dividend Accruals | Currency, Ex Date, Pay Date, Conid, Quantity, Gross Amount, Tax, Code |
 | Cash Transactions, detail | Currency, Conid, Type, Date/Time, Amount, Code. Select only dividends and withholding tax |
 | Trades, executions only | Currency, Conid, Level of Detail, IB Execution ID, Order Reference, IB Commission, IB Commission Currency |
@@ -218,7 +221,7 @@ installation. The field names in the table are the XML attributes.
 | Payments in lieu | Check the transaction type. The importer rejects substitute payments and other unexpected cash types. |
 | Fill identifiers | Match IB execution IDs and order references to the API ledger, including both rotation legs and corrections. Compare actual shares at the TRADES close to reported stock value. A gap above 0.05% blocks replay only. Drawdown uses the statement balances. |
 | Empty sections | Confirm that Trades, Cash Transactions and Change in Dividend Accruals have empty wrappers on quiet days. Missing sections leave a named gap. Correct the query and reimport to add detail without replacing existing amounts. |
-| Fees and transfers | Inspect Change in NAV for other fees, internal transfers, transaction taxes and other unmodeled changes. Reconcile signed gross dividend accruals less tax to the reported change. Request those fields where available. Nonzero unsupported adjustments require investigation before using the returns. |
+| Fees and transfers | Include `assetTransfers` and reconcile any nonzero value to a confirmed share transfer. Inspect Change in NAV for other fees, internal cash transfers, transaction taxes and other unmodeled changes. The descriptive fields `twr`, `realized` and `changeInUnrealized` are ignored. Reconcile signed gross dividend accruals less tax to the reported change. Request those fields where available. Nonzero unsupported adjustments require investigation before using the returns. |
 | Position sizing | Compare the cap for each historical period with the batch's sizing capital, which may be constrained by NAV or available cash plus stock. Import under the effective cap. |
 | Daily closes | After settlement check the prior session's final TRADES bars in `snapshots/paper-days`. Verify that the current incomplete bar is absent and both commands show the same cutoff. |
 
@@ -267,6 +270,11 @@ gap determines the result. Check 4 uses the largest absolute cumulative gap
 over the whole period and reports its date. Checks 4 and 5 need 20 sessions,
 two fully filled rule orders, continuous history and verified income and fee
 details. Check 5 uses actual strategy NAV independently of the model mark.
+An approved target can be missing an order. In a rotation, the deferred buy
+has through the fourth session after the completed sale. If no linked
+instruction appears, check 3 reports a missed target and the model trades
+to the approved target at that deadline's auction. This produces a model
+entry only. The three-session path count below is a separate test.
 A successful command exit means the report was generated. Read each verdict.
 
 Readiness checks the strategy reserve, then configured SGOV, then the optional
@@ -306,6 +314,16 @@ gains nor losses reset principal. To reconstruct history, first import the
 launch statement at the original cap, register subsequent limits with their
 dates, then backfill the outstanding days under the latest configuration.
 
+To correct a mistyped limit date, put the intended amount in the configuration.
+Pass the old date to `--replace` and the corrected date to `--effective`.
+Both dates and the reason remain in the ledger. The command rechecks
+affected historical sizing and rejects a contradiction with a batch.
+
+```sh
+uv run --locked python -m quant_trading paper-cap --config config/paper.toml \
+    --replace 2072-01-11 --effective 2027-01-11 --reason "Corrected the year"
+```
+
 The ledger keeps ex-date accruals and actual cash bookings in `paper_income`,
 and execution charges in `paper_commission`. A tax credit without a unique
 original withholding stays unresolved. Check the source records when the
@@ -313,11 +331,22 @@ daily record check flags a missing link.
 
 #### Confirming an individual paper exception
 
-Use the ID and Eastern date reported for a position adjustment. Check the
+Use the adjustment ID and the event session, even for a later entry. Check the
 quantity and net cash movement against the broker record. Supply the signed
 cash impact in USD, including charges, using zero for a noncash change.
 The default is zero. Replay applies the confirmed quantity and cash before
-that session's orders. The actual NAV still comes from the statement.
+that session's orders. The expected cash is the day's change in cash minus
+signed execution proceeds, commissions, paid dividends, withholding,
+interest and deposits or withdrawals. For several adjustments on the same
+day, attribute the residual once and enter zero for the remaining offsetting
+items. A mismatch shows the expected remaining amount. Later revisions
+cause the program to check the cash again.
+
+An unconfirmed position adjustment blocks drawdown. After confirmation
+the return calculation removes the signed market value of transferred shares
+plus their cash impact as an end-of-day external flow. It uses the statement
+transfer value for an in-kind transfer or the event's closing mark when
+the value is absent. The shares remain in the following session's holdings.
 
 ```sh
 uv run --locked python -m quant_trading paper-confirm --config config/paper.toml \
@@ -334,15 +363,48 @@ uv run --locked python -m quant_trading paper-confirm --config config/paper.toml
     --day YYYY-MM-DD --statement /private/path/revised.xml --reason "IB revised the closing balance"
 ```
 
-Both commands require an existing daily record and a single-line reason.
+For a refund without the original transaction ID, use the numbered credit
+and candidate debits listed by `paper-readiness`. Each number is one-based
+within that day's credits or debits, in statement order. Check the amount
+and instrument against the original notice. This example links the first
+credit on February 16 to the second debit on December 8.
+
+```sh
+uv run --locked python -m quant_trading paper-confirm --config config/paper.toml \
+    --day 2027-02-16 --refund 1 --withholding 2026-12-08/2 --reason "Checked the SGOV refund notice"
+```
+
+Each command accepts one item. Repeated selectors are rejected. Use
+`--replace NUMBER` with the active confirmation's number to correct the
+day, cash or withholding link for the same item. A later statement
+revision automatically supersedes the previous one for that date.
+Superseded entries remain visible and only active entries count.
+
+All confirmations require a daily record and a printable single-line reason.
 The evidence log lists every confirmation and the checks show
 "含人工确认 N 项" where applicable. Conflicting unrelated days, pending
 orders and failed checks still require their own resolution.
 
+#### Report correction limits
+
+- A future `whenGenerated` timestamp can be stored. A genuine later export
+  with an earlier timestamp then fails the recency check. Verify the export
+  and clock before import. If already affected, preserve the current ledger,
+  check a private copy from before that import and reconstruct the evidence
+  from verified files, retaining all later trading records.
+- Revising a past closing NAV can invalidate the next opening NAV. Obtain
+  the corrected sequence and confirm each affected day in chronological
+  order until all balances roll forward again. A long sequence can require
+  one command per session.
+- Downgrading to the original schema removes the evidence tables. Reimport
+  after upgrading restores statement values but cannot recreate confirmation
+  history or its annotations. Keep the full pre-downgrade ledger to compare
+  records and re-establish the reviewed links before relying on any verdict.
+
 #### Ledger upgrade and rollback
 
 A paper evidence write, including job recording with the Activity query
-enabled, upgrades versions 1–4 to version 5. Before changing tables it reserves the SQLite
+enabled, upgrades versions 1–5 to version 6. Before changing tables it reserves the SQLite
 writer, flushes a private `<ledger>.v<old-version>-<unique-id>.bak` beside
 the ledger and verifies its bytes. Backup failure prevents migration. A
 confirmed rollback removes the copy created by that attempt. A process
@@ -357,14 +419,16 @@ copies with owner-only permissions.
    Restore a copy at the configured ledger path along with its original
    build and matching configuration.
 2. **Keep newer trading records** when orders, fills, adjustments or other
-   state changed. Make a fresh SQLite backup of the stopped version 5
+   state changed. Make a fresh SQLite backup of the stopped version 6
    ledger. On a disposable copy of this latest backup, use the following
-   transaction to prepare a version 1 ledger. It removes only the nine
-   evidence tables. Preserve the full version 5 backup for future replay.
+   transaction to prepare a version 1 ledger. It removes only the eleven
+   evidence tables. Preserve the full version 6 backup for future replay.
 
 ```sql
 PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
+DROP TABLE paper_transfer;
+DROP TABLE paper_limit_change;
 DROP TABLE paper_exception;
 DROP TABLE paper_limit;
 DROP TABLE paper_validation;
