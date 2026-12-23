@@ -9,6 +9,7 @@ lazy from pathlib import Path
 from quant_trading.broker.flex import REPORT_ZONE
 from quant_trading.common.records import OrderType
 from quant_trading.data.snapshots import Series, read_snapshot, snapshots
+from quant_trading.ledger.notes import read_rule_note
 from quant_trading.ledger.store import MARKET_ON_OPEN
 from quant_trading.orders.fills import FillConflictError, merge_fills
 from quant_trading.orders.planning import Side
@@ -86,17 +87,7 @@ def _execution(
         message = f'unsupported order terms on {day}'
         raise MissingEvidenceError(message)
     sign = 1 if record.order.side is Side.BUY else -1
-    note = ledger.batch_events(record.batch_id)[0].note.split('; ')[-1]
-    follows = (
-        note.removeprefix('Follows batch ').removesuffix(', which sold first')
-        if note.startswith('Follows batch ')
-        else None
-    )
-    signal_batch = None
-    if note.startswith('Finishes batch '):
-        follows, _, signal_batch = note.removeprefix('Finishes batch ').partition(
-            ', with the signal of batch '
-        )
+    note = read_rule_note(ledger.batch_events(record.batch_id)[0].note)
     return Execution(
         day,
         record.batch_id,
@@ -108,8 +99,8 @@ def _execution(
         order=record.client_order_id,
         executions=tuple(fill.execution_id for fill in fills),
         manual=manual,
-        follows=follows,
-        signal_batch=signal_batch,
+        follows=note.finishes if note else None,
+        signal_batch=note.signal if note else None,
         strategies=frozenset(
             t.strategy_id for t in approved if t.contract_id == contract
         ),

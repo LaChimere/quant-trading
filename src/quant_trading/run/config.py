@@ -149,11 +149,6 @@ class Config:
     version: int
     file_hash: str
     """The SHA-256 of the file's bytes."""
-    decision_hash: str
-    """The SHA-256 of the file's values without `version` and `capital.cap`.
-
-    The batches of one rotation share it: only the cap may change between them.
-    """
     mode: Mode
     account: str
     label: str
@@ -171,7 +166,24 @@ class Config:
 
     @property
     def trading_hash(self) -> str:
-        """Identify trading decisions independent of reporting or connection settings."""
+        """Identify the trading settings, the capital cap included.
+
+        The four weeks of paper evidence start again when they change
+        (section 7.1): results under another cap are results of another size.
+        """
+        return self._settings_hash(cap=True)
+
+    @property
+    def decision_hash(self) -> str:
+        """Identify the same settings without the capital cap.
+
+        The batches of one rotation share it (section 4.2). A new cap is a new
+        limit for the same decision, so a rotation goes on under it.
+        """
+        return self._settings_hash(cap=False)
+
+    def _settings_hash(self, *, cap: bool) -> str:
+        """Hash what decides on trades: not the version, reports, paths or connection."""
         limits = asdict(self.limits)
         limits.pop('instruments')  # Already represented by the sorted instrument list.
         fields = (
@@ -180,7 +192,7 @@ class Config:
                 asdict(item)
                 for item in sorted(self.instruments, key=lambda item: item.contract_id)
             ],
-            self.capital_cap,
+            *([self.capital_cap] if cap else []),
             limits,
             asdict(self.timing),
             asdict(self.check_limits),
@@ -437,18 +449,7 @@ def _check_paper(account: str, gateway: Gateway) -> None:
         raise ConfigError(message)
 
 
-def _decision_hash(values: dict[str, Any]) -> str:
-    """Hash what the rule decides with; comments and the order of keys do not count."""
-    kept = {name: value for name, value in values.items() if name != 'version'}
-    capital = kept.get('capital')
-    if isinstance(capital, dict):
-        amounts = cast('dict[str, Any]', capital)
-        kept['capital'] = {key: amounts[key] for key in amounts if key != 'cap'}
-    text = json.dumps(kept, sort_keys=True, default=str)
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def _build(root: _Table, base: Path, hashes: tuple[str, str]) -> Config:
+def _build(root: _Table, base: Path, file_hash: str) -> Config:
     version = root.whole('version', minimum=1, maximum=2**31 - 1)
     try:
         mode = Mode(root.text('mode'))
@@ -508,8 +509,7 @@ def _build(root: _Table, base: Path, hashes: tuple[str, str]) -> Config:
     root.done()
     return Config(
         version=version,
-        file_hash=hashes[0],
-        decision_hash=hashes[1],
+        file_hash=file_hash,
         mode=mode,
         account=account,
         label=label,
@@ -655,7 +655,7 @@ def load_config(path: Path) -> Config:
         return _build(
             _Table('configuration', values),
             path.resolve().parent,
-            (hashlib.sha256(raw).hexdigest(), _decision_hash(values)),
+            hashlib.sha256(raw).hexdigest(),
         )
     except ConfigError:
         raise

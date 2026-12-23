@@ -26,7 +26,7 @@ from quant_trading.ledger.store import (
     PaperJob,
     SnapshotUse,
 )
-from quant_trading.orders.planning import Order, Side
+from quant_trading.orders.planning import MAX_FAILED_BUYS, Order, Side
 from quant_trading.orders.states import BatchState, OrderState, Source
 from quant_trading.run import paper
 from quant_trading.run.config import load_config
@@ -936,7 +936,7 @@ def test_asset_transfer_is_not_strategy_profit(tmp_path: Path):
     assert 'drawdown FAIL' in trial.run('paper-readiness')
 
 
-def test_deferred_target_waits_four_exchange_sessions_and_matches_only_its_signal():
+def test_deferred_target_waits_for_the_last_try_and_matches_only_its_signal():
     """Thanksgiving and a weekend do not consume retry sessions."""
     from quant_trading.ledger.instructions import Unordered, missing_instructions
     from quant_trading.ledger.performance import Execution
@@ -946,7 +946,7 @@ def test_deferred_target_waits_four_exchange_sessions_and_matches_only_its_signa
     goal = Unordered('decision', sold, QQQ, 50, selling=True, at_open=True)
     sale = Execution(sold, 'decision', SPY, -10, 0, at_open=True, complete=True)
     buy = Execution(
-        days[4],
+        days[MAX_FAILED_BUYS],
         'later',
         QQQ,
         50,
@@ -955,11 +955,11 @@ def test_deferred_target_waits_four_exchange_sessions_and_matches_only_its_signa
         complete=True,
         signal_batch='decision',
     )
-    assert not missing_instructions([goal], [sale], days[:4], ())
+    assert not missing_instructions([goal], [sale], days[:MAX_FAILED_BUYS], ())
     assert not missing_instructions([goal], [sale, buy], days, ())
-    for other in (replace(buy, day=days[5]), replace(buy, signal_batch='unrelated')):
+    for other in (replace(buy, day=days[4]), replace(buy, signal_batch='unrelated')):
         (lost,) = missing_instructions([goal], [sale, other], days, ())
-        assert lost.day == date(2026, 12, 2)
+        assert lost.day == date(2026, 12, 1)
         assert lost.target == 50
         assert lost.shares == 0
         assert lost.missing_order

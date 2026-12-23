@@ -282,6 +282,10 @@ def test_a_reserve_that_does_not_add_up_is_refused(
         ('cap = "20000"', 'cap = "5000"', True),
         ('version = 1', 'version = 2', True),
         ('band = "0.05"', '# a remark\nband = "0.05"', True),
+        ('band = "0.05"', 'band = "0.050"', True),
+        ('period_days = 30', 'period_days = 30\nactivity_query_id = "7"', True),
+        ('period_days = 30', 'period_days = 31', True),
+        ('request_seconds = 5', 'request_seconds = 6', True),
         ('band = "0.05"', 'band = "0.06"', False),
         ('hold_weight = "0.90"', 'hold_weight = "0.80"', False),
         (f'window = {WINDOW}', 'window = 6', False),
@@ -289,13 +293,19 @@ def test_a_reserve_that_does_not_add_up_is_refused(
         ('per_order_cap = "25000"', 'per_order_cap = "26000"', False),
     ],
 )
-def test_the_decision_hash_covers_everything_but_the_cap_and_the_version(
+def test_the_two_hashes_cover_what_decides_on_trades_and_differ_by_the_cap(
     tmp_path: Path, old: str, new: str, *, same: bool
 ):
-    """A rotation goes on under another cap and under no other change."""
+    """A rotation goes on under another cap; what decides no trade does not count.
+
+    The four weeks of paper evidence go by the same settings and the cap.
+    """
     assert WITH_RESERVE.count(old) == 1
-    before = load_config(write(tmp_path, WITH_RESERVE)).decision_hash
+    before = load_config(write(tmp_path, WITH_RESERVE))
 
-    after = load_config(write(tmp_path, WITH_RESERVE.replace(old, new))).decision_hash
+    after = load_config(write(tmp_path, WITH_RESERVE.replace(old, new)))
 
-    assert (after == before) is same
+    assert (after.decision_hash == before.decision_hash) is same
+    evidence = same and not old.startswith('cap')
+    assert (after.trading_hash == before.trading_hash) is evidence
+    assert after.trading_hash != after.decision_hash

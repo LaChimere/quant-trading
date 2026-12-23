@@ -21,7 +21,8 @@ last settling comes weeks later. After every tick:
 8. orders follow the weekly check's signal;
 9. a sell goes down to the weight at the current price and no further.
 
-One story in six has no reserve. Its orders are compared with a second
+One story in four starts on a ledger of the first version, which a tick
+upgrades for the paper checks. One story in six has no reserve. Its orders are compared with a second
 statement of the old rule, and its reads of IB with the counts of the commit
 before the reserve.
 
@@ -33,25 +34,29 @@ events that still break the same rule, and those are printed.
 runs, and `RESERVE_FIRST_SEED` for others.
 """
 
+import contextlib
 import dataclasses
 import functools
 import json
 import os
 import random
 import re
+import sqlite3
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
+from quant_trading.broker.flex import FlexError
 from quant_trading.data.snapshots import Bar, Series
+from quant_trading.ledger.store import ORIGINAL_SCHEMA
 from quant_trading.orders.planning import Side
-from quant_trading.run import config
+from quant_trading.run import config, paper
 from quant_trading.run.schedule import Session, exchange_sessions
 from tests.e2e_tests.scenario import ACCOUNT, SPY, WINDOW, Ran, eastern
 from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
@@ -128,6 +133,8 @@ class Story:
     reserve: bool = True
     later: int = 0
     """Days after the end until a last `settle`; 0 for none."""
+    old_ledger: bool = False
+    """The ledger starts in its first version, and a tick upgrades it on the way."""
     peak: int = 0
     """How high SGOV once closed, long ago, in tenths of a percent above its usual."""
 
@@ -202,6 +209,7 @@ def written(seed: int) -> Story:
         reserve=reserve,
         later=later,
         peak=rng.choice((0, 5, 30)),
+        old_ledger=seed % 4 == 1,
     )
     kind = rng.random()
     if reserve and kind < 0.12:
@@ -413,6 +421,8 @@ def opened(story: Story, folder: Path) -> World:
     if not story.reserve:
         rotation.configure(RESERVE.removesuffix('[capital]'), '')
         rotation.configure(INSTRUMENT.removesuffix('[strategy]'), '')
+    if story.old_ledger:
+        _use_an_old_ledger(rotation)
     state = scene.ib
     state.hours = dict.fromkeys(state.hours, _hours(days))
     scene.change_ib(state)
@@ -429,6 +439,16 @@ def opened(story: Story, folder: Path) -> World:
     return world
 
 
+def _use_an_old_ledger(rotation: Rotation) -> None:
+    """Begin with a ledger of the first version and the paper checks turned on."""
+    path = rotation.scene.folder / 'state' / 'ledger.sqlite'
+    path.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(path)) as database:
+        database.executescript(ORIGINAL_SCHEMA)
+        database.execute('PRAGMA user_version = 1')
+    rotation.configure('period_days = 30', 'period_days = 30\nactivity_query_id = "7"')
+
+
 def _in_process(
     rotation: Rotation,
     happenings: dict[tuple[str, int], Any],
@@ -443,6 +463,8 @@ def _in_process(
     """
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(config, 'unignored_inside_a_working_copy', _private)
+        patch.setattr(paper, 'unignored_inside_a_working_copy', _private)
+        patch.setattr(paper, 'activity_source', _offline)
         return run_with(
             rotation.scene, happenings, *arguments, answers=answers, seen=seen
         )
@@ -450,6 +472,11 @@ def _in_process(
 
 def _private(_path: Path) -> bool:
     return False
+
+
+def _offline(*_arguments: object) -> NoReturn:
+    message = 'a story has no Activity service'
+    raise FlexError(message)
 
 
 def _hours(sessions: list[Session]) -> HoursText:
@@ -987,6 +1014,9 @@ def live_through(world: World) -> None:
             rotation.scene.set_clock(at)
             note_ends(world, at, rotation.scene.run('settle'))
             check_notices(world)
+    if story.old_ledger:
+        with contextlib.closing(rotation.scene.ledger()) as ledger:
+            world.counts['ledgers upgraded'] += ledger.version() > 1
 
 
 def _place(world: World, contract_id: int, shares: int) -> None:
@@ -1054,6 +1084,7 @@ REQUIRED = (
     'prices around the tolerance',
     'rotations ended by a change',
     'batches of the old rule',
+    'ledgers upgraded',
 )
 
 

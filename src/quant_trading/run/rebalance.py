@@ -36,6 +36,7 @@ from quant_trading.data.snapshots import (
     snapshots,
     write_snapshot,
 )
+from quant_trading.ledger.notes import follow_up_text, read_rule_note, rule_note
 from quant_trading.ledger.reconcile import ledger_positions, position_differences
 from quant_trading.ledger.store import (
     Confirmation,
@@ -49,7 +50,12 @@ from quant_trading.ledger.store import (
     TimeInForce,
     batch_id,
 )
-from quant_trading.orders.planning import PlanningStopError, Side, plan_orders
+from quant_trading.orders.planning import (
+    MAX_FAILED_BUYS,
+    PlanningStopError,
+    Side,
+    plan_orders,
+)
 from quant_trading.orders.states import BatchState, OrderState, Source
 from quant_trading.run.lock import RunLockLostError
 from quant_trading.run.report import (
@@ -101,10 +107,6 @@ lazy from quant_trading.submit.port import Submitter
 
 MANUAL_STRATEGY = 'manual'
 """The strategy id of a target the owner set by hand (O7)."""
-MAX_FAILED_BUYS = 3
-"""Sessions on which the rule's buys may fail before the owner has to look."""
-_DECISION = re.compile(r'decided with (?P<hash>[0-9a-f]{64})')
-"""How the note of a batch of the rule with a reserve begins."""
 _ENDED = re.compile(r'rotation ended \((?P<why>[a-z]+)\): (?P<reason>.+)')
 """A note on a weekly check's batch: its rotation is over, whatever is left of it."""
 _LACKS = re.compile(r'report of batch (?P<batch>\S+) lacks: (?P<reason>.+)')
@@ -369,9 +371,8 @@ def _exhausted(context: Context, batches: list[BatchRecord]) -> str:
 
 def _decided_with(context: Context, batch: BatchRecord) -> str:
     """Return the decision hash a batch of the rule recorded, or an empty string."""
-    note = context.ledger.batch_events(batch.batch_id)[0].note
-    found = _DECISION.match(note)
-    return found['hash'] if found else ''
+    note = read_rule_note(context.ledger.batch_events(batch.batch_id)[0].note)
+    return note.decision if note else ''
 
 
 def _notes(context: Context, batch: str, kind: re.Pattern[str]) -> list[re.Match[str]]:
@@ -1192,9 +1193,7 @@ def _targets(
         goal = follow_up_goal(
             now, to_buy, held, rotation.targets, partly_bought=rotation.partly_bought
         )
-        basis = (
-            f'Finishes batch {rotation.last}, with the signal of batch {rotation.check}'
-        )
+        basis = follow_up_text(rotation.last, rotation.check)
     elif needs_rebalance(weights, held, prices.now, capital=capital, band=reserve.band):
         goal, basis = weekly_goal(now, to_buy, held), ''
     else:
@@ -1224,7 +1223,7 @@ def _note(config: Config, basis: str, *, manual: bool) -> str:
         return 'manual target'
     if config.strategy.reserve is None:
         return basis
-    return '; '.join(filter(None, (f'decided with {config.decision_hash}', basis)))
+    return rule_note(config.decision_hash, basis)
 
 
 def _recorded_signal(

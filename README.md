@@ -112,9 +112,10 @@ band = "0.05"                 # the weekly check leaves smaller differences alon
 The ETF is first bought at the next weekly check. A batch then sells or buys, never both.
 When something is left to do, the next run after a session's close prepares it. The rule
 sends nothing while IB lists an order the program did not send, or shares the ledger cannot
-explain; the run's report says what to do. A change of any value but `version` and
-`capital.cap` ends what is unfinished until the next weekly check, also when it is taken
-back. Look for `needs the owner` in the log and in the reports: buys failed on three
+explain; the run's report says what to do. A change of the strategy, the instruments, the
+limits, the timing or the data checks ends what is unfinished until the next weekly check,
+also when it is taken back; the cap, the version, the paths, the connection and the
+reports may change. Look for `needs the owner` in the log and in the reports: buys failed on three
 sessions, or a rotation was not continued. Without the table the rule holds SPY with the whole capital, or
 cash.
 
@@ -318,10 +319,11 @@ over the whole period and reports its date. Checks 4 and 5 need 20 sessions,
 two fully filled rule orders, continuous history and verified income and fee
 details. Check 5 uses actual strategy NAV independently of the model mark.
 An approved target can be missing an order. In a rotation, the deferred buy
-has through the fourth session after the completed sale. If no linked
+has through the third session after the completed sale, as long as the rule tries
+it. If no linked
 instruction appears, check 3 reports a missed target and the model trades
 to the approved target at that deadline's auction. This produces a model
-entry only. The three-session path count below is a separate test.
+entry only. Check 3 lists the miss for four weeks, check 4 keeps its cost for good.
 A successful command exit means the report was generated. Read each verdict.
 
 Readiness checks the strategy reserve, then configured SGOV, then the optional

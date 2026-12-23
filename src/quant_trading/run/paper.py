@@ -36,7 +36,11 @@ from quant_trading.ledger.income import (
     refunds,
     tax_rows,
 )
-from quant_trading.ledger.instructions import missing_instructions, unordered_targets
+from quant_trading.ledger.instructions import (
+    kept_targets,
+    missing_instructions,
+    unordered_targets,
+)
 from quant_trading.ledger.performance import (
     MissingEvidenceError,
     adjustment_flows,
@@ -52,6 +56,7 @@ from quant_trading.ledger.store import (
     LedgerError,
     PaperException,
 )
+from quant_trading.orders.planning import MAX_FAILED_BUYS
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run.config import (
     ConfigError,
@@ -80,7 +85,6 @@ COMMANDS = (BACKFILL, REPLAY, READINESS, CONFIRM, CAP)
 MAX_LAG = 3
 UNKNOWN = '尚无数据'
 MIN_COUNT = 2
-ROTATION_SESSIONS = 3
 MIN_SESSIONS = 20
 MAX_GAP = Decimal('0.003')
 MAX_DRAWDOWN = Decimal('0.20')
@@ -388,7 +392,7 @@ class Evidence:
 
 
 def _decisions(ledger: Ledger, config: Config) -> list[Decision]:
-    spy = _symbol(config, 'SPY')
+    spy = config.strategy.contract_id
     result: list[Decision] = []
     for state in (BatchState.CLOSED, BatchState.NO_ORDERS):
         for batch in ledger.batches(config.account, state):
@@ -443,6 +447,7 @@ def _read(config: Config, now: datetime) -> Evidence:
             account, now.date(), values, confirmations
         )
         goals = unordered_targets(ledger, account)
+        kept = kept_targets(ledger, account)
         differences = len(ledger.open_differences(account))
         decisions = _decisions(ledger, config)
         closed = [
@@ -488,7 +493,7 @@ def _read(config: Config, now: datetime) -> Evidence:
         )
     total = len(sessions)
     missing = missing_instructions(
-        goals, trades, [s.day for s in sessions], confirmations
+        goals, trades, [s.day for s in sessions], confirmations, kept
     )
     trades = sorted([*trades, *missing], key=lambda t: t.day)
     sessions, note = _cutoff(sessions, values, prices)
@@ -604,7 +609,7 @@ def _symbol(config: Config, name: str | None) -> int | None:
 
 def _treasury(config: Config, symbol: str | None) -> int | None:
     """Prefer the strategy reserve. Older configurations can list SGOV directly."""
-    reserve = getattr(config.strategy, 'reserve', None)
+    reserve = config.strategy.reserve
     if reserve is not None:
         return config.instrument(reserve.contract_id).contract_id
     return _symbol(config, 'SGOV') or _symbol(config, symbol)
@@ -669,7 +674,7 @@ def _rotations(
         elif sale:
             if 1 <= sessions[trade.day] - sessions[
                 sale.day
-            ] <= ROTATION_SESSIONS and _matched(sale, trade, spy, flips):
+            ] <= MAX_FAILED_BUYS and _matched(sale, trade, spy, flips):
                 matches.add(trade.day)
             sale = None
     return matches
@@ -686,12 +691,14 @@ def _matched(sale: Execution, buy: Execution, spy: int, flips: dict[str, bool]) 
     if sale.manual:
         return buy.target == buy.shares if entering else sale.target == 0
     signal = sale.signal_batch or sale.batch
-    return (
-        flips.get(signal) is entering
-        and buy.follows == sale.batch
-        and buy.signal_batch in (None, signal)
-        and (entering or sale.target == 0)
+    # A buy that needed a second try follows the batch that failed, not the sale;
+    # the weekly signal they share is what makes them one rotation.
+    linked = (
+        buy.follows == sale.batch
+        if buy.signal_batch is None
+        else buy.signal_batch == signal
     )
+    return flips.get(signal) is entering and linked and (entering or sale.target == 0)
 
 
 def _path_counts(
@@ -767,7 +774,7 @@ def _market_paths(
 
 
 def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
-    spy, treasury = _symbol(config, 'SPY'), _treasury(config, symbol)
+    spy, treasury = config.strategy.contract_id, _treasury(config, symbol)
     rule = _path_counts(evidence, spy, treasury, manual=False)
     drills = _path_counts(evidence, spy, treasury, manual=True)
     market = _market_paths(evidence, config, spy, treasury)
@@ -1100,7 +1107,7 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
         if arguments.command == READINESS:
             if arguments.treasury and _treasury(config, arguments.treasury) in (
                 None,
-                _symbol(config, 'SPY'),
+                config.strategy.contract_id,
             ):
                 return 2, 'usage: designate a configured short Treasury ETF'
             return 0, _readiness(evidence, config, arguments.treasury, now)

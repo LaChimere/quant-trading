@@ -3,14 +3,13 @@
 from dataclasses import dataclass
 lazy from datetime import date
 
+from quant_trading.ledger.notes import read_rule_note
 from quant_trading.ledger.performance import Execution
 from quant_trading.ledger.store import MARKET_ON_OPEN
-from quant_trading.orders.planning import Side
+from quant_trading.orders.planning import MAX_FAILED_BUYS, Side
 from quant_trading.orders.states import BatchState
 from quant_trading.strategy.targets import net_targets
 lazy from quant_trading.ledger.store import Ledger, PaperException
-
-BUY_SESSIONS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +59,32 @@ def unordered_targets(ledger: Ledger, account: str) -> list[Unordered]:
     return result
 
 
+def kept_targets(ledger: Ledger, account: str) -> frozenset[tuple[str, int, int]]:
+    """Return what follow-up batches without an order decided to keep.
+
+    Each is an earlier batch of the rotation, a contract and the shares to
+    hold. Such a batch looked at a buy that was waiting and found, at that
+    day's prices, nothing left to buy: the target was changed, not missed.
+    """
+    kept: set[tuple[str, int, int]] = set()
+    for batch in ledger.batches(account, BatchState.NO_ORDERS):
+        note = read_rule_note(ledger.batch_events(batch.batch_id)[0].note)
+        if batch.manual or note is None or note.finishes is None:
+            continue
+        for target in ledger.targets(batch.batch_id):
+            for earlier in (note.finishes, note.signal):
+                if earlier is not None:
+                    kept.add((earlier, target.contract_id, target.quantity))
+    return frozenset(kept)
+
+
 def _deadline(
     goal: Unordered, held: int, trades: list[Execution], sessions: list[date]
 ) -> date | None:
+    """Return the session by which a target should have been traded, once it is past.
+
+    A buy that waits for a sale has the sessions in which the rule tries it.
+    """
     if held == goal.target or goal.fill not in sessions:
         return None
     if held > goal.target or not goal.selling:
@@ -78,9 +100,9 @@ def _deadline(
         return None
     sold = max(sales)
     subsequent = [day for day in sessions if day > sold]
-    if len(subsequent) < BUY_SESSIONS:
+    if len(subsequent) < MAX_FAILED_BUYS:
         return None
-    deadline = subsequent[BUY_SESSIONS - 1]
+    deadline = subsequent[MAX_FAILED_BUYS - 1]
     if any(
         t.contract == goal.contract
         and not t.manual
@@ -97,6 +119,7 @@ def missing_instructions(
     trades: list[Execution],
     sessions: list[date],
     confirmations: tuple[PaperException, ...],
+    kept: frozenset[tuple[str, int, int]] = frozenset(),
 ) -> list[Execution]:
     """Generate model instructions only, never a submitter order or an actual fill."""
     missing: list[Execution] = []
@@ -113,6 +136,8 @@ def missing_instructions(
             and c.contract == goal.contract
             and c.day <= goal.fill
         )
+        if (goal.batch, goal.contract, held) in kept:
+            continue
         deadline = _deadline(goal, held, trades, sessions)
         if deadline is not None:
             missing.append(
