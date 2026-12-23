@@ -7,11 +7,14 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import partial
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 lazy from pathlib import Path
 
 import pytest
 
+from quant_trading.broker import flex
 from quant_trading.broker.flex import FlexError, activity_days
 from quant_trading.data.snapshots import Bar, Series, write_snapshot
 from quant_trading.ledger.performance import Execution, drawdown, replay
@@ -20,8 +23,11 @@ from quant_trading.run import paper
 from quant_trading.run.cli import main
 from quant_trading.run.config import load_config
 from quant_trading.run.schedule import exchange_sessions
+from tests.e2e_tests import command as simulated
 from tests.e2e_tests.scenario import ACCOUNT, SPY, Scene, eastern, rising
 from tests.e2e_tests.sim import run_auction
+from tests.unit_tests.broker.test_flex import ACCEPTED, QUERY, TOKEN, Service
+lazy from quant_trading.common.records import DailyValue
 
 FRIDAY = date(2026, 12, 4)
 MONDAY = date(2026, 12, 7)
@@ -149,19 +155,191 @@ def test_legacy_ledger_rolls_back_upgrade_on_conflict_and_preserves_history(
     first, second = activity_days(xml(STATEMENT, PURCHASE), ACCOUNT)
     with closing(Ledger.open(path)) as ledger:
         ledger.open_difference(ACCOUNT, 'earlier difference', at=NOW)
+        with pytest.raises(LedgerError, match='backup is required'):
+            ledger.backfill(ACCOUNT, FRIDAY, [first])
+        with pytest.raises(FileExistsError):
+            ledger.backfill(ACCOUNT, FRIDAY, [first], backup=path)
         with pytest.raises(LedgerError, match='conflicting'):
-            ledger.backfill(ACCOUNT, FRIDAY, [first, replace(first, cash=Decimal(1))])
+            ledger.backfill(
+                ACCOUNT,
+                FRIDAY,
+                [first, replace(first, cash=Decimal(1))],
+                backup=tmp_path / 'failed.bak',
+            )
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('PRAGMA user_version').fetchone() == (1,)
     with closing(Ledger.open_read_only(path)) as ledger:
         assert ledger.daily_values(ACCOUNT) == {}
     with closing(Ledger.open(path)) as ledger:
-        assert ledger.backfill(ACCOUNT, FRIDAY, [second]) == 1
+        assert (
+            ledger.backfill(ACCOUNT, FRIDAY, [second], backup=tmp_path / 'original.bak')
+            == 1
+        )
         with pytest.raises(LedgerError, match='conflicting'):
             ledger.backfill(ACCOUNT, FRIDAY, [first, replace(second, nav=Decimal(9))])
         assert ledger.daily_values(ACCOUNT) == {MONDAY: second}
         assert ledger.backfill(ACCOUNT, FRIDAY, [first, second]) == 1
         assert ledger.open_differences(ACCOUNT)[0].description == 'earlier difference'
+    with closing(Ledger.open_read_only(tmp_path / 'original.bak')) as restored:
+        assert restored.needs_paper_upgrade()
+        assert restored.open_differences(ACCOUNT)[0].description == 'earlier difference'
+
+
+def test_download_restarts_after_the_last_verified_session_and_backs_up_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A wrong date stops this import. Retry requests just the missing Monday."""
+    scene = Scene(tmp_path)
+    scene.config.write_text(
+        scene.config.read_text() + f'activity_query_id = "{QUERY}"\n'
+    )
+    config = load_config(scene.config)
+    assert QUERY not in repr(config)
+    path = config.paths.ledger
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(ORIGINAL_SCHEMA)
+        db.execute('PRAGMA user_version = 1')
+    original = path.read_bytes()
+    service = Service(
+        ACCEPTED, xml(STATEMENT), ACCEPTED, xml(STATEMENT), ACCEPTED, xml(PURCHASE)
+    )
+    monkeypatch.setenv('QT_FLEX_TOKEN', TOKEN)
+    monkeypatch.setenv('QT_FLEX_QUERY_ID', '999')
+    monkeypatch.setattr(
+        flex,
+        'FlexWebService',
+        partial(flex.FlexWebService, fetch=service.fetch, sleep=service.waited.append),
+    )
+    command = ('paper-backfill', '--since', str(FRIDAY))
+    status, result = run(scene, *command)
+    assert status == 1
+    assert '2026-12-07' in result
+    assert TOKEN not in result
+    assert QUERY not in result
+    assert 'added 1, covered 2/2' in run(scene, *command)[1]
+    assert 'added 0, covered 2/2' in run(scene, *command)[1]
+    requests = [parse_qs(urlsplit(url).query) for url in service.asked[::2]]
+    assert [r['fd'] for r in requests] == [['20261204'], ['20261207'], ['20261207']]
+    assert all(
+        r['fd'] == r['td'] and r['q'] == [QUERY] and r['t'] == [TOKEN] for r in requests
+    )
+    (backup,) = path.parent.glob('ledger.sqlite.v1-*.bak')
+    assert backup.stat().st_mode & 0o077 == 0
+    assert backup.read_bytes() == original
+    with closing(Ledger.open_read_only(backup)) as restored:
+        assert restored.needs_paper_upgrade()
+    with closing(scene.ledger()) as ledger:
+        assert list(ledger.daily_values(ACCOUNT)) == [FRIDAY, MONDAY]
+
+
+@pytest.mark.parametrize('case', ['available', 'unavailable'])
+def test_daily_settlement_precedes_activity_and_keeps_its_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+):
+    """A failed Activity fetch leaves the batch closed and the tick complete."""
+    scene = Scene(tmp_path)
+    scene.config.write_text(
+        scene.config.read_text() + f'activity_query_id = "{QUERY}"\n'
+    )
+    scene.set_closes(rising(FRIDAY))
+    scene.set_clock(eastern(FRIDAY, '16:12'))
+    run_tick = [str(scene.sim), 'scheduled', '--config', str(scene.config)]
+    available = case == 'available'
+    source = Mock()
+    called: list[date] = []
+
+    def activity(account: str, day: date) -> DailyValue:
+        with closing(scene.ledger()) as ledger:
+            assert ledger.batch('qt-paper-20261204-1').state == 'closed'
+        called.append(day)
+        if not available:
+            raise OSError('private detail')
+        return activity_days(xml(STATEMENT), account)[0]
+
+    source.activity.side_effect = activity
+    monkeypatch.setattr(paper, 'activity_source', Mock(return_value=source))
+    assert simulated.run(run_tick) == 0
+    assert not called
+    run_auction(scene.sim, at=eastern(MONDAY, '09:30'), price=Decimal(431))
+    scene.set_clock(eastern(MONDAY, '09:41'))
+    assert simulated.run(run_tick) == 0
+    assert simulated.run(run_tick) == 0
+    assert called == [FRIDAY]
+    output = capsys.readouterr().out
+    assert ('warning: Activity Flex import failed' in output) != available
+    assert 'private detail' not in output
+    with closing(scene.ledger()) as ledger:
+        assert ledger.paper_jobs(ACCOUNT)[-1].succeeded
+        assert (FRIDAY in ledger.daily_values(ACCOUNT)) == available
+
+
+def test_configured_reserve_then_sgov_then_cli(tmp_path: Path):
+    """A CLI symbol cannot override a configured instrument."""
+    config = load_config(Scene(tmp_path, second_instrument=True).config)
+    other = config.instruments[1]
+    assert paper._treasury(config, other.yahoo_symbol) == other.contract_id
+    sgov = replace(other, yahoo_symbol='SGOV', contract_id=3)
+    config = replace(config, instruments=(*config.instruments, sgov))
+    assert paper._treasury(config, other.yahoo_symbol) == 3
+    strategy = Mock(reserve=Mock(contract_id=other.contract_id))
+    assert (
+        paper._treasury(replace(config, strategy=strategy), 'SGOV') == other.contract_id
+    )
+
+
+def test_a_late_report_does_not_starve_older_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Monday is not ready on Tuesday. The prior Friday still gets imported."""
+    scene = Scene(tmp_path)
+    config = replace(load_config(scene.config), activity_query_id=QUERY)
+    config.paths.ledger.parent.mkdir()
+    Ledger.create(config.paths.ledger).close()
+    thursday = date(2026, 12, 3)
+    first, friday = activity_days(
+        xml(STATEMENT.replace('20261204', '20261203'), STATEMENT), ACCOUNT
+    )
+    with closing(scene.ledger()) as ledger:
+        ledger.backfill(ACCOUNT, thursday, [first])
+    source = Mock()
+    source.activity.side_effect = [FlexError('not ready'), friday]
+    monkeypatch.setattr(paper, 'activity_source', Mock(return_value=source))
+    output = paper.after_settlement(config, eastern(date(2026, 12, 8), '09:41'))
+    assert 'warning: Activity Flex import failed on 2026-12-07' in output
+    assert [call.args[1] for call in source.activity.call_args_list] == [MONDAY, FRIDAY]
+    with closing(scene.ledger()) as ledger:
+        assert list(ledger.daily_values(ACCOUNT)) == [thursday, FRIDAY]
+
+
+def test_backup_write_failure_prevents_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An unsynced backup is not evidence for an upgrade."""
+    scene = Scene(tmp_path)
+    config = load_config(scene.config)
+    path = config.paths.ledger
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(ORIGINAL_SCHEMA)
+        db.execute('PRAGMA user_version = 1')
+    statement = tmp_path / 'daily.xml'
+    statement.write_bytes(xml(STATEMENT))
+    command = ('paper-backfill', '--since', str(FRIDAY), '--flex', str(statement))
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, 'fsync', Mock(side_effect=OSError('private detail')))
+        status, message = run(scene, *command)
+    assert status == 1
+    assert 'private detail' not in message
+    with closing(scene.ledger()) as ledger:
+        assert ledger.needs_paper_upgrade()
+    status, message = run(scene, *command)
+    assert status == 0
+    assert 'version 1 backup suffix' in message
 
 
 @pytest.mark.parametrize(
@@ -269,13 +447,27 @@ def test_four_weeks_checks_every_due_job_and_differences(tmp_path: Path):
     assert 'four weeks FAIL' in paper._operations(data, config, NOW)
 
 
-def test_rotations_require_both_legs_of_a_completed_batch():
-    """One buy, unrelated sales and a cancelled leg do not demonstrate a switch."""
-    buy = Execution(FRIDAY, 'one', SPY, 1, 1, at_open=True, complete=True)
-    sale = Execution(FRIDAY, 'one', 2, -5, 0, at_open=True, complete=True)
-    assert paper._rotations([buy, sale], SPY, 2) == {FRIDAY}
-    assert not paper._rotations([buy, replace(sale, batch='two')], SPY, 2)
-    assert not paper._rotations([buy, replace(sale, complete=False)], SPY, 2)
+def test_rotations_require_a_later_batch_of_the_same_signal():
+    """Friday to Wednesday spans three sessions. Neither leg can be used twice."""
+    sale = Execution(FRIDAY, 'one', SPY, -1, 0, at_open=True, complete=True)
+    buy = Execution(MONDAY, 'two', 2, 5, 5, at_open=True, complete=True, follows='one')
+    third = replace(buy, day=date(2026, 12, 9))
+    assert paper._rotations([buy, sale, third], SPY, 2) == {MONDAY: False}
+    assert paper._rotations([sale, third], SPY, 2) == {third.day: False}
+    assert paper._rotations([sale, replace(buy, follows=None)], SPY, 2) == {
+        MONDAY: True
+    }
+    for invalid in (
+        replace(buy, day=FRIDAY),
+        replace(buy, batch='one'),
+        replace(buy, day=date(2026, 12, 10)),
+        replace(buy, complete=False),
+        replace(buy, manual=True),
+        replace(buy, follows='other'),
+        replace(buy, strategies=frozenset({'other'})),
+        replace(buy, contract=SPY),
+    ):
+        assert not paper._rotations([sale, invalid], SPY, 2)
 
 
 def test_replay_charges_each_leg_once_and_respects_closing_orders(tmp_path: Path):

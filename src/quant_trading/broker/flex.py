@@ -611,6 +611,7 @@ class FlexWebService:
         self._query_id = query_id
         self._fetch = fetch
         self._sleep = sleep
+        self._next_activity = 0.0
 
     @override
     def __repr__(self) -> str:
@@ -623,7 +624,23 @@ class FlexWebService:
     def report(
         self, account: str, *, period: tuple[date, date] | None = None
     ) -> FlexReport:
-        """Ask IB to generate the report and read the account's statement.
+        """Read the Trade Confirmation report."""
+        return parse_report(self._download(period), account)
+
+    def activity(self, account: str, day: date) -> DailyValue:
+        """Fetch one session per request. IB permits ten requests a minute."""
+        wait = self._next_activity - time.monotonic()
+        if wait > 0:
+            self._sleep(wait)
+        self._next_activity = time.monotonic() + 6.1
+        rows = activity_days(self._download((day, day)), account)
+        if len(rows) != 1 or rows[0].day != day:
+            message = f'expected one Activity Flex statement for {day}'
+            raise FlexError(message)
+        return rows[0]
+
+    def _download(self, period: tuple[date, date] | None) -> bytes:
+        """Ask IB to generate a report and fetch the XML.
 
         IB answers the first request with a reference; the statement is
         ready a little later, so the second request is tried a few times,
@@ -648,7 +665,7 @@ class FlexWebService:
             data = self._fetch(self._address(STATEMENT_URL, reference))
             root = _parse(data)
             if root.tag == 'FlexQueryResponse':
-                return parse_report(data, account)
+                return data
             if _text(root, 'ErrorCode') not in _NOT_READY:
                 raise _refusal(root)
         message = 'the Flex service did not have the report ready in time'
@@ -690,6 +707,20 @@ def _usable(values: Iterable[str]) -> bool:
         value and value.isascii() and value.isalnum() and len(value) <= MAX_SECRET
         for value in values
     )
+
+
+def activity_source(
+    environment: Mapping[str, str], dotenv: Path, query_id: str
+) -> FlexWebService:
+    """Use the existing Flex token with the paper configuration's Activity query."""
+    token = environment.get(TOKEN_NAME) or _dotenv(dotenv).get(TOKEN_NAME, '')
+    if not query_id.isdigit() or not _usable((query_id,)):
+        message = 'flex.activity_query_id must be the numeric Activity query ID'
+        raise FlexError(message)
+    if not _usable((token,)):
+        message = f'{TOKEN_NAME} is missing or invalid'
+        raise FlexError(message)
+    return FlexWebService(token, query_id)
 
 
 def source_from(environment: Mapping[str, str], dotenv: Path) -> FlexSource:

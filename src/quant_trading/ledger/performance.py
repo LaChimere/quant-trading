@@ -31,6 +31,9 @@ class Execution:
     target: int
     at_open: bool
     complete: bool
+    manual: bool = False
+    follows: str | None = None
+    strategies: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,9 +51,12 @@ class MissingEvidenceError(ValueError):
     """The records cannot support this comparison."""
 
 
-def _execution(ledger: Ledger, record: OrderRecord, day: date) -> Execution:
+def _execution(
+    ledger: Ledger, record: OrderRecord, day: date, *, manual: bool
+) -> Execution:
     contract = record.order.contract_id
-    targets = net_targets(ledger.targets(record.batch_id))
+    approved = ledger.targets(record.batch_id)
+    targets = net_targets(approved)
     try:
         fills = merge_fills(ledger.fills(record.client_order_id))
     except FillConflictError:
@@ -74,6 +80,12 @@ def _execution(ledger: Ledger, record: OrderRecord, day: date) -> Execution:
         message = f'unsupported order terms on {day}'
         raise MissingEvidenceError(message)
     sign = 1 if record.order.side is Side.BUY else -1
+    note = ledger.batch_events(record.batch_id)[0].note
+    follows = (
+        note.removeprefix('Follows batch ').removesuffix(', which sold first')
+        if note.startswith('Follows batch ')
+        else None
+    )
     return Execution(
         day,
         record.batch_id,
@@ -82,6 +94,11 @@ def _execution(ledger: Ledger, record: OrderRecord, day: date) -> Execution:
         targets[contract],
         record.terms == MARKET_ON_OPEN,
         record.state is OrderState.FILLED,
+        manual=manual,
+        follows=follows,
+        strategies=frozenset(
+            t.strategy_id for t in approved if t.contract_id == contract
+        ),
     )
 
 
@@ -101,7 +118,9 @@ def executions(
         if not record.filled_quantity and not ledger.fills(record.client_order_id):
             continue
         try:
-            result.append(_execution(ledger, record, batch.fill_session))
+            result.append(
+                _execution(ledger, record, batch.fill_session, manual=batch.manual)
+            )
         except MissingEvidenceError as error:
             issue = str(error)
     if any(

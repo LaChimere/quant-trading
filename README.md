@@ -177,40 +177,60 @@ delete it only if a tick says it cannot be read.
 
 ### Paper performance
 
-Use the existing paper ledger and private, local Activity Flex XML files.
-The three commands below work offline. Keep their output private.
+#### One-time Activity Flex setup
+
+1. In IBKR Client Portal, open **Performance & Reports → Flex Queries**. Click **+** under **Activity Flex Query**. Name the query and select just the paper account. Keep the existing Trade Confirmation query for fills.
+2. Select the sections and fields below. Save each section. Use USD base currency, XML output, **Last Business Day** and date format `yyyyMMdd`. Include account IDs and keep all zero amounts. The client requests one date at a time.
+3. Choose **Continue**, review and **Create**. Copy the new Activity **Query ID** into the existing `[flex]` section of the private `config/paper.toml` as `activity_query_id = "1234567"`, replacing the example digits. The program reuses `QT_FLEX_TOKEN` from the environment or ignored `.env`. `QT_FLEX_QUERY_ID` still identifies the Trade Confirmation query.
+
+| Activity section | Fields |
+|---|---|
+| Account Information | Account ID, base currency (`currency`) |
+| Net Asset Value (NAV) in Base | Report Date, Total, Cash, Stock |
+| Change in NAV | Starting Value, Ending Value, Commissions, Dividends, Withholding Tax, Deposits/Withdrawals, Interest, Change in Dividend Accruals, Change in Interest Accruals |
+| Change in Dividend Accruals | Ex Date, Conid, Quantity |
+
+IBKR documents [query setup](https://www.ibkrguides.com/brokerportal/performanceandstatements/activityflex.htm), [Change in NAV fields](https://www.ibkrguides.com/reportingreference/reportguide/changeinnav_fq.htm) and [date overrides](https://www.interactivebrokers.com/docs/web-api/flex-web-service/using-flex-web-service/generate-the-report).
+
+#### Backfill and checks
+
+After each successful scheduled paper settlement the program fetches the latest
+missing prior session and one older gap if present. Failures produce a warning
+in `scheduled.log`. The next successful settlement tries missing sessions again.
+The existing timer handles this. Daily exports require no owner action.
 
 ```sh
-uv run --locked python -m quant_trading paper-backfill --config config/paper.toml \
-    --since YYYY-MM-DD --flex /private/path/to/daily-statements
+uv run --locked python -m quant_trading paper-backfill --config config/paper.toml --since YYYY-MM-DD
 uv run --locked python -m quant_trading paper-replay --config config/paper.toml
-uv run --locked python -m quant_trading paper-readiness --config config/paper.toml \
-    --treasury SYMBOL
+uv run --locked python -m quant_trading paper-readiness --config config/paper.toml
 ```
 
-Use the launch session for `--since` every time. Supply one or more XML files or
-directories of `*.xml` files. Export one Activity statement per trading day
-in USD with YYYYMMDD dates. Keep the Trade Confirmation query used by
-settlement separate. Include these Activity fields.
+Use the launch session for `--since`. Run the initial backfill at deployment.
+The first import records the launch. Without a recorded launch the scheduler
+uses the account's first batch evaluation. Downloads resume at missing dates.
+For offline imports, add `--flex` with one or more XML files or directories of
+`*.xml` files, one statement per session. This also works without an Activity
+query ID. Keep statements, backups and command output private.
 
-| Section | XML fields |
-|---|---|
-| FlexStatement and AccountInformation | accountId, fromDate, toDate, currency |
-| EquitySummaryByReportDateInBase | reportDate, total, cash, stock |
-| ChangeInNAV | startingValue, endingValue, commissions, dividends, withholdingTax, depositsWithdrawals, interest, changeInDividendAccruals, changeInInterestAccruals |
-| ChangeInDividendAccruals for ex-date evidence | exDate, conid, quantity |
+Both reports are read-only. Replay needs local IB `TRADES` snapshots for every
+fill and held day. Readiness checks the reserve contract in the strategy,
+then SGOV in the instrument list. Use `--treasury SYMBOL` only as a fallback.
+A rotation pairs a sale with a purchase of the other ETF in a later batch
+within three exchange sessions. The report labels pairs inferred from dates
+and instruments when older batches lack a follow-up link. A successful exit
+means the command produced the report. Check each verdict, including
+"尚无数据" (insufficient evidence). See design section 7.1.
 
-Back up the ledger before the first import. It upgrades version 1 in the
-same transaction as the daily rows. Older builds refuse version 2. Repeat
-the import when each statement becomes available. The command reports
-gaps through the last closed session and refuses conflicting rows.
+#### Ledger upgrade and rollback
 
-Both reports are read-only. Replay requires checked IB `TRADES` snapshots
-covering every fill and held day. The next scheduled download may supply
-a missing bar. For readiness, replace `SYMBOL` with the configured symbol
-of the short Treasury ETF. Omit the option until one is designated.
-Readiness exits successfully when it can print the five checks, even when
-some fail or show "尚无数据" (insufficient evidence). See design section 7.1.
+The first import into a version 1 ledger automatically writes a private
+`<ledger>.v1-<unique-id>.bak` beside it. The importer holds a SQLite write
+reservation, flushes and verifies the copy before changing any tables.
+Backup failure stops the upgrade. The current build reads versions 1 and 2.
+
+1. Stop the scheduled agent and all writers using this ledger. Preserve the current version 2 ledger and configuration separately.
+2. Check the backup from that upgrade. Open it read-only with SQLite and verify `PRAGMA user_version` returns 1 and `PRAGMA integrity_check` returns `ok`. Compare all original tables with the stopped ledger, including orders, fills, differences and kill-switch events. If anything changed, keep version 2 and use a compatible build until those records are reconciled.
+3. If the original tables match, restore a copy of the backup at the ledger path with owner-only permissions. Restore the prior code and its matching configuration, which omits `activity_query_id`. Run `status` and verify the account state before restarting the scheduled agent.
 
 ## Paper tests
 

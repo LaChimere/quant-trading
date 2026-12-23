@@ -17,7 +17,7 @@
     <path d="M428 130V142"/><path d="M536 65H611"/><path d="M536 170H611"/>
   </g>
   <g text-anchor="middle" font-family="sans-serif" font-size="16" fill="#162f3b">
-    <text x="128" y="46">Daily Activity Flex XML</text>
+    <text x="128" y="46">Activity Flex service or XML</text>
     <text x="128" y="111">Scheduled job outcomes</text>
     <text x="128" y="176">IB daily bars</text>
     <text x="428" y="45" font-weight="bold">Paper ledger</text>

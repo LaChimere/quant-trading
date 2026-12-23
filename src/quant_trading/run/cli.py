@@ -166,8 +166,7 @@ def _parser() -> argparse.ArgumentParser:
                 '--flex',
                 type=Path,
                 nargs='+',
-                required=True,
-                help='XML files or directories',
+                help='local XML files or directories instead of the configured Activity query',
             )
         if name == paper.READINESS:
             command.add_argument(
@@ -562,6 +561,12 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
             f'{ending.line}; stopped: the attempts file was not updated, so a '
             f'later tick may start {due.job} again: {_failure(error)}',
         )
+    if (
+        due.job is scheduled.Job.SETTLE
+        and ended.done
+        and config.activity_query_id is not None
+    ):
+        console.say(paper.after_settlement(config, ended.last))
     evidence = PaperJob(
         due.job,
         due.day,

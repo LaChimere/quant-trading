@@ -764,12 +764,13 @@ class Ledger:
                 self._db.execute('ROLLBACK')
             raise
 
-    def _legacy(self) -> bool:
+    def needs_paper_upgrade(self) -> bool:
+        """Tell whether importing the first daily statement requires a backup."""
         return self._db.execute('PRAGMA user_version').fetchone()[0] == 1
 
     def paper_launch(self, account: str) -> date | None:
         """Return the first expected session even if its report is missing."""
-        if self._legacy():
+        if self.needs_paper_upgrade():
             return None
         row = self._db.execute(
             'SELECT day FROM paper_launch WHERE account = ?', (account,)
@@ -778,7 +779,7 @@ class Ledger:
 
     def daily_values(self, account: str) -> dict[date, DailyValue]:
         """Read the account's imported sessions in date order."""
-        if self._legacy():
+        if self.needs_paper_upgrade():
             return {}
         values: dict[date, DailyValue] = {}
         for _, day, *amounts, contracts in self._db.execute(
@@ -791,21 +792,55 @@ class Ledger:
             )
         return values
 
-    def backfill(self, account: str, launch: date, days: Sequence[DailyValue]) -> int:
+    def first_evaluation(self, account: str) -> date | None:
+        """Return the earliest batch date available as launch evidence."""
+        first = self._db.execute(
+            'SELECT min(evaluation_day) FROM batch WHERE account = ?', (account,)
+        ).fetchone()[0]
+        return date.fromisoformat(first) if first else None
+
+    def _backup_legacy(self, path: Path | None) -> None:
+        """Snapshot the entire database under BEGIN IMMEDIATE before any schema write."""
+        if path is None:
+            message = 'a version 1 backup is required before the paper upgrade'
+            raise BackfillError(message)
+        data = self._db.serialize()
+        with os.fdopen(
+            os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb'
+        ) as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        if path.read_bytes() != data:
+            message = 'could not verify the version 1 backup'
+            raise BackfillError(message)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def backfill(
+        self,
+        account: str,
+        launch: date,
+        days: Sequence[DailyValue],
+        *,
+        backup: Path | None = None,
+    ) -> int:
         """Upgrade and insert together. Exact repeats are inert, conflicts roll back."""
         inserted = 0
         with self._transaction():
-            if self._legacy():
+            first = self.first_evaluation(account)
+            if not days or (first and launch > first):
+                message = 'supply statements and a launch no later than the first batch'
+                raise BackfillError(message)
+            if self.needs_paper_upgrade():
+                self._backup_legacy(backup)
                 for statement in _PAPER_SCHEMA.split(';'):
                     if statement.strip():
                         self._db.execute(statement)
                 self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-            first = self._db.execute(
-                'SELECT min(evaluation_day) FROM batch WHERE account = ?', (account,)
-            ).fetchone()[0]
-            if not days or (first and launch.isoformat() > first):
-                message = 'supply statements and a launch no later than the first batch'
-                raise BackfillError(message)
             if self.paper_launch(account) not in (None, launch):
                 message = 'the launch session differs from the first import'
                 raise BackfillError(message)
@@ -857,7 +892,7 @@ class Ledger:
 
     def paper_jobs(self, account: str) -> list[PaperJob]:
         """Return attempts in start order. Old ledgers have no history."""
-        if self._legacy():
+        if self.needs_paper_upgrade():
             return []
         return [
             PaperJob(

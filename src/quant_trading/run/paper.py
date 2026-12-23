@@ -1,16 +1,23 @@
-"""Offline paper evidence commands. None of them builds broker ports (design 7.1)."""
+"""Import Activity Flex statements and check paper evidence offline (design 7.1)."""
 
+import os
 import sqlite3
-from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from itertools import pairwise
+from pathlib import Path
+from uuid import uuid4
 lazy import argparse
-lazy from pathlib import Path
 
-from quant_trading.broker.flex import MAX_BYTES, REPORT_ZONE, FlexError, activity_days
+from quant_trading.broker.flex import (
+    MAX_BYTES,
+    REPORT_ZONE,
+    FlexError,
+    activity_days,
+    activity_source,
+)
 from quant_trading.data.snapshots import SnapshotError
 from quant_trading.ledger.performance import (
     MissingEvidenceError,
@@ -25,6 +32,7 @@ from quant_trading.run.config import (
     Mode,
     check_paths_are_private,
     load_config,
+    unignored_inside_a_working_copy,
 )
 from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
 from quant_trading.run.schedule import Frequency, exchange_sessions
@@ -41,6 +49,7 @@ READINESS = 'paper-readiness'
 COMMANDS = (BACKFILL, REPLAY, READINESS)
 UNKNOWN = '尚无数据'
 MIN_COUNT = 2
+ROTATION_SESSIONS = 3
 MAX_GAP = Decimal('0.003')
 MAX_DRAWDOWN = Decimal('0.20')
 WORST_DAYS = 5
@@ -54,28 +63,120 @@ def _closed(launch: date, now: datetime) -> list[Session]:
     return [session for session in sessions if session.closes <= now]
 
 
-def _backfill(config: Config, since: date, paths: list[Path], now: datetime) -> str:
-    expected = {session.day for session in _closed(since, now)}
-    days: list[DailyValue] = []
-    for path in paths:
-        for file in sorted(path.glob('*.xml')) if path.is_dir() else [path]:
-            with file.open('rb') as stream:
-                days.extend(activity_days(stream.read(MAX_BYTES + 1), config.account))
-    if not days or any(row.day not in expected for row in days):
-        message = 'supply daily statements for closed sessions since launch'
-        raise ValueError(message)
+def _store(config: Config, since: date, days: list[DailyValue]) -> tuple[int, str]:
+    """Hold the run lock only for the write, never for a web request."""
     config.paths.locks.mkdir(parents=True, exist_ok=True)
+    path = config.paths.ledger
     with (
         RunLock.acquire(lock_path(config.paths.locks, config.account)),
-        closing(Ledger.open(config.paths.ledger)) as ledger,
+        closing(Ledger.open(path)) as ledger,
     ):
-        inserted = ledger.backfill(config.account, since, days)
+        backup = None
+        suffix = ''
+        if ledger.needs_paper_upgrade():
+            suffix = f'.v1-{uuid4().hex}.bak'
+            backup = path.with_name(path.name + suffix)
+            if unignored_inside_a_working_copy(backup):
+                message = 'the ledger backup would be visible to git'
+                raise BackfillError(message)
+        added = ledger.backfill(config.account, since, days, backup=backup)
+    return added, (f', version 1 backup suffix {suffix}' if backup else '')
+
+
+def _download(
+    config: Config, since: date, missing: list[date], *, scheduled: bool
+) -> tuple[int, str]:
+    """Commit each verified session. Later requests skip dates already present."""
+    if config.activity_query_id is None:
+        message = 'set flex.activity_query_id or supply local XML with --flex'
+        raise FlexError(message)
+    if not missing:
+        return 0, ''
+    source = activity_source(os.environ, Path('.env'), config.activity_query_id)
+    inserted = 0
+    note = ''
+    if scheduled:
+        # Prioritize the latest statement and catch up one older gap per day.
+        missing = list(dict.fromkeys((missing[-1], missing[0])))
+    for day in missing:
+        try:
+            value = source.activity(config.account, day)
+        except FlexError as error:
+            if not scheduled:
+                message = f'Activity Flex failed on {day} after {inserted} additions{note}: {error}'
+                raise FlexError(message) from error
+            # A late report for yesterday must not starve an older gap.
+            note += f'\nwarning: Activity Flex import failed on {day}: {error}'
+            continue
+        count, backup = _store(config, since, [value])
+        inserted += count
+        note += backup
+    return inserted, note
+
+
+def _backfill(
+    config: Config,
+    since: date | None,
+    paths: list[Path] | None,
+    now: datetime,
+    *,
+    scheduled: bool = False,
+) -> str:
+    with (
+        closing(Ledger.open_read_only(config.paths.ledger)) as ledger,
+        ledger.snapshot(),
+    ):
+        launch = ledger.paper_launch(config.account)
+        first = ledger.first_evaluation(config.account)
+        known = ledger.daily_values(config.account)
+    since = since or launch or first
+    if not since:
+        message = 'no launch session yet, run paper-backfill with --since'
+        raise BackfillError(message)
+    if (launch and since != launch) or (first and since > first):
+        message = 'launch conflicts with ledger history'
+        raise BackfillError(message)
+    expected = {session.day for session in _closed(since, now)}
+    if scheduled:
+        expected.discard(now.date())
+        if not expected:
+            return 'Activity Flex: no prior session due'
+    if paths:
+        days: list[DailyValue] = []
+        for path in paths:
+            for file in sorted(path.glob('*.xml')) if path.is_dir() else [path]:
+                with file.open('rb') as stream:
+                    days.extend(
+                        activity_days(stream.read(MAX_BYTES + 1), config.account)
+                    )
+        if not days or any(row.day not in expected for row in days):
+            message = 'supply daily statements for closed sessions since launch'
+            raise ValueError(message)
+        inserted, note = _store(config, since, days)
+    else:
+        inserted, note = _download(
+            config, since, sorted(expected - known.keys()), scheduled=scheduled
+        )
+    with closing(Ledger.open_read_only(config.paths.ledger)) as ledger:
         missing = sorted(expected - ledger.daily_values(config.account).keys())
     return (
         f'Activity Flex {since}..{max(expected)} ET: added {inserted}, '
         f'covered {len(expected) - len(missing)}/{len(expected)} sessions'
         + (f', first gap {missing[0]}' if missing else '')
+        + note
     )
+
+
+def after_settlement(config: Config, finished: datetime) -> str:
+    """Only the scheduled paper settle calls this, after its outcome is durable."""
+    try:
+        return _backfill(
+            config, None, None, finished.astimezone(REPORT_ZONE), scheduled=True
+        )
+    except (FlexError, BackfillError) as error:
+        return f'warning: Activity Flex import failed: {error}'
+    except Exception as error:  # noqa: BLE001 - evidence must never change settlement
+        return f'warning: Activity Flex import failed: {type(error).__name__}'
 
 
 @dataclass(frozen=True)
@@ -183,23 +284,61 @@ def _symbol(config: Config, name: str | None) -> int | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _treasury(config: Config, symbol: str | None) -> int | None:
+    """Prefer the strategy reserve. Older configurations can list SGOV directly."""
+    reserve = getattr(config.strategy, 'reserve', None)
+    if reserve is not None:
+        return config.instrument(reserve.contract_id).contract_id
+    return _symbol(config, 'SGOV') or _symbol(config, symbol)
+
+
 def _rotations(
     trades: list[Execution], spy: int | None, treasury: int | None
-) -> set[date]:
-    """Count completed opposite legs in the same rebalance once."""
-    legs: dict[tuple[date, str], dict[int, int]] = defaultdict(dict)
-    for trade in trades:
-        if trade.complete:
-            legs[trade.day, trade.batch][trade.contract] = trade.shares
-    return {
-        day
-        for (day, _), amounts in legs.items()
-        if spy and treasury and amounts.get(spy, 0) * amounts.get(treasury, 0) < 0
+) -> dict[date, bool]:
+    """Map each completed rotation's buy session to whether its link was inferred."""
+    if not spy or not treasury or spy == treasury:
+        return {}
+    eligible = sorted(
+        (
+            trade
+            for trade in trades
+            if trade.complete and not trade.manual and trade.contract in (spy, treasury)
+        ),
+        key=lambda trade: trade.day,
+    )
+    if not eligible:
+        return {}
+    sessions = {
+        session.day: i
+        for i, session in enumerate(
+            exchange_sessions(eligible[0].day, eligible[-1].day)
+        )
     }
+    sales: list[Execution] = []
+    matches: dict[date, bool] = {}
+    for trade in eligible:
+        if trade.day not in sessions:
+            continue
+        if trade.shares < 0:
+            sales.append(trade)
+            continue
+        for sale in reversed(sales):
+            if (
+                sale.contract != trade.contract
+                and sale.batch != trade.batch
+                and sale.strategies == trade.strategies
+                and trade.follows in (None, sale.batch)
+                and 1 <= sessions[trade.day] - sessions[sale.day] <= ROTATION_SESSIONS
+            ):
+                matches[trade.day] = trade.follows is None
+                sales.remove(sale)
+                break
+    return matches
 
 
 def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
-    spy, treasury = _symbol(config, 'SPY'), _symbol(config, symbol)
+    spy, treasury = _symbol(config, 'SPY'), _treasury(config, symbol)
+    rotations = _rotations(evidence.trades, spy, treasury)
     jobs = [
         job for job in evidence.jobs if job.succeeded and job.finished >= job.started
     ]
@@ -223,7 +362,7 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
     counts = {
         'buy': len({t.day for t in evidence.trades if t.shares > 0 and t.complete}),
         'sell': len({t.day for t in evidence.trades if t.shares < 0 and t.complete}),
-        'rotation': len(_rotations(evidence.trades, spy, treasury)),
+        'rotation': len(rotations),
         'SPY ex': sum(
             bool(row.ex_contracts and spy in row.ex_contracts)
             for row in evidence.values
@@ -246,6 +385,10 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
     )
     passed = min(counts.values()) >= MIN_COUNT
     detail = ', '.join(f'{name} {count}' for name, count in counts.items())
+    if any(rotations.values()):
+        detail += (
+            f', rotations inferred from dates and instruments {sum(rotations.values())}'
+        )
     if not treasury:
         detail += ', Treasury ETF unspecified'
     if any(row.ex_contracts is None for row in evidence.values):
@@ -365,8 +508,9 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
             return 0, _backfill(config, arguments.since, arguments.flex, now)
         evidence = _read(config, now)
         if arguments.command == READINESS:
-            if arguments.treasury and (
-                arguments.treasury == 'SPY' or not _symbol(config, arguments.treasury)
+            if arguments.treasury and _treasury(config, arguments.treasury) in (
+                None,
+                _symbol(config, 'SPY'),
             ):
                 return 2, 'usage: designate a configured short Treasury ETF'
             return 0, _readiness(evidence, config, arguments.treasury, now)
