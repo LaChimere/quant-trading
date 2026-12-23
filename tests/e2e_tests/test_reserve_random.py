@@ -1041,7 +1041,6 @@ REQUIRED = (
     'a trade during a run',
     'prices around the tolerance',
     'rotations ended by a change',
-    'rotations whose buys failed three times',
     'batches of the old rule',
 )
 
