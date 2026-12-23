@@ -93,6 +93,21 @@ in folders that git ignores, such as `config/` and `reports/`; the run refuses a
 that git could commit. The keys of the file are listed in design section 4.7, and
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
 
+To hold a Treasury bill ETF instead of idle cash, list it under `[[instruments]]` and
+add this table, with the ETF's IB contract id (design section 4.2):
+
+```toml
+[strategy.reserve]
+contract_id = 0               # the ETF's contract id, as IB gives it
+hold_weight = "0.90"          # strategy.contract_id while the signal says hold
+hold_reserve_weight = "0.10"  # the ETF while the signal says hold
+out_reserve_weight = "0.99"   # the ETF while the signal says to be out
+band = "0.05"                 # the weekly check leaves smaller differences alone
+```
+
+A batch then sells or buys, never both. When it sold, the next run after a session's
+close prepares the buys. Without the table the rule holds SPY with the whole capital, or cash.
+
 The kill switch has three commands with the same configuration file (design section
 4.4):
 
@@ -129,9 +144,10 @@ uv run --locked python -m quant_trading scheduled --config config/paper.toml
 
 is one tick. It starts `settle` during a session from 09:41 Eastern on a regular day,
 and `run` from 12 minutes after an evaluation day's close until its cutoff, each once
-a day, and again 30 minutes after a failure, three times at most. If only a missing Yahoo dividend
-event blocks both runs before a batch exists, the last retry waits for the final 90 minutes
-before the next open and requires confirmation from Yahoo. The same safeguards apply
+a day, and again 30 minutes after a failure, three times at most. With a reserve
+instrument `run` starts after every session, in case buys are waiting. If only a missing
+Yahoo dividend event blocks both runs before a batch exists, the last retry waits for the
+final 90 minutes before the next open and requires confirmation from Yahoo. The same safeguards apply
 if the second run starts after a single missing event and cannot record its outcome.
 The tick works out the
 times from the exchange calendar, so the Mac's time zone does not matter. A scheduled

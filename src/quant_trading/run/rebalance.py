@@ -7,14 +7,12 @@ and sends. It reaches the outside only through the ports it is handed.
 
 import subprocess
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from decimal import Decimal
 from typing import Protocol
 lazy from datetime import date, datetime
 lazy from pathlib import Path
-
-lazy import polars as pl
 
 from quant_trading.broker.hours import HoursError
 from quant_trading.broker.port import BrokerError
@@ -68,6 +66,8 @@ from quant_trading.run.settle import FlexAccess, read_checked_records, settle
 from quant_trading.strategy.signals import moving_average_signal
 from quant_trading.strategy.targets import (
     Weight,
+    follow_up_targets,
+    needs_rebalance,
     net_targets,
     sizing_capital,
     target_shares,
@@ -78,7 +78,7 @@ lazy from quant_trading.broker.port import AccountSummary, Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
 lazy from quant_trading.ledger.store import Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
-lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode
+lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode, Strategy
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
@@ -199,6 +199,17 @@ class _Downloaded:
 
 
 @dataclass(frozen=True, slots=True)
+class _Due:
+    """The rebalance to prepare."""
+
+    window: RebalanceWindow
+    signal_day: date
+    """The signal uses this day's close; a follow-up keeps its week's."""
+    finishes: str = ''
+    """The batch whose sells a follow-up batch comes after; empty for any other."""
+
+
+@dataclass(frozen=True, slots=True)
 class _Prepared:
     """A stored batch with what steps e to g need of it."""
 
@@ -250,13 +261,49 @@ def settle_only(context: Context) -> Ending:
     return settled_ending(settled) or Ending(0, 'settled: nothing is left open')
 
 
-def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Ending:
+def _batch_to_finish(context: Context, first: date, last: date) -> str:
+    """Return the batch whose sells still wait for a follow-up, or an empty string.
+
+    It is the last batch of the rule from `first` to `last`, if that batch
+    sold something. A batch that bought, or found nothing to do, ends the
+    matter, and so does a manual batch that was sent: the owner took over.
+    A batch that was stopped, skipped or rejected changes nothing.
+    """
+    ledger = context.ledger
+    ended = [
+        batch
+        for session in exchange_sessions(first, last)
+        for batch in ledger.batches_on(context.account, session.day)
+        if batch.state in _SENT_STATES
+        or (batch.state is BatchState.NO_ORDERS and not batch.manual)
+    ]
+    if not ended or ended[-1].manual:
+        return ''
+    name = ended[-1].batch_id
+    sold = any(record.order.side is Side.SELL for record in ledger.orders(name))
+    return name if sold else ''
+
+
+def _find_rebalance(context: Context, *, manual: bool) -> _Due | Ending:
     """Return the rebalance to prepare, or how the run ends without one."""
     config = context.config
     frequency = Frequency.DAILY if manual else config.strategy.frequency
     window = current_rebalance(
         context.now(), frequency=frequency, cutoff_lead=config.timing.cutoff_lead
     )
+    due = _Due(window, window.evaluation.day)
+    if window.cutoff_passed and not manual and config.strategy.reserve:
+        latest = current_rebalance(
+            context.now(),
+            frequency=Frequency.DAILY,
+            cutoff_lead=config.timing.cutoff_lead,
+        )
+        finishes = _batch_to_finish(
+            context, window.evaluation.day, latest.evaluation.day
+        )
+        if finishes:
+            due = _Due(latest, window.evaluation.day, finishes)
+    window = due.window
     day = window.evaluation.day
     if window.cutoff_passed:
         return Ending(
@@ -285,7 +332,13 @@ def _find_rebalance(context: Context, *, manual: bool) -> RebalanceWindow | Endi
             f'stopped: the owner rejected batch {rejected[-1]} for the evaluation '
             f'day {day}; the schedule approves no other',
         )
-    return window
+    return due
+
+
+def _dividends_used(config: Config, contract_id: int) -> bool:
+    """Tell whether an instrument's dividends matter: the reserve gives no signal."""
+    reserve = config.strategy.reserve
+    return reserve is None or contract_id != reserve.contract_id
 
 
 def _download_one(
@@ -322,7 +375,9 @@ def _download_one(
         config.instrument(contract_id).yahoo_symbol, first, evaluation_day
     )
     outcome = check_download(
-        Evidence(new, previous, yahoo, sessions, evaluation_day), config.check_limits
+        Evidence(new, previous, yahoo, sessions, evaluation_day),
+        config.check_limits,
+        dividends_used=_dividends_used(config, contract_id),
     )
     return _Downloaded(contract_id, bars, new, at, outcome)
 
@@ -408,9 +463,15 @@ def _check_and_store(
         for instrument in config.instruments
     ]
     checks = {item.contract_id: item.outcome for item in downloads}
+    # A late dividend of the reserve neither waits for a retry nor spoils one.
+    with_dividends = {
+        contract_id: outcome
+        for contract_id, outcome in checks.items()
+        if _dividends_used(config, contract_id)
+    }
     pending = context.attempt.pending if context.attempt else None
     unconfirmed = pending is not None and not _dividends_confirmed(
-        checks, evaluation_day, pending.contracts
+        with_dividends, evaluation_day, pending.contracts
     )
     if unconfirmed or any(check.verdict is Verdict.STOP for check in checks.values()):
         path = config.paths.reports / f'run-{context.now().strftime(_STAMP)}.md'
@@ -421,7 +482,7 @@ def _check_and_store(
         if context.unattended and not context.ledger.batches_on(
             context.account, evaluation_day
         ):
-            missing = _missing_dividends(checks, evaluation_day)
+            missing = _missing_dividends(with_dividends, evaluation_day)
         try:
             write_report(path, report)
         except OSError as error:
@@ -458,9 +519,20 @@ def _check_and_store(
     return downloads, used, confirmed
 
 
-def _last_close(series: pl.DataFrame) -> Decimal:
-    """Return the latest close of a series."""
-    return closes(series)[-1][1]
+def _sizing_price(config: Config, item: _Downloaded, day: date) -> Decimal:
+    """Return the price share counts use: the latest `TRADES` close.
+
+    A dividend step of the day that yfinance could not answer for may be a
+    close that is too low, which would buy too much. For the reserve nobody
+    was asked about it, so the close before it counts if it is higher.
+    """
+    prices = [price for _, price in closes(item.download.trades)[-2:]]
+    unanswered = item.outcome.yahoo_dividend is None and any(
+        step.day == day for step in item.outcome.dividend_steps
+    )
+    if unanswered and not _dividends_used(config, item.contract_id):
+        return max(prices)
+    return prices[-1]
 
 
 def _working(orders: list[BrokerOrder]) -> tuple[dict[int, int], dict[int, int]]:
@@ -588,33 +660,92 @@ def _plan(
         cash=read.account.cash,
         limits=context.config.limits,
         manual=manual,
+        # A batch of the rule never sells and buys (section 4.2).
+        sells_first=not manual,
     )
+
+
+def _weights(strategy: Strategy, *, above: bool) -> list[Weight]:
+    """Return the share of the capital each instrument should hold."""
+    name, reserve = strategy.strategy_id, strategy.reserve
+    if reserve is None:
+        return [Weight(name, strategy.contract_id, Decimal(1 if above else 0))]
+    own = reserve.hold_weight if above else Decimal(0)
+    rest = reserve.hold_reserve_weight if above else reserve.out_reserve_weight
+    return [
+        Weight(name, strategy.contract_id, own),
+        Weight(name, reserve.contract_id, rest),
+    ]
+
+
+def _capital(config: Config, read: _AccountRead, prices: dict[int, Decimal]) -> Decimal:
+    """Return the capital that weights apply to.
+
+    With a reserve the weights can add up to the whole capital, so it is
+    also held to cash plus holdings at the prices used for share counts.
+    IB's net value counts dividends and interest not paid yet, and buys
+    sized from those would fail the cash check.
+    """
+    net_value = read.account.net_value
+    if config.strategy.reserve:
+        holdings = sum(
+            (
+                shares * prices[contract_id]
+                for contract_id, shares in read.account.positions.items()
+                if contract_id in prices
+            ),
+            read.account.cash,
+        )
+        net_value = min(net_value, holdings)
+    return sizing_capital(configured_cap=config.capital_cap, net_value=net_value)
 
 
 def _targets(
     context: Context,
+    read: _AccountRead,
     prices: dict[int, Decimal],
     capital: Decimal,
     signal: MovingAverageSignal,
-    manual: dict[int, int] | None,
-) -> list[Target]:
-    """Return each strategy's target, or the owner's in its place (O7)."""
+    due: _Due,
+) -> tuple[list[Target], str]:
+    """Return the rule's targets, and what they follow besides the signal."""
     config = context.config
-    if manual is not None:
-        return [
-            Target(MANUAL_STRATEGY, contract_id, shares, prices[contract_id])
-            for contract_id, shares in sorted(manual.items())
-        ]
-    strategy = config.strategy
-    weight = Weight(
-        strategy.strategy_id, strategy.contract_id, Decimal(1 if signal.above else 0)
-    )
-    return target_shares(
-        [weight],
+    strategy, reserve = config.strategy, config.strategy.reserve
+    weights = _weights(strategy, above=signal.above)
+    fresh = target_shares(
+        weights,
         prices,
         capital=capital,
         cash_buffer_rate=config.limits.cash_buffer_rate,
     )
+    if reserve is None:
+        return fresh, ''
+    held = {
+        weight.contract_id: read.account.positions.get(weight.contract_id, 0)
+        + read.working_buys.get(weight.contract_id, 0)
+        - read.working_sells.get(weight.contract_id, 0)
+        for weight in weights
+    }
+    if due.finishes:
+        ledger = context.ledger
+        selling = {
+            record.order.contract_id
+            for record in ledger.orders(due.finishes)
+            if record.order.side is Side.SELL
+        }
+        sold = {
+            target.contract_id: target.quantity
+            for target in ledger.targets(due.finishes)
+            if target.contract_id in selling
+        }
+        return (
+            follow_up_targets(fresh, held, sold),
+            f'Follows batch {due.finishes}, which sold first',
+        )
+    if needs_rebalance(weights, held, prices, capital=capital, band=reserve.band):
+        return fresh, ''
+    kept = [replace(target, quantity=held[target.contract_id]) for target in fresh]
+    return kept, f'Weights are within the band of {reserve.band:f}: nothing to trade'
 
 
 def _terms(config: Config) -> OrderTerms:
@@ -626,10 +757,10 @@ def _terms(config: Config) -> OrderTerms:
 
 
 def _prepare(
-    context: Context, window: RebalanceWindow, manual: dict[int, int] | None
+    context: Context, due: _Due, manual: dict[int, int] | None
 ) -> _Prepared | Ending:
     """Run steps b to d: store the batch as prepared and write its report."""
-    config, ledger = context.config, context.ledger
+    config, ledger, window = context.config, context.ledger, due.window
     day = window.evaluation.day
     checked = _check_and_store(context, day)
     if isinstance(checked, Ending):
@@ -637,20 +768,27 @@ def _prepare(
     downloads, used, confirmed = checked
     by_contract = {item.contract_id: item for item in downloads}
     prices = {
-        contract_id: _last_close(item.download.trades)
+        contract_id: _sizing_price(config, item, day)
         for contract_id, item in by_contract.items()
     }
+    adjusted = closes(by_contract[config.strategy.contract_id].download.adjusted)
     signal = moving_average_signal(
-        closes(by_contract[config.strategy.contract_id].download.adjusted),
-        evaluation_day=day,
+        [bar for bar in adjusted if bar[0] <= due.signal_day],
+        evaluation_day=due.signal_day,
         window=config.strategy.window,
     )
     read = _read_account(context)
     account = read.account
-    capital = sizing_capital(
-        configured_cap=config.capital_cap, net_value=account.net_value
-    )
-    targets = _targets(context, prices, capital, signal, manual)
+    capital = _capital(config, read, prices)
+    if manual is None:
+        targets, basis = _targets(context, read, prices, capital, signal, due)
+    else:
+        # The owner's targets replace the rule's (O7).
+        basis = ''
+        targets = [
+            Target(MANUAL_STRATEGY, contract_id, shares, prices[contract_id])
+            for contract_id, shares in sorted(manual.items())
+        ]
     plan = _plan(context, read, targets, manual=manual is not None)
     new_id = batch_id(config.label, day, ledger.next_batch_number(context.account, day))
     terms = _terms(config)
@@ -672,7 +810,7 @@ def _prepare(
             snapshots=tuple(used),
             targets=tuple(targets),
             orders=orders,
-            note='manual target' if manual is not None else '',
+            note='manual target' if manual is not None else basis,
         ),
         at=context.now(),
     )
@@ -687,6 +825,7 @@ def _prepare(
                 window=window,
                 account=account,
                 signal=signal,
+                basis=basis,
                 capital=capital,
                 targets=targets,
                 plan=plan,
@@ -959,10 +1098,10 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
             'cannot stay until it is final; set strategy.time_in_force to '
             'opening_auction',
         )
-    window = _find_rebalance(context, manual=manual is not None)
-    if isinstance(window, Ending):
-        return window
-    prepared = _prepare(context, window, manual)
+    due = _find_rebalance(context, manual=manual is not None)
+    if isinstance(due, Ending):
+        return due
+    prepared = _prepare(context, due, manual)
     if isinstance(prepared, Ending):
         return prepared
     if ledger.batch(prepared.batch_id).state is BatchState.NO_ORDERS:

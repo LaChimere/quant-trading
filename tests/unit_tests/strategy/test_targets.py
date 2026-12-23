@@ -9,6 +9,8 @@ import pytest
 from quant_trading.common.records import Target
 from quant_trading.strategy.targets import (
     Weight,
+    follow_up_targets,
+    needs_rebalance,
     net_targets,
     sizing_capital,
     target_shares,
@@ -281,3 +283,50 @@ def test_a_target_beyond_the_share_bound_is_refused():
     """A price of nearly nothing and a huge capital."""
     with pytest.raises(ValueError, match='more than'):
         shares('1', '0.000001', '99999999999999999')
+
+
+# With a reserve instrument.
+
+HOLD = [Weight('ma', SPY, Decimal('0.90')), Weight('ma', QQQ, Decimal('0.10'))]
+OUT = [Weight('ma', SPY, Decimal(0)), Weight('ma', QQQ, Decimal('0.99'))]
+FLAT = {SPY: Decimal(100), QQQ: Decimal(100)}
+
+
+@pytest.mark.parametrize(
+    ('weights', 'held', 'expected'),
+    [
+        (HOLD, {SPY: 90, QQQ: 10}, False),
+        (HOLD, {SPY: 95, QQQ: 5}, False),
+        (HOLD, {SPY: 85, QQQ: 15}, False),
+        (HOLD, {SPY: 96, QQQ: 5}, True),
+        (HOLD, {SPY: 84, QQQ: 10}, True),
+        (HOLD, {SPY: 90, QQQ: 16}, True),
+        (HOLD, {SPY: 90}, True),
+        (HOLD, {QQQ: 99}, True),
+        (OUT, {QQQ: 94}, False),
+        (OUT, {QQQ: 93}, True),
+        (OUT, {SPY: 1, QQQ: 98}, True),
+        (OUT, {}, True),
+    ],
+)
+def test_holdings_are_rebalanced_beyond_the_band_or_when_the_wrong_ones_are_held(
+    weights: list[Weight], held: dict[int, int], *, expected: bool
+):
+    """Five points off is still inside; one share of what should be gone is not."""
+    assert (
+        needs_rebalance(
+            weights, held, FLAT, capital=Decimal(10_000), band=Decimal('0.05')
+        )
+        is expected
+    )
+
+
+def test_a_follow_up_only_finishes_the_sell_and_buys_the_rest():
+    """Sold: the earlier target stands. Bought: today's, but never fewer than held."""
+    fresh = [Target('ma', SPY, 30, Decimal(100)), Target('ma', QQQ, 5, Decimal(100))]
+
+    done = follow_up_targets(fresh, {SPY: 41, QQQ: 7}, {SPY: 41})
+    assert net_targets(done) == {SPY: 41, QQQ: 7}
+
+    partly = follow_up_targets(fresh, {SPY: 44, QQQ: 2}, {SPY: 41})
+    assert net_targets(partly) == {SPY: 41, QQQ: 5}

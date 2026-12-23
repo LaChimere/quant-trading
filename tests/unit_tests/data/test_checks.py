@@ -867,3 +867,71 @@ def test_a_jump_is_reported_under_a_callers_exact_context():
         failure.rule is Rule.JUMP and 'from 3.000000 to 4.000000' in failure.message
         for failure in outcome.failures
     )
+
+
+# An instrument whose dividends nothing uses.
+
+
+def without_dividends(
+    new: Download, market: Market, *, previous: Download | None, yahoo: Yahoo | None
+) -> CheckOutcome:
+    """Run the checks for an instrument that gives no signal."""
+    return check_download(
+        Evidence(new, previous, yahoo, market.days, market.days[-1]),
+        LIMITS,
+        dividends_used=False,
+    )
+
+
+@pytest.mark.parametrize('answered', [True, False])
+def test_a_dividend_yfinance_lacks_only_warns_when_dividends_are_not_used(
+    answered: bool,  # noqa: FBT001 - a parameter of the test
+):
+    """The same evidence stops an instrument that gives the signal, or asks the owner."""
+    market = Market()
+    market.dividends = {market.days[-1]: Decimal('0.004')}
+    new, previous = market.download(), market.download(119)
+    yahoo = market.yahoo(dividend_days=frozenset()) if answered else None
+
+    strict = check(new, market, previous=previous, yahoo=yahoo)
+    assert strict.verdict is (Verdict.STOP if answered else Verdict.ASK_OWNER)
+
+    outcome = without_dividends(new, market, previous=previous, yahoo=yahoo)
+    assert outcome.verdict is Verdict.PROCEED
+    assert any('dividend' in warning.message for warning in outcome.warnings)
+
+
+def test_a_dividend_ib_applies_late_only_warns_when_dividends_are_not_used():
+    """The step shows up on a day the last snapshot already had, without one."""
+    market = Market()
+    previous = market.download(118)
+    market.dividends = {market.days[115]: Decimal('0.004')}
+    new = market.download()
+
+    strict = check(new, market, previous=previous, yahoo=market.yahoo())
+    assert strict.verdict is Verdict.STOP
+
+    outcome = without_dividends(new, market, previous=previous, yahoo=market.yahoo())
+    assert outcome.verdict is Verdict.PROCEED
+
+
+@pytest.mark.parametrize('series', [Series.TRADES, Series.ADJUSTED_LAST])
+def test_a_wrong_close_stops_the_run_whether_or_not_dividends_are_used(series: Series):
+    """A close too high makes the ratio fall, or differs from yfinance's."""
+    market = Market()
+    factor = '1.01' if series is Series.TRADES else '0.99'
+    new = replace_close(market.download(), series, -1, factor)
+
+    outcome = without_dividends(new, market, previous=None, yahoo=market.yahoo())
+
+    assert outcome.verdict is Verdict.STOP
+
+
+def test_an_implausible_step_stops_the_run_whether_or_not_dividends_are_used():
+    """A TRADES close far too low looks like a large dividend."""
+    market = Market()
+    new = replace_close(market.download(), Series.TRADES, -1, '0.9')
+
+    outcome = without_dividends(new, market, previous=None, yahoo=None)
+
+    assert outcome.verdict is Verdict.STOP

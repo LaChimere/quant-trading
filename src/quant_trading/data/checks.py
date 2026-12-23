@@ -531,11 +531,35 @@ def _adjusted_explained(
         )
 
 
-def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
+def _is_about_dividends(finding: Finding) -> bool:
+    """Tell whether a finding says only that sources disagree about dividends.
+
+    An implausible step or a fall of the ratio is not one: a wrong `TRADES`
+    close looks like that, and share counts use it.
+    """
+    return (finding.rule is Rule.YFINANCE and finding.series is None) or (
+        finding.rule is Rule.LAST_SNAPSHOT and finding.series is Series.ADJUSTED_LAST
+    )
+
+
+def _set_dividends_aside(found: _Findings) -> None:
+    """Turn what is only about dividends into warnings."""
+    about = [item for item in found.failures if _is_about_dividends(item)]
+    asked = [item for item in found.needs_owner if item.rule is Rule.DIVIDEND_STEP]
+    found.failures = [item for item in found.failures if item not in about]
+    found.needs_owner = [item for item in found.needs_owner if item not in asked]
+    found.warnings += [*about, *asked]
+
+
+def check_download(
+    evidence: Evidence, limits: CheckLimits, *, dividends_used: bool = True
+) -> CheckOutcome:
     """Apply rules 1 to 5 to a download and return everything they found.
 
     The checks do not stop at the first failure, so the report can show all
-    of them. The run stops if the outcome has any failure.
+    of them. The run stops if the outcome has any failure. An instrument
+    that gives no signal has no use for its dividends: with `dividends_used`
+    false, sources that disagree about them only warn (section 4.6).
     """
     _check_limits(limits)
     found = _Findings()
@@ -586,6 +610,8 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
                 f'a new dividend step of {step.implied_yield:.4%} on {step.day}, '
                 'which yfinance does not confirm',
             )
+    if not dividends_used:
+        _set_dividends_aside(found)
     return CheckOutcome(
         yahoo_dividend=evaluation_day in usable.dividend_days
         if usable is not None

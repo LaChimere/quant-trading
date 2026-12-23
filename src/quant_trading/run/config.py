@@ -100,6 +100,24 @@ class Instrument:
 
 
 @dataclass(frozen=True, slots=True)
+class Reserve:
+    """The instrument that holds the capital the signal keeps out of the strategy's own.
+
+    Design section 4.2. Weights are shares of the capital.
+    """
+
+    contract_id: int
+    hold_weight: Decimal
+    """The strategy's instrument while the signal says hold; it is 0 otherwise."""
+    hold_reserve_weight: Decimal
+    """This instrument while the signal says hold."""
+    out_reserve_weight: Decimal
+    """This instrument while the signal says to be out."""
+    band: Decimal
+    """A weekly check leaves weights alone that are off by this much or less."""
+
+
+@dataclass(frozen=True, slots=True)
 class Strategy:
     """The one moving-average strategy of the MVP (D14)."""
 
@@ -110,6 +128,8 @@ class Strategy:
     order_type: str
     time_in_force: str
     """Both as the ledger names them; the run builds the order terms from them."""
+    reserve: Reserve | None
+    """None holds the whole capital in the instrument, or cash."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +222,9 @@ class _Table:
             raise ConfigError(message)
         return amount
 
+    def has(self, key: str) -> bool:
+        return key in self._values
+
     def table(self, key: str) -> _Table:
         return _Table(f'{self._name}.{key}', self.value(key, dict))
 
@@ -254,6 +277,30 @@ def _gateway(table: _Table) -> Gateway:
     return gateway
 
 
+def _reserve(table: _Table) -> Reserve:
+    reserve = Reserve(
+        contract_id=require_contract_id(
+            'strategy.reserve.contract_id', table.value('contract_id', int)
+        ),
+        hold_weight=table.amount('hold_weight', above_zero=True),
+        hold_reserve_weight=table.amount('hold_reserve_weight', above_zero=True),
+        out_reserve_weight=table.amount('out_reserve_weight', above_zero=True),
+        band=table.amount('band', above_zero=True),
+    )
+    table.done()
+    if (
+        reserve.hold_weight + reserve.hold_reserve_weight > 1
+        or reserve.out_reserve_weight > 1
+        or reserve.band >= 1
+    ):
+        message = (
+            'strategy.reserve: the weights of one signal must add up to 1 at most, '
+            'and the band must be below 1'
+        )
+        raise ConfigError(message)
+    return reserve
+
+
 def _strategy(table: _Table) -> Strategy:
     try:
         frequency = Frequency(table.text('frequency'))
@@ -269,8 +316,17 @@ def _strategy(table: _Table) -> Strategy:
         frequency=frequency,
         order_type=table.text('order_type'),
         time_in_force=table.text('time_in_force'),
+        reserve=_reserve(table.table('reserve')) if table.has('reserve') else None,
     )
     table.done()
+    if strategy.reserve is not None:
+        if strategy.reserve.contract_id == strategy.contract_id:
+            message = 'strategy.reserve.contract_id must not be the strategy instrument'
+            raise ConfigError(message)
+        if strategy.frequency is not Frequency.WEEKLY:
+            # The days between two weekly checks belong to the follow-up batch.
+            message = 'strategy.reserve needs a weekly strategy.frequency'
+            raise ConfigError(message)
     if (strategy.order_type, strategy.time_in_force) not in _ORDER_TERMS:
         message = (
             'strategy.order_type and strategy.time_in_force must be one of: '
@@ -372,6 +428,9 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     listed = frozenset(instrument.contract_id for instrument in instruments)
     if strategy.contract_id not in listed:
         message = 'strategy.contract_id is not one of the instruments'
+        raise ConfigError(message)
+    if strategy.reserve is not None and strategy.reserve.contract_id not in listed:
+        message = 'strategy.reserve.contract_id is not one of the instruments'
         raise ConfigError(message)
     capital = root.table('capital')
     capital_cap = capital.amount('cap', above_zero=True)

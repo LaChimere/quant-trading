@@ -42,7 +42,7 @@ from quant_trading.run.lock import (
 from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
-from quant_trading.run.schedule import sessions_near
+from quant_trading.run.schedule import Frequency, sessions_near
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
@@ -475,11 +475,16 @@ def _scheduled(
 
 
 def _due(config: Config, now: datetime) -> scheduled.Due | None:
-    """Return the job due at `now` for this configuration."""
+    """Return the job due at `now` for this configuration.
+
+    With a reserve instrument `run` is due after every session: the ledger
+    says whether a follow-up batch is, and only the run opens it.
+    """
+    strategy = config.strategy
     return scheduled.due_job(
         now,
         sessions_near(now),
-        frequency=config.strategy.frequency,
+        frequency=Frequency.DAILY if strategy.reserve else strategy.frequency,
         cutoff_lead=config.timing.cutoff_lead,
     )
 

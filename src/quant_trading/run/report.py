@@ -47,6 +47,8 @@ class BatchReport:
     window: RebalanceWindow
     account: Account
     signal: MovingAverageSignal
+    basis: str
+    """What the targets follow besides the signal; empty when there is nothing to add."""
     capital: Decimal
     targets: Sequence[Target]
     plan: OrderPlan
@@ -172,6 +174,7 @@ def batch_report(report: BatchReport) -> str:
             f'{signal.window}-day average: {signal.average:.6f}; '
             f'{"above" if signal.above else "not above"}'
         ),
+        *([f'- {report.basis}'] if report.basis else []),
         f'- Capital for share counts: {report.capital:f}',
         *(targets or ['- No targets.']),
         '',

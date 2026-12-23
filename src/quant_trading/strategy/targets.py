@@ -8,6 +8,7 @@ as the final answer (2026-12-11). Replacing it means replacing
 `sizing_capital`; nothing else depends on how the amount was found.
 """
 
+import dataclasses
 import decimal
 from collections import Counter
 from dataclasses import dataclass
@@ -106,6 +107,54 @@ def target_shares(
                 raise ValueError(message)
             targets.append(Target(strategy_id, contract_id, quantity, price))
     return targets
+
+
+def needs_rebalance(
+    weights: Iterable[Weight],
+    held: Mapping[int, int],
+    prices: Mapping[int, Decimal],
+    *,
+    capital: Decimal,
+    band: Decimal,
+) -> bool:
+    """Tell whether the holdings of one strategy are to be brought to its weights.
+
+    They are when an instrument that should be held is not, or one that
+    should not be is; and when the value of one, as a share of the capital,
+    is off its weight by more than the band. A difference of exactly the
+    band is left alone.
+    """
+    with decimal.localcontext(EXACT):
+        for item in weights:
+            shares = held.get(item.contract_id, 0)
+            if bool(shares) != bool(item.weight):
+                return True
+            value = shares * _price(prices, item.contract_id)
+            if abs(value - item.weight * capital) > band * capital:
+                return True
+    return False
+
+
+def follow_up_targets(
+    fresh: Iterable[Target], held: Mapping[int, int], sold: Mapping[int, int]
+) -> list[Target]:
+    """Return the targets that finish what a batch of sells began.
+
+    `fresh` are the weights' targets at today's prices and `sold` the
+    targets of the instruments that batch sold. Those keep their target, so
+    that only what did not fill is sold again. The others are bought up to
+    their fresh target and never sold: a price that moved overnight would
+    otherwise start another sell, and the buys would wait once more.
+    """
+    return [
+        dataclasses.replace(
+            target,
+            quantity=sold[target.contract_id]
+            if target.contract_id in sold
+            else max(target.quantity, held.get(target.contract_id, 0)),
+        )
+        for target in fresh
+    ]
 
 
 def _key(item: Weight, seen: set[tuple[str, int]]) -> tuple[str, int]:
