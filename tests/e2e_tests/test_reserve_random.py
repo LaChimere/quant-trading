@@ -56,6 +56,8 @@ lazy from quant_trading.ledger.store import Ledger
 STORIES = int(os.environ.get('RESERVE_STORIES', '240'))
 FIRST_SEED = int(os.environ.get('RESERVE_FIRST_SEED', '0'))
 SHARDS = 12
+ENOUGH = 20
+"""Stories per shard in which every kind of batch is sure to occur."""
 STARTS = (
     date(2026, 11, 13),
     date(2026, 11, 20),
@@ -657,6 +659,8 @@ def test_random_stories_keep_the_invariants(shard: int):
             start = dataclasses.replace(story, events=())
             pytest.fail(f'seed {seed}: {reason}\n{start}\n{lines}', pytrace=False)
     print(dict(sorted(counts.items())))
+    if STORIES // SHARDS < ENOUGH:
+        return
     # Stories in which nothing happens would keep any rule.
     for kind in ('batches that buy', 'batches that sell', 'follow-up batches'):
         assert counts[kind], f'no {kind} in this shard'
