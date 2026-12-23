@@ -145,6 +145,9 @@ class Ending:
     line: str
     missing_dividends: frozenset[int] = frozenset()
     check_report: Path | None = None
+    late_bars: bool = False
+    evaluated: bool = False
+    """A rule evaluation completed, as distinct from a settle-only exit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -851,6 +854,11 @@ def _check_and_store(
             f'stopped: a data check failed; the findings are in {path}',
             missing,
             path,
+            late_bars=any(
+                bars[-1].day < evaluation_day
+                for item in downloads
+                for bars in item.bars.values()
+            ),
         )
     confirmed = _confirm(context, downloads)
     used = [
@@ -1498,7 +1506,7 @@ def _send(context: Context, prepared: _Prepared) -> Ending:
                 f'{sent} of {len(records)} orders were acknowledged',
             )
         sent += 1
-    return Ending(0, f'sent: batch {name}, {sent} orders acknowledged')
+    return Ending(0, f'sent: batch {name}, {sent} orders acknowledged', evaluated=True)
 
 
 def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
@@ -1534,7 +1542,7 @@ def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
                 'how it ended could not be written to its report '
                 f'({type(error).__name__}); see `status`'
             )
-    return Ending(ending.status, '; '.join(filter(None, (ending.line, *failures))))
+    return replace(ending, line='; '.join(filter(None, (ending.line, *failures))))
 
 
 _SENDING = {
@@ -1700,6 +1708,7 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
             0,
             f'nothing to do: batch {prepared.batch_id} has no order to send; '
             f'its report is at {prepared.report}',
+            evaluated=True,
         )
     return _decide_and_send(context, prepared)
 

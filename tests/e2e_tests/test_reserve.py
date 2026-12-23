@@ -572,7 +572,7 @@ def test_a_weekly_decision_that_cannot_be_read_back_stops_the_follow_up(
     rotation.market(FRIDAY, above=True)
     assert rotation.tick(FRIDAY, '16:12').status == 0
     rotation.fill(MONDAY)
-    for path in (rotation.scene.folder / 'state' / 'snapshots').iterdir():
+    for path in (rotation.scene.folder / 'state' / 'snapshots').glob('*.parquet'):
         path.unlink()
     rotation.market(MONDAY, above=True)
 

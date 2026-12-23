@@ -1,7 +1,7 @@
 """Read one account's configuration file (design section 4.7).
 
-One TOML file per account, every value required and none with a default in
-the code. Amounts and rates are written as text, because a TOML number would
+One TOML file per account. Only the Activity report is optional.
+Amounts and rates are written as text, because a TOML number would
 arrive as a float. The file's version and hash go into every batch.
 """
 
@@ -12,7 +12,7 @@ import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -167,6 +167,27 @@ class Config:
     history_years: int
     check_limits: CheckLimits
     flex_period_days: int
+    activity_query_id: str | None = field(default=None, repr=False)
+
+    @property
+    def trading_hash(self) -> str:
+        """Identify trading decisions independent of reporting or connection settings."""
+        limits = asdict(self.limits)
+        limits.pop('instruments')  # Already represented by the sorted instrument list.
+        fields = (
+            asdict(self.strategy),
+            [
+                asdict(item)
+                for item in sorted(self.instruments, key=lambda item: item.contract_id)
+            ],
+            self.capital_cap,
+            limits,
+            asdict(self.timing),
+            asdict(self.check_limits),
+            self.history_years,
+        )
+        data = json.dumps(fields, sort_keys=True, default=_setting)
+        return hashlib.sha256(data.encode()).hexdigest()
 
     def instrument(self, contract_id: int) -> Instrument:
         """Return a configured instrument."""
@@ -175,6 +196,11 @@ class Config:
                 return instrument
         message = f'instrument {contract_id} is not in the configuration'
         raise ConfigError(message)
+
+
+def _setting(value: object) -> str:
+    """Compare numeric settings by value, independent of TOML decimal spelling."""
+    return str(value.normalize()) if isinstance(value, Decimal) else str(value)
 
 
 class _Table:
@@ -247,6 +273,13 @@ class _Table:
                 f'{self._name} has unknown keys: {", ".join(sorted(self._values))}'
             )
             raise ConfigError(message)
+
+    def optional_query_id(self) -> str | None:
+        """Defer a bad Activity ID to the importer so it cannot block trading."""
+        value = self._values.pop('activity_query_id', None)
+        if value is None:
+            return None
+        return str(value) if type(value) in (str, int) else ''
 
 
 _KINDS: dict[type, str] = {
@@ -470,6 +503,7 @@ def _build(root: _Table, base: Path, hashes: tuple[str, str]) -> Config:
     history_years, check_limits = _data(root.table('data'))
     flex = root.table('flex')
     flex_period_days = flex.whole('period_days', minimum=1, maximum=366)
+    activity_query_id = flex.optional_query_id()
     flex.done()
     root.done()
     return Config(
@@ -489,6 +523,7 @@ def _build(root: _Table, base: Path, hashes: tuple[str, str]) -> Config:
         history_years=history_years,
         check_limits=check_limits,
         flex_period_days=flex_period_days,
+        activity_query_id=activity_query_id,
     )
 
 
