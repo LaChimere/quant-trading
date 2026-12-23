@@ -137,7 +137,7 @@ def needs_rebalance(
 
 @dataclass(frozen=True, slots=True)
 class Room:
-    """What limits the buys of a follow-up batch."""
+    """What limits the buys of a batch of the rule."""
 
     invested: Decimal
     """The most that the holdings may be worth after the batch."""
@@ -161,52 +161,67 @@ def is_reached(
     return True
 
 
-def follow_up_targets(
+def follow_up_goal(
     fresh: Iterable[Target],
     held: Mapping[int, int],
     earlier: Mapping[int, int],
     *,
     partly_bought: Set[int],
-    room: Room,
 ) -> list[Target]:
-    """Return the targets that finish what an earlier batch began.
+    """Return what is left to reach of an earlier batch's targets.
 
     `fresh` are the weights' targets at today's prices, and `earlier` the
-    targets of that batch. An instrument held beyond its earlier target is
-    sold down to it, and one that has reached it is left alone: a price that
-    moved since starts no trade. One held below it is bought up to its fresh
-    target, or to its earlier one when part of it has been bought already.
-    An instrument the earlier batch had no target for is bought as well.
-
-    Buys only use what the other holdings leave of `room`, at today's prices
-    with the buffer. A buy too small to trade is left out.
+    targets of that batch, one for each of the same instruments. An
+    instrument held beyond its earlier target is sold down to it, and one
+    that has reached it is left alone: a price that moved since starts no
+    trade. One held below it is bought up to its fresh target, or to its
+    earlier one when part of it has been bought already.
     """
-    fresh = list(fresh)
-    shares: dict[int, int] = {}
-    wanted: list[Target] = []
+    goal: list[Target] = []
     for target in fresh:
-        key, now = target.contract_id, held.get(target.contract_id, 0)
-        before = earlier.get(key)
-        shares[key] = now if before is None else min(now, before)
-        if before is None or now < before:
-            limit = target.quantity
-            if before is not None and key in partly_bought:
-                limit = min(limit, before)
-            wanted.append(dataclasses.replace(target, quantity=limit))
+        now = held.get(target.contract_id, 0)
+        shares = earlier[target.contract_id]
+        if now < shares:
+            limits = (target.quantity, shares)
+            wanted = min(limits) if target.contract_id in partly_bought else limits[0]
+            shares = max(now, wanted)
+        goal.append(dataclasses.replace(target, quantity=shares))
+    return goal
+
+
+def within_room(
+    goal: Iterable[Target], held: Mapping[int, int], room: Room
+) -> list[Target]:
+    """Return the goal with its buys cut to what the capital leaves for them.
+
+    Whatever stays in the account uses the capital, at the targets' prices.
+    That is all that is held, except what a sell big enough to be sent
+    takes away; the buys then wait for a later batch, which counts again
+    what is held by then. A sell or a buy too small to be sent is left out,
+    so its target is what is held.
+    """
+    goal = list(goal)
+    minimum = room.minimum_trade_value
+    shares = {item.contract_id: held.get(item.contract_id, 0) for item in goal}
     with decimal.localcontext(EXACT):
+        for target in goal:
+            excess = shares[target.contract_id] - target.quantity
+            sent = target.quantity == 0 or excess * target.price >= minimum
+            if excess > 0 and sent:
+                shares[target.contract_id] = target.quantity
         worth = sum(
-            (shares[item.contract_id] * item.price for item in fresh), Decimal(0)
+            (shares[item.contract_id] * item.price for item in goal), Decimal(0)
         )
-        for target in wanted:
+        for target in goal:
             left = max(Decimal(0), room.invested - worth)
             fits = int(left // (target.price * (_ONE + room.cash_buffer_rate)))
             count = min(fits, target.quantity - shares[target.contract_id])
-            if count > 0 and count * target.price >= room.minimum_trade_value:
+            if count > 0 and count * target.price >= minimum:
                 shares[target.contract_id] += count
                 worth += count * target.price
     return [
         dataclasses.replace(target, quantity=shares[target.contract_id])
-        for target in fresh
+        for target in goal
     ]
 
 

@@ -207,6 +207,20 @@ def append_section(path: Path, title: str, lines: Iterable[str]) -> None:
         file.write(f'\n## {title}\n\n' + '\n'.join(lines) + '\n')
 
 
+def stop_report(at: datetime, reasons: Iterable[str]) -> str:
+    """Return the report of a run that stopped on what others did in the account."""
+    return '\n'.join(
+        [
+            '# Run stopped by activity outside the program',
+            '',
+            f'- Time: {eastern(at)}',
+            '- No batch was prepared and nothing was sent.',
+            *(f'- {reason}' for reason in reasons),
+            '',
+        ]
+    )
+
+
 def run_report(evaluation_day: object, checks: dict[int, CheckOutcome]) -> str:
     """Return the report of a run that a data check stopped."""
     lines = [

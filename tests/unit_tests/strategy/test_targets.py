@@ -10,12 +10,13 @@ from quant_trading.common.records import Target
 from quant_trading.strategy.targets import (
     Room,
     Weight,
-    follow_up_targets,
+    follow_up_goal,
     is_reached,
     needs_rebalance,
     net_targets,
     sizing_capital,
     target_shares,
+    within_room,
 )
 
 SPY, QQQ = 756733, 320227571
@@ -341,9 +342,8 @@ def followed(
 ) -> dict[int, int]:
     """Return a follow-up's targets with a buffer of 0.5% and a minimum of 100."""
     room = Room(Decimal(invested), RATE, Decimal(100))
-    return net_targets(
-        follow_up_targets(fresh, held, earlier, partly_bought=partly, room=room)
-    )
+    goal = follow_up_goal(fresh, held, earlier, partly_bought=partly)
+    return net_targets(within_room(goal, held, room))
 
 
 def test_a_follow_up_sells_only_what_is_left_and_leaves_a_reached_target_alone():
@@ -358,7 +358,6 @@ def test_a_follow_up_buys_up_to_the_fresh_target():
     """Today's price sizes a buy that has not happened, more or fewer than before."""
     assert followed(priced(0, 98), {QQQ: 9}, {SPY: 0, QQQ: 90}) == {SPY: 0, QQQ: 98}
     assert followed(priced(0, 85), {QQQ: 9}, {SPY: 0, QQQ: 90}) == {SPY: 0, QQQ: 85}
-    assert followed(priced(0, 98), {QQQ: 9}, {SPY: 0}) == {SPY: 0, QQQ: 98}
 
 
 def test_a_follow_up_of_a_partial_buy_stops_at_the_earlier_target():
@@ -383,6 +382,29 @@ def test_a_follow_up_buys_only_what_the_other_holding_leaves(
         SPY: 90,
         QQQ: bought,
     }
+
+
+@pytest.mark.parametrize(
+    ('minimum', 'expected'),
+    [
+        (Decimal(100), {SPY: 89, QQQ: 9}),
+        (Decimal(900), {SPY: 89, QQQ: 9}),
+        (Decimal(901), {SPY: 80, QQQ: 18}),
+    ],
+)
+def test_an_excess_too_small_to_sell_stays_and_uses_the_room(
+    minimum: Decimal, expected: dict[int, int]
+):
+    """Nine shares too many are worth 900; kept, they leave nine SPY fewer."""
+    room = Room(Decimal(9_900), RATE, minimum)
+    goal = priced(90, 9)
+    assert net_targets(within_room(goal, {QQQ: 18}, room)) == expected
+
+
+def test_a_last_share_is_sold_however_small():
+    """What should be gone is never too small to be sent."""
+    room = Room(Decimal(9_900), RATE, Decimal(1_000))
+    assert net_targets(within_room(priced(0, 0), {SPY: 1}, room)) == {SPY: 0, QQQ: 0}
 
 
 def test_two_buys_share_what_is_left():

@@ -17,6 +17,7 @@ from quant_trading.run.schedule import (
     current_rebalance,
     exchange_sessions,
     rebalance_window,
+    weekly_evaluation_day,
 )
 
 ET = ZoneInfo('America/New_York')
@@ -721,3 +722,20 @@ def test_the_current_rebalance_needs_a_time_zone():
             frequency=Frequency.DAILY,
             cutoff_lead=TWO_MINUTES,
         )
+
+
+@pytest.mark.parametrize(
+    ('day', 'expected'),
+    [
+        (date(2026, 12, 4), date(2026, 12, 4)),
+        (date(2026, 12, 7), date(2026, 12, 4)),
+        (date(2026, 12, 10), date(2026, 12, 4)),
+        (date(2026, 12, 24), date(2026, 12, 24)),
+        (date(2026, 12, 28), date(2026, 12, 24)),
+        (date(2026, 12, 31), date(2026, 12, 31)),
+        (date(2027, 1, 4), date(2026, 12, 31)),
+    ],
+)
+def test_the_weekly_evaluation_day_of_a_session(day: date, expected: date):
+    """The week's last session, Thursday before Christmas and New Year's Day."""
+    assert weekly_evaluation_day(day) == expected

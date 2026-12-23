@@ -274,3 +274,28 @@ def test_a_reserve_that_does_not_add_up_is_refused(
 
     with pytest.raises(ConfigError, match=says):
         load_config(write(tmp_path, WITH_RESERVE.replace(old, new)))
+
+
+@pytest.mark.parametrize(
+    ('old', 'new', 'same'),
+    [
+        ('cap = "20000"', 'cap = "5000"', True),
+        ('version = 1', 'version = 2', True),
+        ('band = "0.05"', '# a remark\nband = "0.05"', True),
+        ('band = "0.05"', 'band = "0.06"', False),
+        ('hold_weight = "0.90"', 'hold_weight = "0.80"', False),
+        (f'window = {WINDOW}', 'window = 6', False),
+        ('yahoo_symbol = "SGOV"', 'yahoo_symbol = "BIL"', False),
+        ('per_order_cap = "25000"', 'per_order_cap = "26000"', False),
+    ],
+)
+def test_the_decision_hash_covers_everything_but_the_cap_and_the_version(
+    tmp_path: Path, old: str, new: str, *, same: bool
+):
+    """A rotation goes on under another cap and under no other change."""
+    assert WITH_RESERVE.count(old) == 1
+    before = load_config(write(tmp_path, WITH_RESERVE)).decision_hash
+
+    after = load_config(write(tmp_path, WITH_RESERVE.replace(old, new))).decision_hash
+
+    assert (after == before) is same

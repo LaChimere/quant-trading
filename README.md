@@ -106,10 +106,13 @@ out_reserve_weight = "0.99"   # the ETF while the signal says to be out
 band = "0.05"                 # the weekly check leaves smaller differences alone
 ```
 
-A batch then sells or buys, never both. When something is left to do, the next run after
-a session's close prepares it. Buys that fail on three sessions stop the run with
-`needs the owner`, and the last batch's report says so. Without the table the rule holds
-SPY with the whole capital, or cash.
+The ETF is first bought at the next weekly check. A batch then sells or buys, never both.
+When something is left to do, the next run after a session's close prepares it. The rule
+sends nothing while IB lists an order the program did not send. A change of any value but
+`version` and `capital.cap` ends what is unfinished until the next weekly check. Look for
+`needs the owner` in the log and in the reports: buys failed on three sessions, or a
+rotation was not continued. Without the table the rule holds SPY with the whole capital, or
+cash.
 
 To take the ETF out again, in this order:
 

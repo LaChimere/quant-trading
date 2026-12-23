@@ -18,13 +18,24 @@ from typing import Any
 
 import pytest
 
+from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import cli, scheduled
 from quant_trading.run.config import Config, Mode
 from quant_trading.run.lock import RunLock
 from quant_trading.run.rebalance import Ending
 from tests.e2e_tests import command
-from tests.e2e_tests.scenario import ACCOUNT, ROOT, SPY, Ran, Scene, eastern, rising
+from tests.e2e_tests.scenario import (
+    ACCOUNT,
+    QQQ,
+    ROOT,
+    SECOND_INSTRUMENT,
+    SPY,
+    Ran,
+    Scene,
+    eastern,
+    rising,
+)
 from tests.e2e_tests.sim import CRASH_STATUS, YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
 
@@ -749,3 +760,27 @@ def test_pending_retry_cannot_move_to_another_fill_or_evaluation(
     ran = tick(delayed, capsys)
     assert 'run for 2026-12-24, attempt 1 of 3' in ran.output
     assert sent_orders(delayed.sim) == []
+
+
+def test_an_instrument_that_was_taken_out_is_still_waited_for(tmp_path: Path):
+    """Its dividend stopped the first attempt; removing it does not settle that."""
+    scene = Scene(tmp_path, second_instrument=True)
+    scene.set_clock(eastern(FRIDAY, '16:12'))
+    scene.set_closes(rising(FRIDAY))
+    state = scene.ib
+    state.bars[QQQ, Series.ADJUSTED_LAST] = [
+        Bar(bar.day, price, price, price, price)
+        for bar in state.bars[QQQ, Series.ADJUSTED_LAST]
+        for price in (bar.close * Decimal('0.99') if bar.day < FRIDAY else bar.close,)
+    ]
+    scene.change_ib(state)
+    assert scene.run('scheduled').status == 1
+    text = scene.config.read_text(encoding='utf-8')
+    scene.config.write_text(text.replace(SECOND_INSTRUMENT, ''), encoding='utf-8')
+    scene.set_clock(eastern(FRIDAY, '16:42'))
+
+    ran = scene.run('scheduled')
+
+    assert ran.status == 1
+    assert 'a data check failed' in ran.last_line
+    assert sent_orders(scene.sim) == []

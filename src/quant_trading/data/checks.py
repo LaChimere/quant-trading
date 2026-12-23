@@ -139,8 +139,8 @@ class CheckOutcome:
     yahoo_dividend: bool | None = None
     """Whether Yahoo reports a dividend on the evaluation day, or None for an unusable answer."""
 
-    close_confirmed: bool = False
-    """Yahoo has a close for the evaluation day; one that differs is a failure."""
+    yahoo_close: Decimal | None = None
+    """Yahoo's close for the evaluation day, also from an answer that is not usable."""
 
     @property
     def verdict(self) -> Verdict:
@@ -538,6 +538,30 @@ def _adjusted_explained(
         )
 
 
+def price_to_buy_at(
+    new: Download, outcome: CheckOutcome, tolerance: Decimal, *, dividends_used: bool
+) -> Decimal:
+    """Return the price that shares to buy are counted at.
+
+    It is the latest `TRADES` close while every price of that day agrees
+    with it. While one contradicts it, it is the highest of them, so that a
+    price that is too low cannot buy too much. An instrument whose
+    dividends are not used can carry a step nobody confirmed, which may be
+    such a price however long ago it began. Unless yfinance has the day's
+    close, its highest close in the whole download counts as well.
+    """
+    trades = [row[0] for row in new.trades.select('close').rows()]
+    last: Decimal = trades[-1]
+    others: list[Decimal] = [new.adjusted.select('close').rows()[-1][0]]
+    if outcome.yahoo_close is not None:
+        others.append(outcome.yahoo_close)
+    agree = all(_same(float(price), float(last), float(tolerance)) for price in others)
+    if agree and (dividends_used or outcome.yahoo_close is not None):
+        return last
+    known = [last, *others] if dividends_used else [*trades, *others]
+    return max(price for price in known if price.is_finite())
+
+
 def _is_about_dividends(finding: Finding) -> bool:
     """Tell whether a finding says only that sources disagree about dividends.
 
@@ -628,7 +652,9 @@ def check_download(
         yahoo_dividend=evaluation_day in usable.dividend_days
         if usable is not None
         else None,
-        close_confirmed=prices is not None and evaluation_day in prices.closes,
+        yahoo_close=evidence.yahoo.closes.get(evaluation_day)
+        if evidence.yahoo is not None
+        else None,
         failures=tuple(found.failures),
         warnings=tuple(found.warnings),
         dividend_steps=tuple(steps),

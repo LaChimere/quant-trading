@@ -19,6 +19,7 @@ from quant_trading.data.checks import (
     Verdict,
     Yahoo,
     check_download,
+    price_to_buy_at,
 )
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.data.snapshots import frame as snapshot_frame
@@ -960,7 +961,7 @@ def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: s
         dividends_used=False,
     )
 
-    assert outcome.close_confirmed
+    assert outcome.yahoo_close == whole.closes[market.days[-1]]
     assert outcome.verdict is (Verdict.PROCEED if factor == '1' else Verdict.STOP)
 
     unanswered = check_download(
@@ -969,4 +970,43 @@ def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: s
         dividends_used=False,
     )
     assert unanswered.verdict is Verdict.PROCEED
-    assert not unanswered.close_confirmed
+    assert unanswered.yahoo_close is None
+    price = price_to_buy_at(new, unanswered, Decimal('0.001'), dividends_used=False)
+    assert price == max(row[0] for row in new.trades.select('close').rows())
+    assert price >= market.raw(118)[-1]
+
+
+@pytest.mark.parametrize('dividends_used', [True, False])
+@pytest.mark.parametrize(
+    ('adjusted', 'theirs', 'expected'),
+    [
+        ('1', '1', '1'),
+        ('1.0005', '0.9995', '1'),
+        ('1.02', '1', '1.02'),
+        ('1', '1.03', '1.03'),
+        ('0.98', '1', '1'),
+    ],
+)
+def test_a_contradicted_price_buys_at_the_highest(
+    adjusted: str, theirs: str, expected: str, *, dividends_used: bool
+):
+    """Within the tolerance they agree; beyond it the highest is the safe one to buy at."""
+    market = Market()
+    new = replace_close(market.download(), Series.ADJUSTED_LAST, -1, adjusted)
+    last = market.raw(120)[-1]
+    outcome = dataclasses.replace(
+        check(market.download(), market), yahoo_close=last * Decimal(theirs)
+    )
+
+    price = price_to_buy_at(
+        new, outcome, Decimal('0.001'), dividends_used=dividends_used
+    )
+
+    # The series rises to its end but for a wobble of a few dollars.
+    highest = max(market.raw(120))
+    if expected != '1' and not dividends_used:
+        assert price == max(highest, last * Decimal(expected))
+    elif adjusted == '0.98' and not dividends_used:
+        assert price == highest
+    else:
+        assert price == last * Decimal(expected)

@@ -6,6 +6,7 @@ arrive as a float. The file's version and hash go into every batch.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -148,6 +149,11 @@ class Config:
     version: int
     file_hash: str
     """The SHA-256 of the file's bytes."""
+    decision_hash: str
+    """The SHA-256 of the file's values without `version` and `capital.cap`.
+
+    The batches of one rotation share it: only the cap may change between them.
+    """
     mode: Mode
     account: str
     label: str
@@ -398,7 +404,18 @@ def _check_paper(account: str, gateway: Gateway) -> None:
         raise ConfigError(message)
 
 
-def _build(root: _Table, base: Path, file_hash: str) -> Config:
+def _decision_hash(values: dict[str, Any]) -> str:
+    """Hash what the rule decides with; comments and the order of keys do not count."""
+    kept = {name: value for name, value in values.items() if name != 'version'}
+    capital = kept.get('capital')
+    if isinstance(capital, dict):
+        amounts = cast('dict[str, Any]', capital)
+        kept['capital'] = {key: amounts[key] for key in amounts if key != 'cap'}
+    text = json.dumps(kept, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _build(root: _Table, base: Path, hashes: tuple[str, str]) -> Config:
     version = root.whole('version', minimum=1, maximum=2**31 - 1)
     try:
         mode = Mode(root.text('mode'))
@@ -457,7 +474,8 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     root.done()
     return Config(
         version=version,
-        file_hash=file_hash,
+        file_hash=hashes[0],
+        decision_hash=hashes[1],
         mode=mode,
         account=account,
         label=label,
@@ -602,7 +620,7 @@ def load_config(path: Path) -> Config:
         return _build(
             _Table('configuration', values),
             path.resolve().parent,
-            hashlib.sha256(raw).hexdigest(),
+            (hashlib.sha256(raw).hexdigest(), _decision_hash(values)),
         )
     except ConfigError:
         raise

@@ -5,12 +5,14 @@ checks and stores the prices, plans the orders, asks the owner, recomputes
 and sends. It reaches the outside only through the ports it is handed.
 """
 
+import re
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import UTC
+from datetime import UTC, timedelta
 from decimal import Decimal
 from typing import Protocol
+lazy from collections.abc import Sequence
 lazy from datetime import date, datetime
 lazy from pathlib import Path
 
@@ -24,6 +26,7 @@ from quant_trading.data.checks import (
     Rule,
     Verdict,
     check_download,
+    price_to_buy_at,
 )
 from quant_trading.data.snapshots import (
     Series,
@@ -56,32 +59,35 @@ from quant_trading.run.report import (
     batch_report,
     eastern,
     run_report,
+    stop_report,
     write_report,
 )
 from quant_trading.run.schedule import (
     Frequency,
     current_rebalance,
     exchange_sessions,
+    weekly_evaluation_day,
 )
 from quant_trading.run.settle import FlexAccess, read_checked_records, settle
 from quant_trading.strategy.signals import moving_average_signal
 from quant_trading.strategy.targets import (
     Room,
     Weight,
-    follow_up_targets,
+    follow_up_goal,
     is_reached,
     needs_rebalance,
     net_targets,
     sizing_capital,
     target_shares,
+    within_room,
 )
 from quant_trading.submit.port import NodeStart, Outcome, SubmitResult, SubmitterError
 lazy from quant_trading.broker.flex import FlexSource
 lazy from quant_trading.broker.port import AccountSummary, Broker, BrokerOrder
 lazy from quant_trading.data.snapshots import Bar
-lazy from quant_trading.ledger.store import Ledger, OrderRecord
+lazy from quant_trading.ledger.store import BatchRecord, Ledger, OrderRecord
 lazy from quant_trading.orders.planning import OrderPlan, PlannedOrder
-lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode, Reserve, Strategy
+lazy from quant_trading.run.config import NOT_SENT_YET, Config, Mode, Strategy
 lazy from quant_trading.run.lock import RunLock
 lazy from quant_trading.run.ports import Clock, YahooSource
 lazy from quant_trading.run.schedule import RebalanceWindow
@@ -94,8 +100,10 @@ MANUAL_STRATEGY = 'manual'
 """The strategy id of a target the owner set by hand (O7)."""
 MAX_FAILED_BUYS = 3
 """Sessions on which the rule's buys may fail before the owner has to look."""
-UNCONFIRMED_SESSIONS = 21
-"""How far back an unconfirmed price of the reserve is compared: about a month."""
+_RECENT_DAYS = 30
+"""How far back the rule's latest batch is looked for after settling."""
+_DECISION = re.compile(r'decided with (?P<hash>[0-9a-f]{64})')
+"""How the note of a batch of the rule with a reserve begins."""
 _SENT_STATES = frozenset({BatchState.SENT, BatchState.CLOSED})
 _STAMP = '%Y%m%dT%H%M%SZ'
 
@@ -181,17 +189,22 @@ class Context:
     def settle(self) -> Settled:
         """Finish collecting the broker records before changing the ledger."""
         records = self.records()
-        return settle(
+        settled = settle(
             self.ledger,
             self.account,
             self.ports.broker,
             self.reading(),
             records=records,
         )
+        return _with_failed_buys(self, settled)
 
 
 class RunStopError(ValueError):
     """The run stops here; the message says why, for the one line it shows."""
+
+
+class OutsideActivityError(RunStopError):
+    """Something in the account is not the program's; the rule sends nothing beside it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,8 +229,8 @@ class _Rotation:
     targets: dict[int, int]
     partly_bought: frozenset[int]
     """Instruments of which a buy has filled in part."""
-    failed_buys: int
-    """Batches whose buys ended without filling in full."""
+    left_to_owner: str = ''
+    """Why the program does not go on with it; empty while it does."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +253,8 @@ class _Prepared:
     plan: OrderPlan
     report: Path
     manual: bool
+    positions: dict[int, int]
+    """What the account held when the batch was prepared."""
 
 
 def say_settled(console: Console, settled: Settled) -> None:
@@ -294,17 +309,66 @@ def _changed_outside(context: Context, batch: str) -> bool:
     )
 
 
-def _is_full_exit(context: Context, batch: str, targets: dict[int, int]) -> bool:
-    """Tell whether a batch from before the reserve sold the rule's whole holding."""
-    own = context.config.strategy.contract_id
-    return targets.get(own) == 0 and any(
-        record.order.contract_id == own and record.order.side is Side.SELL
-        for record in context.ledger.orders(batch)
+def _concluded(context: Context, first: date, last: date) -> list[BatchRecord]:
+    """Return the batches from `first` to `last` that sent orders or had none to send.
+
+    A manual batch without orders is left out: it only looked.
+    """
+    return [
+        batch
+        for session in exchange_sessions(first, last)
+        for batch in context.ledger.batches_on(context.account, session.day)
+        if batch.state in _SENT_STATES
+        or (batch.state is BatchState.NO_ORDERS and not batch.manual)
+    ]
+
+
+def _since_check(batches: list[BatchRecord], week: date) -> list[BatchRecord]:
+    """Return the batches from the rule's weekly check on; none when it sent nothing."""
+    checks = [
+        index
+        for index, batch in enumerate(batches)
+        if batch.evaluation_day == week and not batch.manual
+    ]
+    return batches[checks[-1] :] if checks else []
+
+
+def _buys(context: Context, batch: BatchRecord) -> list[OrderRecord]:
+    """Return a batch's buy orders."""
+    return [
+        record
+        for record in context.ledger.orders(batch.batch_id)
+        if record.order.side is Side.BUY
+    ]
+
+
+def _exhausted(context: Context, batches: list[BatchRecord]) -> str:
+    """Say that the buys since a weekly check have failed too often, or nothing."""
+    failed = sum(
+        any(
+            record.filled_quantity < record.order.quantity
+            for record in _buys(context, batch)
+        )
+        for batch in batches
+        if not batch.manual
+    )
+    if failed < MAX_FAILED_BUYS:
+        return ''
+    return (
+        f'the buys of the weekly batch {batches[0].batch_id} did not fill on '
+        f'{failed} sessions and are not tried again before the next weekly check'
     )
 
 
+def _decided_with(context: Context, batch: BatchRecord) -> str:
+    """Return the decision hash a batch of the rule recorded, or an empty string."""
+    note = context.ledger.batch_events(batch.batch_id)[0].note
+    found = _DECISION.match(note)
+    return found['hash'] if found else ''
+
+
 def _unfinished_rotation(
-    context: Context, reserve: Reserve, week: date, latest: date
+    context: Context, week: date, latest: date
 ) -> _Rotation | None:
     """Return what the rule's batches since the check of `week` left to do, if anything.
 
@@ -312,74 +376,95 @@ def _unfinished_rotation(
     against the last batch's targets says what did not happen. A manual batch
     that was sent and a trade the owner recorded end it: the owner took over.
     A batch that was stopped, skipped or rejected changes nothing.
+
+    Batches decided with another configuration, and batches whose targets are
+    not all on record, are never continued: the owner is told instead.
     """
     ledger, config = context.ledger, context.config
-    ended = [
-        batch
-        for session in exchange_sessions(week, latest)
-        for batch in ledger.batches_on(context.account, session.day)
-        if batch.state in _SENT_STATES
-        or (batch.state is BatchState.NO_ORDERS and not batch.manual)
-    ]
-    checks = [
-        index
-        for index, batch in enumerate(ended)
-        if batch.evaluation_day == week and not batch.manual
-    ]
-    if not checks:
+    batches = _since_check(_concluded(context, week, latest), week)
+    if not batches or any(batch.manual for batch in batches):
         return None
-    batches = ended[checks[-1] :]
     check, last = batches[0].batch_id, batches[-1].batch_id
-    if any(batch.manual for batch in batches) or _changed_outside(context, check):
+    if _changed_outside(context, check):
         return None
+    ids = set(_rule_instruments(config.strategy))
+    same = {_decided_with(context, batch) for batch in batches} == {
+        config.decision_hash
+    }
     stored = ledger.targets(last)
-    targets = {target.contract_id: target.quantity for target in stored}
+    if same and any(
+        {target.contract_id for target in ledger.targets(name)} != ids
+        for name in (check, last)
+    ):
+        named = ' or '.join(sorted({check, last}))
+        reason = f'the targets on record of batch {named} are not complete'
+        return _Rotation(check, last, {}, frozenset(), reason)
     held = ledger_positions(
         ledger.account_orders(context.account), ledger.adjustments(context.account)
     )
-    minimum = config.limits.minimum_trade_value
-    if reserve.contract_id not in targets:
-        if not _is_full_exit(context, last, targets):
-            return None
-    elif is_reached(stored, held, minimum_trade_value=minimum):
+    if is_reached(stored, held, minimum_trade_value=config.limits.minimum_trade_value):
         return None
-    buys = [
-        [record for record in ledger.orders(batch.batch_id) if _is_buy(record)]
-        for batch in batches
-    ]
+    reason = (
+        _exhausted(context, batches)
+        if same
+        else f'batch {last} was not finished, and the configuration has changed '
+        'since; the next weekly check decides with the new one'
+    )
     return _Rotation(
         check,
         last,
-        targets,
+        {target.contract_id: target.quantity for target in stored},
         frozenset(
             record.order.contract_id
-            for records in buys
-            for record in records
+            for batch in batches
+            for record in _buys(context, batch)
             if 0 < record.filled_quantity < record.order.quantity
         ),
-        sum(
-            any(record.filled_quantity < record.order.quantity for record in records)
-            for records in buys
-        ),
+        reason,
     )
 
 
-def _is_buy(record: OrderRecord) -> bool:
-    return record.order.side is Side.BUY
+def _tell_owner(context: Context, batch: str, reason: str) -> bool:
+    """Add a reason to a batch's report, once, and tell whether it was new."""
+    path = context.config.paths.reports / f'{batch}.md'
+    line = f'{reason[0].upper()}{reason[1:]}.'
+    if path.exists() and line in path.read_text(encoding='utf-8'):
+        return False
+    append_section(path, 'Needs the owner', [line])
+    return True
 
 
-def _give_up(context: Context, rotation: _Rotation) -> Ending:
-    """Leave buys that keep failing to the owner, and say so in the report once."""
-    text = (
-        f'the buys of the weekly batch {rotation.check} did not fill on '
-        f'{rotation.failed_buys} sessions and are not tried again before the '
-        'next weekly check'
+def _with_failed_buys(context: Context, settled: Settled) -> Settled:
+    """Tell the owner about buys that have failed too often, once they are settled.
+
+    This looks at the rule's latest batch whenever a run or `settle` has
+    settled, and not at what is due next: a new weekly check may follow that
+    knows nothing of it.
+    """
+    today = context.now().date()
+    if context.config.strategy.reserve is None or not settled.clean:
+        return settled
+    recent = _concluded(context, today - timedelta(days=_RECENT_DAYS), today)
+    rule = [batch for batch in recent if not batch.manual]
+    if not rule:
+        return settled
+    last = rule[-1]
+    batches = _since_check(rule, weekly_evaluation_day(last.evaluation_day))
+    failed_last = any(
+        record.filled_quantity < record.order.quantity
+        for record in _buys(context, last)
     )
-    path = context.config.paths.reports / f'{rotation.last}.md'
-    title = 'Needs the owner'
-    if f'## {title}\n' not in path.read_text(encoding='utf-8'):
-        append_section(path, title, [text[0].upper() + text[1:] + '.'])
-    return Ending(1, f'stopped: needs the owner: {text}; see {path}')
+    reason = _exhausted(context, batches) if batches and failed_last else ''
+    if not reason:
+        return settled
+    try:
+        new = _tell_owner(context, last.batch_id, reason)
+    except OSError as error:
+        reason += f' (its report could not be written: {type(error).__name__})'
+        new = True
+    if not new:
+        return settled
+    return replace(settled, notes=(*settled.notes, f'needs the owner: {reason}'))
 
 
 def _what_is_due(context: Context, *, manual: bool) -> _Due:
@@ -389,10 +474,9 @@ def _what_is_due(context: Context, *, manual: bool) -> _Due:
     frequency = Frequency.DAILY if manual else config.strategy.frequency
     window = current_rebalance(now, frequency=frequency, cutoff_lead=lead)
     week = window.evaluation.day
-    reserve = config.strategy.reserve
-    if window.cutoff_passed and not manual and reserve is not None:
+    if window.cutoff_passed and not manual and config.strategy.reserve is not None:
         latest = current_rebalance(now, frequency=Frequency.DAILY, cutoff_lead=lead)
-        rotation = _unfinished_rotation(context, reserve, week, latest.evaluation.day)
+        rotation = _unfinished_rotation(context, week, latest.evaluation.day)
         if rotation is not None:
             return _Due(latest, week, rotation)
     return _Due(window, week)
@@ -431,8 +515,10 @@ def _find_rebalance(context: Context, *, manual: bool) -> _Due | Ending:
             f'stopped: the owner rejected batch {rejected[-1]} for the evaluation '
             f'day {day}; the schedule approves no other',
         )
-    if due.rotation is not None and due.rotation.failed_buys >= MAX_FAILED_BUYS:
-        return _give_up(context, due.rotation)
+    if due.rotation is not None and due.rotation.left_to_owner:
+        reason = due.rotation.left_to_owner
+        _tell_owner(context, due.rotation.last, reason)
+        return Ending(1, f'stopped: needs the owner: {reason}')
     return due
 
 
@@ -571,9 +657,12 @@ def _check_and_store(
         if _dividends_used(config, contract_id)
     }
     pending = context.attempt.pending if context.attempt else None
-    # An instrument taken out of the configuration since is not waited for.
+    # The reserve's own event is not waited for; any other one is, also when
+    # its instrument has left the configuration since.
     awaited = frozenset(
-        pending.contracts & with_dividends.keys() if pending is not None else ()
+        contract_id
+        for contract_id in (pending.contracts if pending is not None else ())
+        if _dividends_used(config, contract_id)
     )
     unconfirmed = bool(awaited) and not _dividends_confirmed(
         with_dividends, evaluation_day, awaited
@@ -624,19 +713,21 @@ def _check_and_store(
     return downloads, used, confirmed
 
 
-def _sizing_price(config: Config, item: _Downloaded) -> Decimal:
-    """Return the price share counts use: the latest `TRADES` close.
+def _last_close(item: _Downloaded) -> Decimal:
+    """Return the latest `TRADES` close."""
+    return closes(item.download.trades)[-1][1]
 
-    A dividend of the reserve that nobody confirmed only warns, and the step
-    may be a close that is too low, on this day or an earlier one. Unless
-    yfinance has the same close, shares are therefore counted at the highest
-    close of the last month, which can only buy too few. For a Treasury bill
-    ETF that is a fraction of a percent.
-    """
-    prices = [price for _, price in closes(item.download.trades)]
-    if item.outcome.close_confirmed or _dividends_used(config, item.contract_id):
-        return prices[-1]
-    return max(prices[-UNCONFIRMED_SESSIONS:])
+
+def _sizing_price(config: Config, item: _Downloaded) -> Decimal:
+    """Return the price share counts use; with a reserve, one that buys no too many."""
+    if config.strategy.reserve is None:
+        return _last_close(item)
+    return price_to_buy_at(
+        item.download,
+        item.outcome,
+        config.check_limits.price_tolerance,
+        dividends_used=_dividends_used(config, item.contract_id),
+    )
 
 
 def _working(orders: list[BrokerOrder]) -> tuple[dict[int, int], dict[int, int]]:
@@ -670,6 +761,8 @@ class _AccountRead:
     account: Account
     working_buys: dict[int, int]
     working_sells: dict[int, int]
+    listed_orders: frozenset[int]
+    """The instruments in which IB lists an open order, whatever is left of it."""
 
 
 _LIVE_TYPE_WORD = 'LIVE'
@@ -723,7 +816,8 @@ def _read_account(context: Context) -> _AccountRead:
     """
     broker = context.ports.broker
     positions = broker.positions()
-    buys, sells = _working(broker.open_orders())
+    orders = broker.open_orders()
+    buys, sells = _working(orders)
     summary = broker.account_summary()
     _require_paper_type(context, summary)
     if summary.currency != _CURRENCY:
@@ -733,11 +827,32 @@ def _read_account(context: Context) -> _AccountRead:
         )
         raise RunStopError(message)
     account = Account(positions, summary.cash, summary.net_value, summary.currency)
-    return _AccountRead(account, buys, sells)
+    listed = frozenset(order.contract_id for order in orders)
+    return _AccountRead(account, buys, sells, listed)
+
+
+def _require_alone(config: Config, listed: frozenset[int], *, manual: bool) -> None:
+    """Stop the rule while IB lists an order; every order of the program is final.
+
+    The other order may fill or not, and either guess can sell or buy too
+    much. The rule without a reserve and the owner's own batches count such
+    an order as if it filled, as they always did (section 4.2).
+    """
+    if listed and not manual and config.strategy.reserve is not None:
+        message = (
+            'an order the program did not send is open at IB in instrument '
+            f'{", ".join(map(str, sorted(listed)))}; the rule waits until it has ended'
+        )
+        raise OutsideActivityError(message)
 
 
 def _plan(
-    context: Context, read: _AccountRead, targets: list[Target], *, manual: bool
+    context: Context,
+    read: _AccountRead,
+    targets: list[Target],
+    capital: Decimal,
+    *,
+    manual: bool,
 ) -> OrderPlan:
     """Apply the order formula and the pre-trade checks to one reading.
 
@@ -755,18 +870,43 @@ def _plan(
             'it at IB and record that with adjust, or add it to the configuration'
         )
         raise RunStopError(message)
-    return plan_orders(
+    prices = {target.contract_id: target.price for target in targets}
+    plan = plan_orders(
         targets=net_targets(targets),
-        positions=read.account.positions,
+        positions=positions,
         working_buys=read.working_buys,
         working_sells=read.working_sells,
-        prices={target.contract_id: target.price for target in targets},
+        prices=prices,
         cash=read.account.cash,
         limits=context.config.limits,
         manual=manual,
         # A batch of the rule never sells and buys (section 4.2).
         sells_first=not manual,
     )
+    if not manual and context.config.strategy.reserve is not None:
+        _require_within_capital(plan, positions, prices, capital)
+    return plan
+
+
+def _require_within_capital(
+    plan: OrderPlan,
+    positions: dict[int, int],
+    prices: dict[int, Decimal],
+    capital: Decimal,
+) -> None:
+    """Refuse buys that with all that is held would be worth more than the capital.
+
+    The targets are made to fit. This asks the orders themselves, when they
+    are planned and again before they are sent.
+    """
+    buys = [item.value for item in plan.orders if item.order.side is Side.BUY]
+    held = sum((shares * prices[key] for key, shares in positions.items()), Decimal(0))
+    if buys and held + sum(buys) > capital:
+        message = (
+            f'the holdings and the buys would be worth {held + sum(buys):f}, more '
+            f'than the capital of {capital:f}'
+        )
+        raise RunStopError(message)
 
 
 def _weights(strategy: Strategy, *, above: bool) -> list[Weight]:
@@ -841,37 +981,30 @@ def _targets(
     )
     if reserve is None:
         return fresh, ''
-    held = _held(strategy, read)
-    if due.rotation is not None:
-        foreign = held.keys() & (read.working_buys.keys() | read.working_sells.keys())
-        if foreign:
-            # Every order of the program is final by now.
-            message = (
-                f'an order the program did not send is working in instrument '
-                f'{min(foreign)}; the follow-up batch waits until it has ended'
-            )
-            raise RunStopError(message)
-        limits = config.limits
-        room = Room(
-            capital * sum(weight.weight for weight in weights),
-            limits.cash_buffer_rate,
-            limits.minimum_trade_value,
+    held = {
+        contract_id: read.account.positions.get(contract_id, 0)
+        for contract_id in _rule_instruments(strategy)
+    }
+    rotation = due.rotation
+    if rotation is not None:
+        goal = follow_up_goal(
+            fresh, held, rotation.targets, partly_bought=rotation.partly_bought
         )
-        rotation = due.rotation
-        targets = follow_up_targets(
-            fresh,
-            held,
-            rotation.targets,
-            partly_bought=rotation.partly_bought,
-            room=room,
-        )
-        return targets, (
+        basis = (
             f'Finishes batch {rotation.last}, with the signal of batch {rotation.check}'
         )
-    if needs_rebalance(weights, held, prices, capital=capital, band=reserve.band):
-        return fresh, ''
-    kept = [replace(target, quantity=held[target.contract_id]) for target in fresh]
-    return kept, f'Weights are within the band of {reserve.band:f}: nothing to trade'
+    elif needs_rebalance(weights, held, prices, capital=capital, band=reserve.band):
+        goal, basis = fresh, ''
+    else:
+        kept = [replace(target, quantity=held[target.contract_id]) for target in fresh]
+        band = f'{reserve.band:f}'
+        return kept, f'Weights are within the band of {band}: nothing to trade'
+    room = Room(
+        capital * sum(weight.weight for weight in weights),
+        config.limits.cash_buffer_rate,
+        config.limits.minimum_trade_value,
+    )
+    return within_room(goal, held, room), basis
 
 
 def _terms(config: Config) -> OrderTerms:
@@ -880,6 +1013,15 @@ def _terms(config: Config) -> OrderTerms:
         OrderType(config.strategy.order_type),
         TimeInForce(config.strategy.time_in_force),
     )
+
+
+def _note(config: Config, basis: str, *, manual: bool) -> str:
+    """Return what a batch's first event says: who set it, or what it was decided with."""
+    if manual:
+        return 'manual target'
+    if config.strategy.reserve is None:
+        return basis
+    return '; '.join(filter(None, (f'decided with {config.decision_hash}', basis)))
 
 
 def _recorded_signal(
@@ -941,8 +1083,11 @@ def _prepare(
         )
     )
     read = _read_account(context)
+    _require_alone(config, read.listed_orders, manual=manual is not None)
     account = read.account
-    capital = _capital(config, read, prices)
+    capital = _capital(
+        config, read, {key: _last_close(item) for key, item in by_contract.items()}
+    )
     if manual is None:
         targets, basis = _targets(context, read, prices, capital, signal, due)
     else:
@@ -955,7 +1100,7 @@ def _prepare(
             Target(MANUAL_STRATEGY, contract_id, shares, prices[contract_id])
             for contract_id, shares in sorted(manual.items())
         ]
-    plan = _plan(context, read, targets, manual=manual is not None)
+    plan = _plan(context, read, targets, capital, manual=manual is not None)
     new_id = batch_id(config.label, day, ledger.next_batch_number(context.account, day))
     terms = _terms(config)
     orders = tuple(
@@ -976,7 +1121,7 @@ def _prepare(
             snapshots=tuple(used),
             targets=tuple(targets),
             orders=orders,
-            note='manual target' if manual is not None else basis,
+            note=_note(config, basis, manual=manual is not None),
         ),
         at=context.now(),
     )
@@ -1004,7 +1149,7 @@ def _prepare(
             )
         ),
     )
-    return _Prepared(new_id, window, plan, path, manual is not None)
+    return _Prepared(new_id, window, plan, path, manual is not None, account.positions)
 
 
 def _approve(context: Context, prepared: _Prepared) -> bool:
@@ -1038,7 +1183,13 @@ def _recompute(context: Context, prepared: _Prepared) -> OrderPlan:
     """Step f: plan again from the stored targets and refuse any difference."""
     ledger, name = context.ledger, prepared.batch_id
     read = _read_account(context)
-    plan = _plan(context, read, ledger.targets(name), manual=prepared.manual)
+    rule = not prepared.manual and context.config.strategy.reserve is not None
+    _require_alone(context.config, read.listed_orders, manual=prepared.manual)
+    if rule and read.account.positions != prepared.positions:
+        message = 'the positions have changed since the batch was prepared'
+        raise OutsideActivityError(message)
+    capital = ledger.batch(name).capital
+    plan = _plan(context, read, ledger.targets(name), capital, manual=prepared.manual)
     terms = _terms(context.config)
     stored = [
         (record.order.contract_id, record.order.side, record.order.quantity)
@@ -1239,13 +1390,24 @@ def _decide_and_send(context: Context, prepared: _Prepared) -> Ending:
         return _stop_batch(context, prepared, 'the run was interrupted')
 
 
+def _stop_outside(context: Context, line: str, reasons: Sequence[str]) -> Ending:
+    """End a run of the rule beside activity that is not its own, with a report."""
+    now = context.now()
+    path = context.config.paths.reports / f'run-{now.strftime(_STAMP)}.md'
+    write_report(path, stop_report(now, reasons))
+    return Ending(1, f'{line}; the reasons are in {path}')
+
+
 def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     """Run steps a to g over an open connection."""
     ledger = context.ledger
     settled = context.settle()
     say_settled(context.console, settled)
     ending = settled_ending(settled)
+    rule = manual is None and context.config.strategy.reserve is not None
     if ending is not None:
+        if rule and settled.differences:
+            return _stop_outside(context, ending.line, settled.differences)
         return ending
     blocks = ledger.blocks(context.account)
     if blocks.kill_switch:
@@ -1267,7 +1429,15 @@ def _rebalance(context: Context, manual: dict[int, int] | None) -> Ending:
     due = _find_rebalance(context, manual=manual is not None)
     if isinstance(due, Ending):
         return due
-    prepared = _prepare(context, due, manual)
+    try:
+        # Asked before anything is downloaded, and again with the account's figures.
+        listed = frozenset(
+            order.contract_id for order in context.ports.broker.open_orders()
+        )
+        _require_alone(context.config, listed, manual=manual is not None)
+        prepared = _prepare(context, due, manual)
+    except OutsideActivityError as error:
+        return _stop_outside(context, f'stopped: {error}', [str(error)])
     if isinstance(prepared, Ending):
         return prepared
     if ledger.batch(prepared.batch_id).state is BatchState.NO_ORDERS:
