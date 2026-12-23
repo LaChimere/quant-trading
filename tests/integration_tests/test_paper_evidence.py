@@ -33,10 +33,10 @@ lazy from quant_trading.common.records import DailyValue
 FRIDAY = date(2026, 12, 4)
 MONDAY = date(2026, 12, 7)
 NOW = eastern(MONDAY, '17:00')
-STATEMENT = f"""<FlexStatement accountId="{ACCOUNT}" fromDate="20261204" toDate="20261204">
+STATEMENT = f"""<FlexStatement accountId="{ACCOUNT}" fromDate="20261204" toDate="20261204" whenGenerated="20270201;120000">
 <AccountInformation currency="USD"/>
 <EquitySummaryInBase>
-<EquitySummaryByReportDateInBase reportDate="20261204" total="50000" cash="50000" stock="0"/>
+<EquitySummaryByReportDateInBase reportDate="20261204" interestAccruals="0" dividendAccruals="0" total="50000" cash="50000" stock="0"/>
 </EquitySummaryInBase>
 <ChangeInNAV startingValue="50000" endingValue="50000" commissions="0" dividends="0"
  withholdingTax="0" depositsWithdrawals="0" interest="0"
@@ -57,6 +57,15 @@ PURCHASE = (
 
 def xml(*statements: str) -> bytes:
     """Wrap one or more invented daily statements."""
+    statements = tuple(
+        row.replace(
+            '</FlexStatement>',
+            ('' if '<Trades' in row else '<Trades/>')
+            + ('' if '<CashTransactions' in row else '<CashTransactions/>')
+            + '</FlexStatement>',
+        )
+        for row in statements
+    )
     return (
         '<FlexQueryResponse type="AF"><FlexStatements>'
         + ''.join(statements)
@@ -103,7 +112,7 @@ def populated(scene: Scene) -> Path:
     trade = (
         f'<Trades><Trade conid="{SPY}" ibExecID="{fill.execution_id}" '
         f'orderReference="{order.client_order_id}" currency="USD" '
-        'levelOfDetail="EXECUTION" ibCommission="-1"/></Trades>'
+        'levelOfDetail="EXECUTION" ibCommissionCurrency="USD" ibCommission="-1"/></Trades>'
     )
     path.write_bytes(
         xml(STATEMENT, PURCHASE.replace('</FlexStatement>', trade + '</FlexStatement>'))
@@ -149,8 +158,8 @@ def test_end_to_end_with_a_missing_bar_then_a_complete_read_only_replay(tmp_path
     assert 'buy 1, sell 0, rotation 0' in result
     assert 'delay retry 1' in result
     assert 'four weeks 尚无数据' in result
-    assert 'deviation PASS' in result
-    assert 'drawdown PASS' in result
+    assert 'deviation 尚无数据' in result
+    assert 'drawdown 尚无数据' in result
     assert config.paths.ledger.read_bytes() == before
     assert ACCOUNT not in result
 
@@ -180,6 +189,7 @@ def test_legacy_ledger_rolls_back_upgrade_on_conflict_and_preserves_history(
                 capital=Decimal(20000),
                 backup=tmp_path / 'failed.bak',
             )
+    assert not (tmp_path / 'failed.bak').exists()
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('PRAGMA user_version').fetchone() == (1,)
     with closing(Ledger.open_read_only(path)) as ledger:
@@ -235,7 +245,7 @@ def test_download_restarts_after_the_last_verified_session_and_backs_up_once(
     purchase = PURCHASE.replace(
         '</FlexStatement>',
         f'<Trades><Trade conid="{SPY}" ibExecID="buy.01" orderReference="buy" '
-        'currency="USD" levelOfDetail="EXECUTION" ibCommission="-1"/></Trades></FlexStatement>',
+        'currency="USD" levelOfDetail="EXECUTION" ibCommissionCurrency="USD" ibCommission="-1"/></Trades></FlexStatement>',
     )
     service = Service(
         ACCEPTED, xml(STATEMENT), ACCEPTED, xml(STATEMENT), ACCEPTED, xml(purchase)
@@ -370,6 +380,7 @@ def test_backup_write_failure_prevents_migration(
         status, message = run(scene, *command)
     assert status == 1
     assert 'private detail' not in message
+    assert not list(path.parent.glob('*.bak'))
     with closing(scene.ledger()) as ledger:
         assert ledger.version() == 1
     status, message = run(scene, *command)
@@ -416,20 +427,27 @@ def test_nav_flows_accruals_and_refunds(tmp_path: Path):
         .replace('changeInDividendAccruals="0"', 'changeInDividendAccruals="-10"')
         .replace(
             '<ChangeInDividendAccruals/>',
-            f'<ChangeInDividendAccruals><ChangeInDividendAccrual conid="{SPY}" exDate="20261204" quantity="10"/></ChangeInDividendAccruals>',
+            f'<ChangeInDividendAccruals><ChangeInDividendAccrual conid="{SPY}" exDate="20261204" quantity="10" code="Po" payDate="20261207" grossAmount="10" tax="0" currency="USD"/></ChangeInDividendAccruals>',
         )
     )
     (row,) = activity_days(xml(statement), ACCOUNT)
     row = replace(row, capital=Decimal(50000))
     assert row.ex_contracts == {SPY}
     assert replay([row], [], tmp_path)[0].model == 50002
-    first = replace(row, nav=Decimal(90000), cash=Decimal(90010), flows=Decimal(50000))
+    first = replace(
+        row,
+        nav=Decimal(90000),
+        cash=Decimal(90000),
+        flows=Decimal(50000),
+        dividend_change=Decimal(0),
+    )
     second = replace(
         row,
         day=MONDAY,
         opening=first.nav,
         nav=Decimal(40000),
-        cash=Decimal(40020),
+        cash=Decimal(40000),
+        dividend_change=Decimal(0),
         flows=Decimal(-50000),
     )
     assert drawdown([first, second]) == Decimal('0.2')
@@ -489,26 +507,48 @@ def test_four_weeks_checks_every_due_job_and_differences(tmp_path: Path):
 
 
 def test_rotations_require_a_later_batch_of_the_same_signal():
-    """Friday to Wednesday spans three sessions. Neither leg can be used twice."""
-    sale = Execution(FRIDAY, 'one', SPY, -1, 0, at_open=True, complete=True)
-    buy = Execution(MONDAY, 'two', 2, 5, 5, at_open=True, complete=True, follows='one')
-    third = replace(buy, day=date(2026, 12, 9))
-    assert paper._rotations([buy, sale, third], SPY, 2) == {MONDAY: False}
-    assert paper._rotations([sale, third], SPY, 2) == {third.day: False}
-    assert paper._rotations([sale, replace(buy, follows=None)], SPY, 2) == {
-        MONDAY: True
-    }
+    """The reserve remains positive when a signal switches back to SPY."""
+    previous = paper.Decision(date(2026, 11, 27), 'before', 0)
+    current = paper.Decision(FRIDAY, 'one', 10)
+    decisions = [previous, current]
+    sale = Execution(MONDAY, 'one', 2, -5, 2, at_open=True, complete=True)
+    buy = Execution(
+        date(2026, 12, 8),
+        'two',
+        SPY,
+        10,
+        10,
+        at_open=True,
+        complete=True,
+        follows='one',
+    )
+    third = replace(buy, day=date(2026, 12, 10))
+    assert paper._rotations([buy, sale, third], SPY, 2, decisions) == {buy.day}
+    assert paper._rotations([sale, third], SPY, 2, decisions) == {third.day}
     for invalid in (
-        replace(buy, day=FRIDAY),
+        replace(buy, day=MONDAY),
         replace(buy, batch='one'),
-        replace(buy, day=date(2026, 12, 10)),
+        replace(buy, day=date(2026, 12, 11)),
         replace(buy, complete=False),
         replace(buy, manual=True),
         replace(buy, follows='other'),
         replace(buy, strategies=frozenset({'other'})),
-        replace(buy, contract=SPY),
+        replace(buy, contract=2),
     ):
-        assert not paper._rotations([sale, invalid], SPY, 2)
+        assert not paper._rotations([sale, invalid], SPY, 2, decisions)
+    assert not paper._rotations(
+        [sale, buy], SPY, 2, [replace(previous, spy=8), current]
+    )
+    assert not paper._rotations(
+        [sale, buy], SPY, 2, [replace(previous, day=date(2026, 11, 20)), current]
+    )
+    exit_spy = replace(sale, contract=SPY, target=0)
+    reserve = replace(buy, contract=2)
+    leaving = [replace(previous, spy=10), replace(current, spy=0)]
+    assert paper._rotations([exit_spy, reserve], SPY, 2, leaving) == {buy.day}
+    assert not paper._rotations(
+        [replace(exit_spy, target=8), reserve], SPY, 2, decisions
+    )
 
 
 def test_replay_charges_each_leg_once_and_respects_closing_orders(tmp_path: Path):
@@ -547,7 +587,7 @@ def test_missing_launch_day_prevents_shortening_the_measurement_period(tmp_path:
     report.write_bytes(xml(PURCHASE))
     command = ('paper-backfill', '--since', str(FRIDAY), '--flex', str(report))
     assert 'first gap 2026-12-04' in run(scene, *command)[1]
-    assert 'first missing session 2026-12-04' in run(scene, 'paper-replay')[1]
+    assert 'missing Activity statement on 2026-12-04' in run(scene, 'paper-replay')[1]
     assert run(scene, 'paper-readiness')[1].count('尚无数据') == 5
     assert (
         run(scene, 'paper-backfill', '--since', str(MONDAY), '--flex', str(report))[0]
@@ -567,29 +607,39 @@ def test_missing_launch_day_prevents_shortening_the_measurement_period(tmp_path:
 def test_gate_limits_are_inclusive(tmp_path: Path, nav: str, deviation: str, loss: str):
     """Buying 50 at 100 costs one dollar, leaving a model NAV of 49,999."""
     config = load_config(Scene(tmp_path).config)
-    config.paths.snapshots.mkdir(parents=True)
-    write_snapshot(
-        config.paths.snapshots,
-        contract_id=SPY,
-        series=Series.TRADES,
-        bars=[Bar(FRIDAY, Decimal(100), Decimal(100), Decimal(100), Decimal(100))],
-        downloaded_at=NOW,
-    )
-    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
-    value = replace(
-        first,
-        nav=Decimal(nav),
-        cash=Decimal(nav) - 5000,
-        stock=Decimal(5000),
-        capital=Decimal(50000),
-    )
-    trade = Execution(FRIDAY, 'one', SPY, 50, 50, at_open=True, complete=True)
-    data = paper.Evidence(
-        exchange_sessions(FRIDAY, FRIDAY), [value], [trade], '', [], 0
-    )
+    data = observation(Decimal(nav))
     lines = paper._readiness(data, config, None, NOW)
     assert f'deviation {deviation}' in lines
     assert f'drawdown {loss}' in lines
+
+
+def observation(nav: Decimal) -> paper.Evidence:
+    """Twenty sessions and two distinct filled rule orders, each costing fifty cents."""
+    sessions = exchange_sessions(date(2026, 11, 2), FRIDAY)[:20]
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    previous = first.opening
+    values: list[DailyValue] = []
+    for index, session in enumerate(sessions):
+        ending = Decimal('49999.5') if not index else nav
+        stock = Decimal(2500 if not index else 5000)
+        values.append(
+            replace(
+                first,
+                day=session.day,
+                opening=previous,
+                nav=ending,
+                cash=ending - stock,
+                stock=stock,
+                capital=Decimal(50000),
+            )
+        )
+        previous = ending
+    trades = [
+        Execution(sessions[0].day, 'one', SPY, 25, 25, at_open=True, complete=True),
+        Execution(sessions[1].day, 'two', SPY, 25, 50, at_open=True, complete=True),
+    ]
+    prices = {SPY: {s.day: (Decimal(100), Decimal(100)) for s in sessions}}
+    return paper.Evidence(sessions, values, trades, '', [], 0, prices=prices)
 
 
 def test_idle_cash_cannot_hide_a_strategy_loss_or_price_gap(tmp_path: Path):
@@ -617,8 +667,9 @@ def test_idle_cash_cannot_hide_a_strategy_loss_or_price_gap(tmp_path: Path):
         exchange_sessions(FRIDAY, FRIDAY), [value], [trade], '', [], 0
     )
     lines = paper._readiness(data, config, None, NOW)
-    assert 'strategy deviation FAIL' in lines
-    assert 'strategy drawdown FAIL | 21.0000%' in lines
+    assert 'strategy deviation 尚无数据' in lines
+    assert 'strategy drawdown 尚无数据' in lines
+    assert drawdown([value]) == Decimal('0.21')
     (comparison,) = replay([value], [trade], config.paths.snapshots)
     assert comparison.actual == 15800
     assert comparison.model == 15996
@@ -751,7 +802,7 @@ def test_commissions_match_each_leg_and_cannot_move_to_another_order(tmp_path: P
                 '</FlexStatement>',
                 f'<Trades><Trade conid="{contract}" ibExecID="{reference}.01" '
                 f'orderReference="{reference}" currency="USD" levelOfDetail="EXECUTION" '
-                'ibCommission="-1"/></Trades></FlexStatement>',
+                'ibCommissionCurrency="USD" ibCommission="-1"/></Trades></FlexStatement>',
             )
         )
 
@@ -798,3 +849,516 @@ def test_commissions_match_each_leg_and_cannot_move_to_another_order(tmp_path: P
     assert 'unmatched commission' in detail_gap(
         recorded, [replace(trades[0], order='buy'), trades[1]]
     )
+
+
+def test_missing_commission_detail_cannot_pass_the_first_check(tmp_path: Path):
+    """The verdict must consult detail_gap even with every daily total present."""
+    cfg = load_config(Scene(tmp_path).config)
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    row = replace(first, capital=cfg.capital_cap, commissions=Decimal(-1))
+    data = paper.Evidence(exchange_sessions(FRIDAY, FRIDAY), [row], [], '', [], 0)
+    assert 'daily records 尚无数据' in paper._readiness(data, cfg, None, NOW)
+
+
+def test_a_settle_only_run_is_not_a_successful_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A tick with exit zero but no evaluation cannot be counted."""
+    from quant_trading.run import cli
+    from quant_trading.run.rebalance import Ending
+
+    scene = Scene(tmp_path)
+    scene.set_clock(eastern(FRIDAY, '16:12'))
+    cfg = load_config(scene.config)
+    cfg.paths.ledger.parent.mkdir()
+    Ledger.create(cfg.paths.ledger).close()
+    monkeypatch.setattr(cli, '_locked', Mock(return_value=Ending(0, 'settled only')))
+    assert (
+        simulated.run([str(scene.sim), 'scheduled', '--config', str(scene.config)]) == 0
+    )
+    with closing(scene.ledger()) as ledger:
+        assert not ledger.paper_jobs(ACCOUNT)[0].succeeded
+
+
+def test_discontinuous_nav_prevents_a_clean_report(tmp_path: Path):
+    """A Monday opening must agree with the preceding Friday."""
+    cfg = load_config(Scene(tmp_path).config)
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    friday = replace(first, capital=cfg.capital_cap)
+    monday = replace(friday, day=MONDAY, opening=Decimal(49999))
+    data = paper.Evidence(
+        exchange_sessions(FRIDAY, MONDAY), [friday, monday], [], '', [], 0
+    )
+    assert 'opening NAV mismatch on 2026-12-07' in paper._readiness(
+        data, cfg, None, NOW
+    )
+
+
+def test_an_ambiguous_tax_refund_stays_unmatched():
+    """Two debits with the same action cannot be picked by their order."""
+    from quant_trading.common.records import Distribution
+
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    debit = Distribution(SPY, 'cash', FRIDAY, Decimal(0), Decimal(-1), action='event')
+    credit = replace(debit, withholding=Decimal(1))
+    (refund,) = refunds([replace(first, distributions=(debit, debit, credit))])
+    assert refund.original is None
+
+
+def test_reversal_never_counts_as_an_ex_date():
+    """The ex date may also have a reversal."""
+    text = STATEMENT.replace(
+        '<ChangeInDividendAccruals/>',
+        '<ChangeInDividendAccruals><ChangeInDividendAccrual conid="2" currency="USD" '
+        'exDate="20261204" payDate="20261207" grossAmount="-10" tax="-3" '
+        'quantity="1" code="Re"/></ChangeInDividendAccruals>',
+    )
+    (row,) = activity_days(xml(text), ACCOUNT)
+    assert row.ex_contracts == frozenset()
+
+
+def test_missing_actual_position_is_not_a_replay(tmp_path: Path):
+    """A filled order needs a corresponding actual position."""
+    from quant_trading.ledger.performance import MissingEvidenceError
+
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    write_snapshot(
+        tmp_path,
+        contract_id=SPY,
+        series=Series.TRADES,
+        bars=[Bar(FRIDAY, *[Decimal(100)] * 4)],
+        downloaded_at=NOW,
+    )
+    trade = Execution(FRIDAY, 'one', SPY, 1, 1, at_open=True, complete=True)
+    with pytest.raises(MissingEvidenceError, match='position'):
+        replay([replace(first, capital=Decimal(20000))], [trade], tmp_path)
+
+
+@pytest.mark.parametrize('filled', [0, 10])
+def test_missed_or_partial_exit_replays_the_target(tmp_path: Path, filled: int):
+    """The model exits fully. The actual account keeps the missed shares through a fall."""
+    data = observation(Decimal('49999'))
+    sell_day = data.sessions[2].day
+    sale = Execution(sell_day, 'three', SPY, -filled, 0, at_open=True, complete=False)
+    values = data.values[:2]
+    previous = values[-1].nav
+    for value in data.values[2:]:
+        nav = Decimal(49999 - (50 - filled) * 20)
+        values.append(
+            replace(
+                value,
+                opening=previous,
+                nav=nav,
+                cash=Decimal(44999 + filled * 100),
+                stock=Decimal((50 - filled) * 80),
+            )
+        )
+        previous = nav
+    assert data.prices is not None
+    for session in data.sessions[2:]:
+        data.prices[SPY][session.day] = (Decimal(100), Decimal(80))
+    data = replace(data, trades=[*data.trades, sale], values=values)
+    rows, issue = paper._compare(data, tmp_path)
+    assert issue == ''
+    assert rows[-1].model == 49998
+    assert rows[-1].actual == 49999 - (50 - filled) * 20
+    assert abs(rows[-1].cumulative) > Decimal('0.01')
+    cfg = load_config(Scene(tmp_path).config)
+    assert 'deviation 尚无数据' in paper._readiness(data, cfg, None, NOW)
+
+
+def test_peak_deviation_survives_recovery_and_minimum_history(tmp_path: Path):
+    """Only a complete 20-session period and two rule fills can yield a verdict."""
+    cfg = load_config(Scene(tmp_path).config)
+    data = observation(Decimal(49999))
+    values = data.values.copy()
+    values[4] = replace(values[4], nav=Decimal(48999), cash=Decimal(43999))
+    values[5] = replace(values[5], opening=Decimal(48999))
+    full = replace(data, values=values)
+    result = paper._readiness(full, cfg, None, NOW)
+    assert 'strategy deviation FAIL' in result
+    assert f'on {values[4].day}' in result
+    assert 'strategy drawdown PASS' in result
+    assert 'strategy deviation 尚无数据' in paper._readiness(
+        replace(data, open_rule=True), cfg, None, NOW
+    )
+    short = replace(full, values=values[:-1], sessions=data.sessions[:-1])
+    manual = replace(
+        full, trades=[data.trades[0], replace(data.trades[1], manual=True)]
+    )
+    for sample in (short, manual):
+        lines = paper._readiness(sample, cfg, None, NOW)
+        assert 'strategy deviation 尚无数据' in lines
+        assert 'strategy drawdown 尚无数据' in lines
+
+
+@pytest.mark.parametrize('balance', ['2500', '-2500'])
+def test_opening_accrual_is_neither_a_loss_nor_a_gain(tmp_path: Path, balance: str):
+    """Opening NAV includes unposted interest. Only opening cash earns an allocation."""
+    text = STATEMENT.replace(
+        'interestAccruals="0"', f'interestAccruals="{balance}"'
+    ).replace('cash="50000"', f'cash="{50000 - Decimal(balance)}"')
+    (row,) = activity_days(xml(text), ACCOUNT)
+    values = [replace(row, capital=Decimal(20000))]
+    assert strategy_days(values)[0].nav == 20000
+    assert replay(values, [], tmp_path)[0].cumulative == 0
+    assert drawdown(values) == 0
+
+
+def test_wrong_historical_cap_is_refused_before_any_insert(tmp_path: Path):
+    """A weekend configuration change cannot inflate the previous Friday's capital."""
+    scene = Scene(tmp_path)
+    report = populated(scene)
+    scene.config.write_text(
+        scene.config.read_text().replace('cap = "20000"', 'cap = "80000"')
+    )
+    status, result = run(
+        scene, 'paper-backfill', '--since', str(FRIDAY), '--flex', str(report)
+    )
+    assert status == 1
+    assert 'capital cap conflicts' in result
+    with closing(scene.ledger()) as ledger:
+        assert ledger.daily_values(ACCOUNT) == {}
+
+
+def test_complete_sections_can_enrich_an_existing_accrual(tmp_path: Path):
+    """A second download can add missing payments without duplicating the reversal."""
+    from quant_trading.ledger.income import missing_detail
+
+    text = (
+        STATEMENT.replace('dividends="0"', 'dividends="10"')
+        .replace('withholdingTax="0"', 'withholdingTax="-3"')
+        .replace('changeInDividendAccruals="0"', 'changeInDividendAccruals="-7"')
+        .replace(
+            '<ChangeInDividendAccruals/>',
+            '<ChangeInDividendAccruals><ChangeInDividendAccrual currency="USD" conid="2" '
+            'exDate="20261130" payDate="20261204" grossAmount="-10" tax="-3" quantity="5" code="Re"/></ChangeInDividendAccruals>',
+        )
+    )
+    payments = (
+        '<CashTransactions><CashTransaction type="Dividends" conid="2" amount="10" currency="USD" dateTime="20261204"/>'
+        '<CashTransaction type="Withholding Tax" conid="2" amount="-3" currency="USD" dateTime="20261204"/></CashTransactions>'
+    )
+    partial_row = activity_days(xml(text).replace(b'<CashTransactions/>', b''), ACCOUNT)
+    full = activity_days(
+        xml(text.replace('</FlexStatement>', payments + '</FlexStatement>')), ACCOUNT
+    )
+    with closing(Ledger.create(tmp_path / 'book')) as ledger:
+        ledger.backfill(ACCOUNT, FRIDAY, partial_row, capital=Decimal(20000))
+        assert missing_detail(ledger.daily_values(ACCOUNT)[FRIDAY])
+        assert ledger.backfill(ACCOUNT, FRIDAY, full, capital=Decimal(20000)) == 1
+        assert ledger.backfill(ACCOUNT, FRIDAY, full, capital=Decimal(20000)) == 0
+        row = ledger.daily_values(ACCOUNT)[FRIDAY]
+        assert len(row.distributions) == 3
+        assert not missing_detail(row)
+        assert detail_gap([row], []) == ''
+        (monday,) = activity_days(
+            xml(STATEMENT.replace('20261204', '20261207')), ACCOUNT
+        )
+        ledger.backfill(
+            ACCOUNT,
+            FRIDAY,
+            [replace(monday, ex_contracts=None)],
+            capital=Decimal(20000),
+        )
+        assert missing_detail(ledger.daily_values(ACCOUNT)[MONDAY])
+        assert ledger.backfill(ACCOUNT, FRIDAY, [monday], capital=Decimal(20000)) == 1
+        assert not missing_detail(ledger.daily_values(ACCOUNT)[MONDAY])
+
+
+@pytest.mark.parametrize(
+    ('field', 'replacement', 'reason'),
+    [
+        ('20270201;120000', '20261204;120000', 'later Eastern date'),
+        (' whenGenerated="20270201;120000"', '', 'whenGenerated'),
+        ('cash="50000"', 'cash="49999"', 'differs from NAV'),
+        ('interestAccruals="0"', '', 'interestAccruals'),
+        ('commissions="0"', 'commissions="1"', 'positive'),
+        ('interest="0"', 'interest="0" otherFees="-1"', 'otherFees'),
+        (
+            '</FlexStatement>',
+            '<CashTransactions><CashTransaction type="Payment In Lieu Of Dividends"/></CashTransactions></FlexStatement>',
+            'payment in lieu',
+        ),
+        (
+            '</FlexStatement>',
+            '<Trades><Trade levelOfDetail="EXECUTION" currency="USD" ibCommissionCurrency="EUR"/></Trades></FlexStatement>',
+            'Commission in USD',
+        ),
+    ],
+)
+def test_deployment_assumptions_have_specific_errors(
+    field: str, replacement: str, reason: str
+):
+    """Bad timestamps, NAV components, unmodeled payments and commissions stop visibly."""
+    with pytest.raises(FlexError, match=reason):
+        activity_days(xml(STATEMENT.replace(field, replacement)), ACCOUNT)
+
+
+def test_daily_bars_are_isolated_and_the_common_cutoff_is_visible(tmp_path: Path):
+    """The next settle saves Monday, excluding Tuesday's open bar from the price history."""
+    from quant_trading.data.snapshots import read_snapshot, snapshots
+
+    scene = Scene(tmp_path)
+    report = populated(scene)
+    status, _ = run(
+        scene, 'paper-backfill', '--since', str(FRIDAY), '--flex', str(report)
+    )
+    assert status == 0
+    cfg = load_config(scene.config)
+    before = snapshots(cfg.paths.snapshots, SPY, Series.TRADES)
+    assert 'cutoff 2026-12-04 ET' in run(scene, 'paper-readiness')[1]
+    today = date(2026, 12, 8)
+    scene.set_closes(rising(today, top=Decimal('432.50')))
+    scene.set_clock(eastern(today, '09:41'))
+    assert scene.run('scheduled').status == 0
+    assert snapshots(cfg.paths.snapshots, SPY, Series.TRADES) == before
+    captured = snapshots(cfg.paths.snapshots / 'paper-days', SPY, Series.TRADES)
+    assert read_snapshot(captured[-1].path).get_column('day').to_list()[-1] == MONDAY
+    assert 'cutoff 2026-12-07 ET' in run(scene, 'paper-replay')[1]
+
+
+def test_interrupted_activity_download_preserves_successful_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A forced exit in the importer cannot erase the successful job or retry decision."""
+    scene = Scene(tmp_path)
+    scene.config.write_text(
+        scene.config.read_text() + f'activity_query_id = "{QUERY}"\n'
+    )
+    scene.set_closes(rising(FRIDAY))
+    scene.set_clock(eastern(FRIDAY, '16:12'))
+    tick = [str(scene.sim), 'scheduled', '--config', str(scene.config)]
+    assert simulated.run(tick) == 0
+    run_auction(scene.sim, at=eastern(MONDAY, '09:30'), price=Decimal(431))
+    scene.set_clock(eastern(MONDAY, '09:41'))
+    source = Mock()
+    source.activity.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(paper, 'activity_source', Mock(return_value=source))
+    assert simulated.run(tick) == 1
+    assert simulated.run(tick) == 0
+    source.activity.assert_called_once()
+    with closing(scene.ledger()) as ledger:
+        assert [(j.job, j.succeeded) for j in ledger.paper_jobs(ACCOUNT)] == [
+            ('run', True),
+            ('settle', True),
+        ]
+
+
+def test_trading_hash_ignores_reporting_but_tracks_limits(tmp_path: Path):
+    """Adding an Activity query ID cannot erase four weeks of evidence."""
+    scene = Scene(tmp_path)
+    original = load_config(scene.config)
+    scene.config.write_text(
+        scene.config.read_text() + f'activity_query_id = "{QUERY}"\n'
+    )
+    updated = load_config(scene.config)
+    assert updated.file_hash != original.file_hash
+    assert updated.trading_hash == original.trading_hash
+    assert (
+        replace(updated, capital_cap=Decimal(10000)).trading_hash
+        != original.trading_hash
+    )
+    assert (
+        replace(updated, limits=replace(updated.limits, max_orders=2)).trading_hash
+        != original.trading_hash
+    )
+
+
+def test_early_close_needs_a_timely_run_and_manual_counts_are_separate(tmp_path: Path):
+    """Neither morning success nor a late evaluation exercises the early-close path."""
+    config = load_config(Scene(tmp_path, second_instrument=True).config)
+    day = date(2026, 11, 27)
+    settle = PaperJob(
+        'settle',
+        day,
+        eastern(day, '10:00'),
+        eastern(day, '10:01'),
+        succeeded=True,
+        delayed=False,
+        config_hash=config.trading_hash,
+    )
+    early = replace(
+        settle, job='run', started=eastern(day, '13:12'), finished=eastern(day, '13:13')
+    )
+    manual = Execution(
+        day, 'manual', SPY, 1, 1, at_open=True, complete=True, manual=True
+    )
+    data = paper.Evidence(
+        exchange_sessions(day, day),
+        [],
+        [manual],
+        '',
+        [settle, replace(early, succeeded=False)],
+        0,
+    )
+    detail = paper._paths(data, config, 'QQQ')
+    assert 'rule buy 0' in detail
+    assert 'manual buy 1' in detail
+    assert 'early close 0' in detail
+    assert 'early close 1' in paper._paths(replace(data, jobs=[early]), config, 'QQQ')
+    late = replace(early, finished=eastern(date(2026, 11, 30), '09:28'))
+    assert 'early close 0' in paper._paths(replace(data, jobs=[late]), config, 'QQQ')
+
+
+def test_ex_date_uses_the_posting_event_date_across_sessions(tmp_path: Path):
+    """An accrual reported before ex date counts only when the ex date has arrived."""
+    cfg = load_config(Scene(tmp_path).config)
+    text = STATEMENT.replace(
+        '<ChangeInDividendAccruals/>',
+        f'<ChangeInDividendAccruals><ChangeInDividendAccrual conid="{SPY}" currency="USD" '
+        'exDate="20261207" payDate="20261208" grossAmount="10" tax="3" quantity="1" '
+        'code="Po"/></ChangeInDividendAccruals>',
+    )
+    (row,) = activity_days(xml(text), ACCOUNT)
+    data = paper.Evidence(exchange_sessions(FRIDAY, FRIDAY), [row], [], '', [], 0)
+    assert 'SPY ex 0' in paper._paths(data, cfg, None)
+    later = replace(data, sessions=exchange_sessions(FRIDAY, MONDAY))
+    result = paper._paths(later, cfg, None)
+    assert 'SPY ex 1' in result
+    assert 'posting date differs' in result
+
+
+def test_the_two_rotations_must_include_a_rule_flip(tmp_path: Path):
+    """Two drills alone cannot satisfy the path gate, even with all market events."""
+    from quant_trading.common.records import Distribution
+
+    cfg = load_config(Scene(tmp_path, second_instrument=True).config)
+    reserve = cfg.instruments[1].contract_id
+    sessions = exchange_sessions(date(2026, 11, 20), date(2026, 12, 24))
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    rows: list[DailyValue] = []
+    jobs: list[PaperJob] = []
+    for session in sessions:
+        day = session.day
+        events = tuple(
+            Distribution(
+                contract, 'accrual', day, Decimal(1), Decimal(0), ex_date=day, code='Po'
+            )
+            for contract in (SPY, reserve)
+        )
+        rows.append(
+            replace(
+                first,
+                day=day,
+                capital=cfg.capital_cap,
+                ex_contracts=frozenset({SPY, reserve}),
+                distributions=events,
+            )
+        )
+        if session.closes.astimezone(paper.REPORT_ZONE).hour < 16:
+            jobs.extend(
+                [
+                    PaperJob(
+                        'run',
+                        day,
+                        eastern(day, '13:12'),
+                        eastern(day, '13:13'),
+                        succeeded=False,
+                        delayed=True,
+                        config_hash=cfg.trading_hash,
+                    ),
+                    PaperJob(
+                        'run',
+                        day,
+                        eastern(day, '13:45'),
+                        eastern(day, '13:46'),
+                        succeeded=True,
+                        delayed=False,
+                        config_hash=cfg.trading_hash,
+                    ),
+                ]
+            )
+    sale = Execution(
+        MONDAY, 'check', reserve, -10, 1, at_open=True, complete=True, manual=True
+    )
+    buy = Execution(
+        date(2026, 12, 8),
+        'follow',
+        SPY,
+        10,
+        10,
+        at_open=True,
+        complete=True,
+        manual=True,
+        follows='check',
+    )
+    second = [
+        replace(sale, day=date(2026, 12, 14), batch='sell', contract=SPY, target=0),
+        replace(buy, day=date(2026, 12, 15), batch='buy', contract=reserve),
+    ]
+    decisions = [
+        paper.Decision(date(2026, 11, 27), 'prior', 0),
+        paper.Decision(FRIDAY, 'check', 10),
+    ]
+    data = paper.Evidence(
+        sessions, rows, [sale, buy, *second], '', jobs, 0, decisions=decisions
+    )
+    assert 'paths (>=2) FAIL' in paper._paths(data, cfg, 'QQQ')
+    mixed = replace(
+        data, trades=[replace(sale, manual=False), replace(buy, manual=False), *second]
+    )
+    assert 'paths (>=2) PASS' in paper._paths(mixed, cfg, 'QQQ')
+
+
+def test_an_interior_gap_is_not_a_shorter_observation_window():
+    """A missing day in the middle must remain visible even with a later bar."""
+    data = observation(Decimal(49999))
+    assert data.prices is not None
+    missing = data.sessions[3].day
+    data.prices[SPY].pop(missing)
+    sessions, note = paper._cutoff(
+        data.sessions, {row.day: row for row in data.values}, data.prices
+    )
+    assert sessions == data.sessions
+    assert note == ''
+    assert data.gap() == f'missing TRADES bar on {missing}'
+
+
+def test_a_nav_limited_batch_does_not_require_a_cap_equal_to_nav(tmp_path: Path):
+    """The batch holds invested capital, which can be below the configured cap."""
+    from tests.unit_tests.ledger.test_store import NOW as PREPARED
+    from tests.unit_tests.ledger.test_store import new_batch
+
+    batch = new_batch(capital=Decimal(50000))
+    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+    with closing(Ledger.create(tmp_path / 'ledger')) as ledger:
+        ledger.create_batch(batch, at=PREPARED)
+        row = replace(first, day=batch.evaluation_day)
+        assert ledger.backfill(ACCOUNT, row.day, [row], capital=Decimal(80000)) == 1
+
+
+def test_an_incomplete_v3_history_requires_final_activity_proof(tmp_path: Path):
+    """Generation and accrual data must be supplied before v3 summaries can pass."""
+    from quant_trading.ledger.store import DETAIL_SCHEMA
+
+    path = tmp_path / 'old'
+    with closing(sqlite3.connect(path)) as database:
+        database.executescript(DETAIL_SCHEMA)
+        database.execute('PRAGMA user_version=3')
+        database.execute(
+            'INSERT INTO paper_launch VALUES (?,?)', (ACCOUNT, str(FRIDAY))
+        )
+        database.execute(
+            'INSERT INTO paper_day VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (ACCOUNT, str(FRIDAY), '50000', '50000', '50000', *(['0'] * 8), ''),
+        )
+        database.execute(
+            'INSERT INTO paper_cap VALUES (?,?,?)', (ACCOUNT, str(FRIDAY), '20000')
+        )
+        database.commit()
+    with closing(Ledger.open(path)) as ledger:
+        old = ledger.daily_values(ACCOUNT)[FRIDAY]
+        evidence = paper.Evidence(
+            exchange_sessions(FRIDAY, FRIDAY), [old], [], '', [], 0
+        )
+        assert 'generation time' in evidence.gap()
+        ledger.backfill(
+            ACCOUNT,
+            FRIDAY,
+            activity_days(xml(STATEMENT), ACCOUNT),
+            capital=Decimal(20000),
+            backup=tmp_path / 'backup',
+        )
+        assert ledger.version() == 4
+        assert ledger.daily_values(ACCOUNT)[FRIDAY].generated is not None

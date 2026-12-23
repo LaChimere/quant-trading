@@ -6,12 +6,13 @@ arrive as a float. The file's version and hash go into every batch.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -143,6 +144,26 @@ class Config:
     flex_period_days: int
     activity_query_id: str | None = field(default=None, repr=False)
 
+    @property
+    def trading_hash(self) -> str:
+        """Identify trading decisions independent of reporting or connection settings."""
+        limits = asdict(self.limits)
+        limits.pop('instruments')  # Already represented by the sorted instrument list.
+        fields = (
+            asdict(self.strategy),
+            [
+                asdict(item)
+                for item in sorted(self.instruments, key=lambda item: item.contract_id)
+            ],
+            self.capital_cap,
+            limits,
+            asdict(self.timing),
+            asdict(self.check_limits),
+            self.history_years,
+        )
+        data = json.dumps(fields, sort_keys=True, default=_setting)
+        return hashlib.sha256(data.encode()).hexdigest()
+
     def instrument(self, contract_id: int) -> Instrument:
         """Return a configured instrument."""
         for instrument in self.instruments:
@@ -150,6 +171,11 @@ class Config:
                 return instrument
         message = f'instrument {contract_id} is not in the configuration'
         raise ConfigError(message)
+
+
+def _setting(value: object) -> str:
+    """Compare numeric settings by value, independent of TOML decimal spelling."""
+    return str(value.normalize()) if isinstance(value, Decimal) else str(value)
 
 
 class _Table:

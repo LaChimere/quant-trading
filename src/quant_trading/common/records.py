@@ -55,6 +55,11 @@ class DailyValue:
     fees: tuple[Commission, ...] = ()
     capital: Decimal | None = None
     """The configured cap when the statement was first attributed."""
+    generated: datetime | None = None
+    interest_balance: Decimal | None = None
+    dividend_balance: Decimal | None = None
+    cash_section: bool = False
+    trades_section: bool = False
 
 
 @dataclass(frozen=True, slots=True)

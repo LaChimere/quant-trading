@@ -36,6 +36,7 @@ class Execution:
     strategies: frozenset[str] = frozenset()
     order: str = ''
     executions: tuple[str, ...] = ()
+    signal_batch: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,11 @@ def _execution(
         if note.startswith('Follows batch ')
         else None
     )
+    signal_batch = None
+    if note.startswith('Finishes batch '):
+        follows, _, signal_batch = note.removeprefix('Finishes batch ').partition(
+            ', with the signal of batch '
+        )
     return Execution(
         day,
         record.batch_id,
@@ -101,6 +107,7 @@ def _execution(
         executions=tuple(fill.execution_id for fill in fills),
         manual=manual,
         follows=follows,
+        signal_batch=signal_batch,
         strategies=frozenset(
             t.strategy_id for t in approved if t.contract_id == contract
         ),
@@ -120,7 +127,11 @@ def executions(
         if batch.state is not BatchState.CLOSED:
             issue = f'unsettled batch for {batch.fill_session}'
             continue
-        if not record.filled_quantity and not ledger.fills(record.client_order_id):
+        if (
+            batch.manual
+            and not record.filled_quantity
+            and not ledger.fills(record.client_order_id)
+        ):
             continue
         try:
             result.append(
@@ -136,12 +147,18 @@ def executions(
     return result, issue
 
 
-def _prices(
+def prices_for(
     folder: Path, contract: int, first: date
 ) -> dict[date, tuple[Decimal, Decimal]]:
     """Prefer the earliest available final download for each day across rolling histories."""
     prices: dict[date, tuple[Decimal, Decimal]] = {}
-    history = snapshots(folder, contract, Series.TRADES) if folder.is_dir() else []
+    history = [
+        ref
+        for directory in (folder, folder / 'paper-days')
+        if directory.is_dir()
+        for ref in snapshots(directory, contract, Series.TRADES)
+    ]
+    history.sort(key=lambda ref: ref.downloaded_at)
     for ref in history:
         if ref.downloaded_at.astimezone(REPORT_ZONE).date() < first:
             continue
@@ -172,7 +189,15 @@ class StrategyDay:
 def strategy_days(values: list[DailyValue]) -> list[StrategyDay]:
     """Strip external flows and idle interest. Allocate a cap change before returns."""
     result: list[StrategyDay] = []
-    total_cash = values[0].opening
+    first = values[0]
+    if first.interest_balance is None or first.dividend_balance is None:
+        message = 'opening cash requires interestAccruals and dividendAccruals'
+        raise MissingEvidenceError(message)
+    total_cash = (
+        first.opening
+        - (first.interest_balance - first.interest_change)
+        - (first.dividend_balance - first.dividend_change)
+    )
     cash = nav = cap = accrued = Decimal(0)
     for value in values:
         if value.capital is None:
@@ -214,18 +239,44 @@ def drawdown(values: list[DailyValue]) -> Decimal:
     return worst
 
 
+type Prices = dict[int, dict[date, tuple[Decimal, Decimal]]]
+
+
+def _trade_cash(
+    trade: Execution, actual: Counter[int], model: Counter[int], prices: Prices
+) -> Decimal:
+    """Rebalance the model independently of partial, expired or cancelled fills."""
+    contract = trade.contract
+    delta = trade.target - actual[contract]
+    if trade.shares and (delta * trade.shares <= 0 or abs(trade.shares) > abs(delta)):
+        message = f'fill inconsistent with target on {trade.day}'
+        raise MissingEvidenceError(message)
+    actual[contract] += trade.shares
+    quantity = trade.shares if trade.manual else trade.target - model[contract]
+    model[contract] += quantity
+    opened, close = prices[contract][trade.day]
+    amount = quantity * (opened if trade.at_open else close)
+    return -amount - abs(amount) * COST
+
+
 def replay(
-    values: list[DailyValue], trades: list[Execution], folder: Path
+    values: list[DailyValue],
+    trades: list[Execution],
+    folder: Path,
+    *,
+    prices: Prices | None = None,
 ) -> list[Comparison]:
-    """Start in cash, reprice each fill and mark every open position at the close."""
-    prices = {
-        contract: _prices(folder, contract, values[0].day)
-        for contract in {trade.contract for trade in trades}
-    }
+    """Mark two distinct portfolios, one at actual fills and one at rule targets."""
+    if prices is None:
+        prices = {
+            contract: prices_for(folder, contract, values[0].day)
+            for contract in {trade.contract for trade in trades}
+        }
     by_day: dict[date, list[Execution]] = defaultdict(list)
     for trade in trades:
         by_day[trade.day].append(trade)
     positions: Counter[int] = Counter()
+    model_positions: Counter[int] = Counter()
     cash = previous = Decimal(0)
     relative = Decimal(1)
     result: list[Comparison] = []
@@ -242,16 +293,13 @@ def replay(
         )
         try:
             for trade in by_day[day]:
-                contract = trade.contract
-                delta = trade.target - positions[contract]
-                if delta * trade.shares <= 0 or abs(trade.shares) > abs(delta):
-                    message = f'fill inconsistent with target on {day}'
-                    raise MissingEvidenceError(message)
-                opened, close = prices[contract][day]
-                amount = trade.shares * (opened if trade.at_open else close)
-                cash -= amount + abs(amount) * COST
-                positions[contract] += trade.shares
+                cash += _trade_cash(trade, positions, model_positions, prices)
             model = cash + sum(
+                shares * prices[contract][day][1]
+                for contract, shares in model_positions.items()
+                if shares
+            )
+            actual_stock = sum(
                 shares * prices[contract][day][1]
                 for contract, shares in positions.items()
                 if shares
@@ -259,8 +307,10 @@ def replay(
         except KeyError:
             message = f'missing TRADES bar on {day}'
             raise MissingEvidenceError(message) from None
-        if bool(value.stock) != any(positions.values()):
-            message = f'position history incomplete on {day}'
+        if bool(value.stock) != any(positions.values()) or abs(
+            value.stock - actual_stock
+        ) > Decimal('0.01'):
+            message = f'position value inconsistent with actual fills and TRADES close on {day}'
             raise MissingEvidenceError(message)
         if previous <= 0 or model <= 0:
             message = f'non-positive model capital on {day}'

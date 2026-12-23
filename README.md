@@ -186,19 +186,48 @@ delete it only if a tick says it cannot be read.
 | Activity section | Fields |
 |---|---|
 | Account Information | Account ID, base currency (`currency`) |
-| Net Asset Value (NAV) in Base | Report Date, Total, Cash, Stock |
+| Net Asset Value (NAV) in Base | Report Date, Total, Cash, Stock, Interest Accruals, Dividend Accruals |
 | Change in NAV | Starting Value, Ending Value, Commissions, Dividends, Withholding Tax, Deposits/Withdrawals, Interest, Change in Dividend Accruals, Change in Interest Accruals |
 | Change in Dividend Accruals | Currency, Ex Date, Pay Date, Conid, Quantity, Gross Amount, Tax, Code |
-| Cash Transactions, detail | Currency, Conid, Type, Date/Time, Amount, Code. Include dividends and withholding tax |
-| Trades, executions only | Currency, Conid, Level of Detail, IB Execution ID, Order Reference, IB Commission |
+| Cash Transactions, detail | Currency, Conid, Type, Date/Time, Amount, Code. Select only dividends and withholding tax |
+| Trades, executions only | Currency, Conid, Level of Detail, IB Execution ID, Order Reference, IB Commission, IB Commission Currency |
 
 Where available, include Action ID, Transaction ID and Original Transaction ID for income. These identify the original debit when a refund arrives later. Keep the paper account's base currency in USD.
 
 IBKR documents [cash transactions](https://www.ibkrguides.com/reportingreference/reportguide/cash%20transactionsfq.htm), [accruals](https://www.ibkrguides.com/reportingreference/reportguide/change%20in%20dividend%20accrualsfq.htm), [trades](https://www.ibkrguides.com/reportingreference/reportguide/financialinformation_fq.htm), [query setup](https://www.ibkrguides.com/brokerportal/performanceandstatements/activityflex.htm), [Change in NAV fields](https://www.ibkrguides.com/reportingreference/reportguide/changeinnav_fq.htm) and [date overrides](https://www.interactivebrokers.com/docs/web-api/flex-web-service/using-flex-web-service/generate-the-report).
 
+#### Deployment checks against real paper statements
+
+Before enabling the daily import, try the query and commands on a private
+copy of the ledger. Keep the XML, cash amounts and identifiers private.
+Check the following items in order, then repeat on the deployed paper
+installation. The field names in the table are the XML attributes.
+
+| Verify | Expected evidence and response to a mismatch |
+|---|---|
+| **Ex date first** | Inspect both ETFs across an ex date, including the prior session. Compare the statement date with `exDate`. The report counts positive-quantity `Po` postings by ex date once per instrument and warns about a different posting date. `Re` reversals never count. Verify the actual codes and look for postings just outside the export window. |
+| NAV row count | One Equity Summary in Base row for the requested report date. Check for an extra prior-day row if the importer rejects the count. |
+| Statement generation | `whenGenerated` must be on a later Eastern date. Retry a same-day statement after the next date begins. |
+| Ending NAV | `total` and `endingValue` must agree exactly. Compare raw precision on a mismatch. |
+| Monday opening | Friday's closing NAV equals Monday's opening NAV, and both accrual balances roll forward. Investigate separate weekend interest entries if continuity fails. |
+| Opening cash and accruals | Check `interestAccruals` and `dividendAccruals` and their changes. Opening cash equals opening NAV less opening accruals for a flat launch. Cash, stock and both closing balances must sum to total NAV. |
+| Dates and numbers | Use `yyyyMMdd`, `yyyyMMdd;HHmmss` for generation and plain decimal amounts without commas or exponents. |
+| Commission signs and currency | Check non-positive USD charges in Trades and Change in NAV, including `ibCommissionCurrency`. Check totals per day. |
+| Withholding signs | Verify negative debits and positive refunds. Cash detail must sum to signed daily withholding. Investigate unexpected credits. |
+| Refund reference | Check whether IB supplies `originalTransactionID`, `actionID` or the original value date. Inspect any unmatched or ambiguous refund against the original debit. |
+| Payments in lieu | Check the transaction type. The importer rejects substitute payments and other unexpected cash types. |
+| Fill identifiers | Match IB execution IDs and order references to the API ledger, including both rotation legs and corrections. Check actual shares valued at the TRADES close against reported stock within one cent. |
+| Empty sections | Confirm that Trades, Cash Transactions and Change in Dividend Accruals have empty wrappers on quiet days. Missing sections leave a named gap. Correct the query and reimport to add detail without replacing existing amounts. |
+| Fees and transfers | Inspect Change in NAV for other fees, internal transfers, transaction taxes and other unmodeled changes. Request those fields where available. Nonzero unsupported adjustments require investigation before using the returns. |
+| Position sizing | Compare the cap for each historical period with the batch's sizing capital, which may be constrained by NAV or available cash plus stock. Import under the effective cap. |
+| Daily closes | After settlement check the prior session's final TRADES bars in `snapshots/paper-days`. Verify that the current incomplete bar is absent and both commands show the same cutoff. |
+
+IBKR lists the [NAV components](https://www.ibkrguides.com/reportingreference/reportguide/net%20asset%20value%20%28nav%29%20summary%20in%20base.htm) and [interest accruals](https://ibkrguides.com/reportingreference/reportguide/interest%20accrualsfq.htm).
+
 #### Backfill and checks
 
-After each successful scheduled paper settlement the program fetches the latest
+After each successful scheduled paper settlement the program records its result,
+saves final daily bars separately from the trading snapshots and fetches the latest
 missing prior session and one older gap if present. Failures produce a warning
 in `scheduled.log`. The next successful settlement tries missing sessions again.
 The existing timer handles this. Daily exports require no owner action.
@@ -216,14 +245,25 @@ For offline imports, add `--flex` with one or more XML files or directories of
 `*.xml` files, one statement per session. This also works without an Activity
 query ID. Keep statements, backups and command output private.
 
-Both reports are read-only. Replay needs local IB `TRADES` snapshots for every
-fill and held day. Readiness checks the reserve contract in the strategy,
-then SGOV in the instrument list. Use `--treasury SYMBOL` only as a fallback.
-A rotation pairs a sale with a purchase of the other ETF in a later batch
-within three exchange sessions. The report labels pairs inferred from dates
-and instruments when older batches lack a follow-up link. A successful exit
-means the command produced the report. Check each verdict, including
-"尚无数据" (insufficient evidence). See design section 7.1.
+Both read-only commands print the last session with a statement and TRADES bars
+for all configured instruments. Later uncovered dates appear in the output.
+An interior gap blocks the full-period comparison. The model trades each
+sent rule order to its target at the appropriate auction, even if it expired
+or only partly filled. The report shows the largest absolute cumulative
+deviation and its date. The 0.3% deviation and 20% drawdown tests require
+20 sessions and two fully filled rule orders. Incomplete rule orders leave
+the deviation verdict pending. A successful command exit means a report
+was generated. Read each result, including "尚无数据" (insufficient evidence).
+
+Readiness checks the strategy reserve, then configured SGOV, then the optional
+`--treasury SYMBOL`. A rule rotation needs adjacent weekly SPY targets on
+opposite sides of zero and two fully executed legs under the same signal,
+one to three sessions apart. A retained Treasury position is allowed.
+Rule trades and manual target drills are counted separately. Each path needs
+two observations overall, including one complete rule rotation. An early
+close counts only after an on-time successful post-close evaluation.
+Only trading settings reset the four-week observation window. A legacy job
+with only the old full-file hash can be verified against the identical file.
 
 #### Strategy capital and income
 
@@ -247,14 +287,50 @@ daily record check flags a missing link.
 
 #### Ledger upgrade and rollback
 
-The first import into a version 1 or 2 ledger automatically writes a private
-`<ledger>.v<old-version>-<unique-id>.bak` beside it. The importer holds a SQLite write
-reservation, flushes and verifies the copy before changing any tables.
-Backup failure stops the upgrade. The current build reads versions 1, 2 and 3.
+An import, or job recording with the Activity query enabled, upgrades
+versions 1–3 to version 4. Before changing tables it reserves the SQLite
+writer, flushes a private `<ledger>.v<old-version>-<unique-id>.bak` beside
+the ledger and verifies its bytes. Backup failure prevents migration. A
+confirmed rollback removes the copy created by that attempt. A process
+killed during the transaction may leave a backup. Verify it before use.
 
-1. Stop the scheduled agent and all writers using this ledger. Preserve the current version 3 ledger and configuration separately.
-2. Check the backup from that upgrade. Open it read-only with SQLite and verify `PRAGMA user_version` returns the original version and `PRAGMA integrity_check` returns `ok`. Compare all original tables with the stopped ledger, including orders, fills, differences and kill-switch events. If anything changed, keep version 3 and use a compatible build until those records are reconciled.
-3. If the original tables match, restore a copy of the backup at the ledger path with owner-only permissions. Restore the prior code and its matching configuration. Remove `activity_query_id` from that configuration if the old build predates the option. Run `status` and verify the account state before restarting the scheduled agent.
+Stop the scheduler and all writers. Preserve the current ledger, configuration
+and a copy of the original backup separately. Check `PRAGMA integrity_check`
+and `PRAGMA user_version` on each candidate. Work on private SQLite backup
+copies with owner-only permissions.
+
+1. **Restore the earlier snapshot** when all original tables still match.
+   Restore a copy at the configured ledger path along with its original
+   build and matching configuration.
+2. **Keep newer trading records** when orders, fills, adjustments or other
+   state changed. Make a fresh SQLite backup of the stopped version 4
+   ledger. On a disposable copy of this latest backup, use the following
+   transaction to prepare a version 1 ledger. It removes only the seven
+   evidence tables. Preserve the full version 4 backup for future replay.
+
+```sql
+PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+DROP TABLE paper_validation;
+DROP TABLE paper_commission;
+DROP TABLE paper_income;
+DROP TABLE paper_cap;
+DROP TABLE paper_job;
+DROP TABLE paper_day;
+DROP TABLE paper_launch;
+PRAGMA user_version = 1;
+COMMIT;
+PRAGMA integrity_check;
+PRAGMA foreign_key_check;
+```
+
+Require `ok` and no foreign-key violations. Compare **every surviving table**
+with the preserved current database in both directions, including counts,
+order and batch events, executions, adjustments, differences and kill-switch
+state. Open the copy with the old build's read-only `status` and verify the
+expected account state before replacing the stopped ledger. Use a matching
+configuration without `activity_query_id` for a build that predates it.
+Restart the scheduler only after verifying `status` again on the restored file.
 
 ## Paper tests
 

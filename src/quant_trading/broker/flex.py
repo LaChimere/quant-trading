@@ -150,7 +150,9 @@ def _day(text: str, name: str) -> date:
     try:
         return date(*_numbers(_DAY, text))
     except TypeError, ValueError:
-        message = f'the Flex report has a {name} the program cannot read'
+        message = (
+            f'the Flex report has a {name} the program cannot read, expected yyyyMMdd'
+        )
         raise FlexError(message) from None
 
 
@@ -170,7 +172,7 @@ def _number(row: ET.Element, name: str) -> Decimal:
     """Read a plain decimal number of a row: digits, a point, a sign and nothing else."""
     text = _field(row, name)
     if not _DECIMAL.fullmatch(text):
-        message = f'the Flex report has a {name} that is not a number'
+        message = f'the Flex report has a {name} that is not a number in plain decimal format (no commas or exponent)'
         raise FlexError(message)
     return Decimal(text)
 
@@ -311,10 +313,11 @@ def _accruals(
             raise FlexError(message)
         ex = _day(_field(row, 'exDate'), 'ex date')
         contract = _contract(row)
-        if ex == day and _number(row, 'quantity') > 0 and row.get('code') != 'Re':
+        if _field(row, 'code') not in {'Po', 'Re'}:
+            message = 'expected Po or Re in Change in Dividend Accruals'
+            raise FlexError(message)
+        if _number(row, 'quantity') > 0 and row.get('code') != 'Re':
             contracts.add(contract)
-        if row.get('grossAmount') is None:
-            continue  # Legacy exports contain only the held contracts.
         _currency(row)
         accruals.append(
             Distribution(
@@ -338,7 +341,8 @@ def _payments(statement: ET.Element) -> list[Distribution]:
     for row in statement.findall('CashTransactions/CashTransaction'):
         kind = _field(row, 'type')
         if kind not in {'Dividends', 'Withholding Tax'}:
-            continue
+            message = 'unsupported cash transaction (check payment in lieu, fees or transfers). Select dividends and withholding only'
+            raise FlexError(message)
         _currency(row)
         amount = _number(row, 'amount')
         paid = _day(_field(row, 'dateTime').partition(';')[0], 'payment date')
@@ -366,6 +370,15 @@ def _commissions(statement: ET.Element) -> tuple[Commission, ...]:
             message = 'select executions only in Activity Trades'
             raise FlexError(message)
         _currency(row)
+        if (
+            _field(row, 'ibCommissionCurrency') != 'USD'
+            or _number(row, 'ibCommission') > 0
+        ):
+            message = 'Activity Trades requires non-positive IB Commission in USD'
+            raise FlexError(message)
+        if not _field(row, 'ibExecID') or not _field(row, 'orderReference'):
+            message = 'empty IB Execution ID or Order Reference in Activity Trades'
+            raise FlexError(message)
         charges.append(
             Commission(
                 _contract(row),
@@ -375,6 +388,36 @@ def _commissions(statement: ET.Element) -> tuple[Commission, ...]:
             )
         )
     return tuple(charges)
+
+
+def _check_activity_fields(statement: ET.Element, change: ET.Element) -> None:
+    for section, entry in (
+        ('Trades', 'Trade'),
+        ('CashTransactions', 'CashTransaction'),
+    ):
+        if statement.find(section) is not None and any(
+            row.tag != entry for row in _one(statement, section)
+        ):
+            message = f'expected only {entry} detail rows in {section}'
+            raise FlexError(message)
+    if _number(change, 'commissions') > 0:
+        message = 'positive Change in NAV commissions, verify commission signs'
+        raise FlexError(message)
+    for name in (
+        'otherFees',
+        'fees',
+        'internalCashTransfers',
+        'transfers',
+        'transactionTax',
+        'other',
+        'paymentInLieuOfDividends',
+        'otherIncome',
+        'advisorFees',
+        'regulatoryFee',
+    ):
+        if change.get(name) and _number(change, name):
+            message = f'unsupported Change in NAV field {name} is nonzero'
+            raise FlexError(message)
 
 
 def _daily_value(statement: ET.Element, account: str) -> DailyValue:
@@ -388,6 +431,14 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
     ):
         message = 'expected the configured paper account in USD'
         raise FlexError(message)
+    generated = _moment(
+        _field(statement, 'whenGenerated'), 'Activity generation time (yyyyMMdd;HHmmss)'
+    )
+    if generated.date() <= day:
+        message = (
+            f'Activity statement for {day} must be generated on a later Eastern date'
+        )
+        raise FlexError(message)
     equity = _one(statement, 'EquitySummaryInBase/EquitySummaryByReportDateInBase')
     change = _one(statement, 'ChangeInNAV')
     nav = _number(equity, 'total')
@@ -395,6 +446,12 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
         nav != _number(change, 'endingValue')
     ):
         message = f'Activity date or NAV mismatch on {day}'
+        raise FlexError(message)
+    _check_activity_fields(statement, change)
+    interest = _number(equity, 'interestAccruals')
+    dividends = _number(equity, 'dividendAccruals')
+    if _number(equity, 'cash') + _number(equity, 'stock') + interest + dividends != nav:
+        message = f'cash + stock + interestAccruals + dividendAccruals differs from NAV on {day}'
         raise FlexError(message)
     contracts, accruals = _accruals(statement, day)
     return DailyValue(
@@ -413,6 +470,11 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
         contracts,
         tuple(accruals + _payments(statement)),
         _commissions(statement),
+        generated=generated,
+        interest_balance=interest,
+        dividend_balance=dividends,
+        cash_section=statement.find('CashTransactions') is not None,
+        trades_section=statement.find('Trades') is not None,
     )
 
 

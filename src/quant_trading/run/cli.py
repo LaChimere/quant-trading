@@ -149,7 +149,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
     for name, description in (
-        (paper.BACKFILL, 'import local daily Activity Flex XML into the paper ledger'),
+        (paper.BACKFILL, 'import Activity Flex reports from the service or local XML'),
         (paper.REPLAY, 'compare actual and model NAV since paper launch'),
         (
             paper.READINESS,
@@ -561,12 +561,6 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
             f'{ending.line}; stopped: the attempts file was not updated, so a '
             f'later tick may start {due.job} again: {_failure(error)}',
         )
-    if (
-        due.job is scheduled.Job.SETTLE
-        and ended.done
-        and config.activity_query_id is not None
-    ):
-        console.say(paper.after_settlement(config, ended.last))
     evidence = PaperJob(
         due.job,
         due.day,
@@ -574,18 +568,38 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
         ended.last,
         ended.done and (due.job is scheduled.Job.SETTLE or ending.evaluated),
         ending.late_bars or bool(ending.missing_dividends),
-        config.file_hash,
+        config.trading_hash,
     )
-    try:
-        with contextlib.closing(Ledger.open(config.paths.ledger)) as ledger:
-            ledger.record_paper_job(config.account, evidence)
-    except OSError, ValueError, sqlite3.Error:
-        console.say('paper evidence: job outcome unavailable')
+    _record_evidence(config, ports, console, evidence)
     if note:
         console.say(note)
         if ending.check_report:
             append_section(ending.check_report, 'Scheduled run', [note])
     return ending
+
+
+def _record_evidence(
+    config: Config, ports: Ports, console: StreamConsole, evidence: PaperJob
+) -> None:
+    """Persist the job before any fallible or interruptible download."""
+    try:
+        with contextlib.closing(Ledger.open(config.paths.ledger)) as ledger:
+            backup = (
+                paper.backup_path(config, ledger.version())
+                if config.activity_query_id is not None
+                else None
+            )
+            ledger.record_paper_job(config.account, evidence, backup=backup)
+            if backup:
+                console.say(
+                    f'paper evidence: backup suffix {backup.name.removeprefix(config.paths.ledger.name)}'
+                )
+    except OSError, ValueError, sqlite3.Error:
+        console.say('paper evidence: job outcome unavailable')
+    if evidence.job == scheduled.Job.SETTLE and evidence.succeeded:
+        paper.daily_prices(config, ports, console, evidence.day)
+        if config.activity_query_id is not None:
+            console.say(paper.after_settlement(config, evidence.finished))
 
 
 def _finish_attempt(

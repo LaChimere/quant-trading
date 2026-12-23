@@ -9,6 +9,7 @@ old rows or the new ones. Times are stored as UTC text, amounts as decimal text.
 import os
 import re
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -17,6 +18,7 @@ from enum import StrEnum
 from typing import Any, Self
 lazy from collections.abc import Generator, Sequence
 lazy from pathlib import Path
+lazy from typing import BinaryIO
 
 from quant_trading.common.records import (
     Commission,
@@ -40,7 +42,8 @@ from quant_trading.orders.states import (
     check_order_transition,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+_DETAIL_VERSION = 3
 BUSY_SECONDS = 5.0
 """How long a write waits for another connection before it fails."""
 _MAX_INTEGER = 2**63 - 1
@@ -241,7 +244,21 @@ CREATE TABLE paper_commission (
     FOREIGN KEY (account, day) REFERENCES paper_day
 ) STRICT;
 """
-SCHEMA = SUMMARY_SCHEMA + _DETAIL_SCHEMA
+DETAIL_SCHEMA = SUMMARY_SCHEMA + _DETAIL_SCHEMA
+_VALIDATION_SCHEMA = """
+CREATE TABLE paper_validation (
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    generated TEXT NOT NULL,
+    interest_balance TEXT NOT NULL,
+    dividend_balance TEXT NOT NULL,
+    cash_section INTEGER NOT NULL CHECK (cash_section IN (0, 1)),
+    trades_section INTEGER NOT NULL CHECK (trades_section IN (0, 1)),
+    PRIMARY KEY (account, day),
+    FOREIGN KEY (account, day) REFERENCES paper_day
+) STRICT;
+"""
+SCHEMA = DETAIL_SCHEMA + _VALIDATION_SCHEMA
 
 
 @dataclass(frozen=True, slots=True)
@@ -775,10 +792,15 @@ class Ledger:
     def _problem(connection: sqlite3.Connection) -> str:
         """Say what is wrong with an opened file, or return an empty string."""
         (version,) = connection.execute('PRAGMA user_version').fetchone()
-        if version not in (1, 2, SCHEMA_VERSION):
+        if version not in (1, 2, 3, SCHEMA_VERSION):
             return f'schema version {version}, not {SCHEMA_VERSION}'
         if _schema_of(connection) != _expected_schema(
-            {1: ORIGINAL_SCHEMA, 2: SUMMARY_SCHEMA, SCHEMA_VERSION: SCHEMA}[version]
+            {
+                1: ORIGINAL_SCHEMA,
+                2: SUMMARY_SCHEMA,
+                3: DETAIL_SCHEMA,
+                SCHEMA_VERSION: SCHEMA,
+            }[version]
         ):
             return "its tables are not the ledger's"
         (journal,) = connection.execute('PRAGMA journal_mode').fetchone()
@@ -828,8 +850,29 @@ class Ledger:
             values[session] = DailyValue(
                 session, *map(Decimal, amounts), ex_contracts=ex
             )
-        if self.version() == SCHEMA_VERSION:
+        if self.version() >= _DETAIL_VERSION:
             self._read_details(account, values)
+        if self.version() == SCHEMA_VERSION:
+            for (
+                _,
+                day,
+                generated,
+                interest,
+                dividends,
+                cash,
+                trades,
+            ) in self._db.execute(
+                'SELECT * FROM paper_validation WHERE account = ?', (account,)
+            ):
+                session = date.fromisoformat(day)
+                values[session] = replace(
+                    values[session],
+                    generated=datetime.fromisoformat(generated),
+                    interest_balance=Decimal(interest),
+                    dividend_balance=Decimal(dividends),
+                    cash_section=bool(cash),
+                    trades_section=bool(trades),
+                )
         return values
 
     def _read_details(self, account: str, values: dict[date, DailyValue]) -> None:
@@ -872,6 +915,27 @@ class Ledger:
             'INSERT INTO paper_cap VALUES (?, ?, ?) ON CONFLICT (account, day) DO NOTHING',
             (account, day, _amount('capital', capital)),
         )
+        if (
+            value.generated is None
+            or value.interest_balance is None
+            or value.dividend_balance is None
+        ):
+            message = 'a final Activity report with both accrual balances is required'
+            raise BackfillError(message)
+        self._db.execute(
+            'INSERT INTO paper_validation VALUES (?, ?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT (account, day) DO UPDATE SET cash_section=excluded.cash_section, '
+            'trades_section=excluded.trades_section, generated=excluded.generated',
+            (
+                account,
+                day,
+                _moment('generated', value.generated),
+                str(value.interest_balance),
+                str(value.dividend_balance),
+                value.cash_section,
+                value.trades_section,
+            ),
+        )
         self._db.executemany(
             'INSERT INTO paper_income VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [
@@ -908,18 +972,47 @@ class Ledger:
         ).fetchone()[0]
         return date.fromisoformat(first) if first else None
 
-    def _backup_legacy(self, path: Path | None) -> None:
-        """Snapshot the entire database under BEGIN IMMEDIATE before any schema write."""
-        if path is None:
+    @contextmanager
+    def _paper_write(self, backup: Path | None) -> Generator[None]:
+        """Remove our exclusive backup only after a known rollback to the old schema."""
+        created = None
+        version = self.version()
+        if version < SCHEMA_VERSION and backup is None:
             message = 'a backup is required before the paper upgrade'
             raise BackfillError(message)
+        try:
+            with self._transaction():
+                version = self.version()
+                if version < SCHEMA_VERSION and backup is not None:
+                    fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, 'wb') as output:
+                        created = os.fstat(fd)
+                        self._backup_legacy(backup, output)
+                    additions = (_PAPER_SCHEMA, _DETAIL_SCHEMA, _VALIDATION_SCHEMA)
+                    for schema in additions[version - 1 :]:
+                        for statement in schema.split(';'):
+                            if statement.strip():
+                                self._db.execute(statement)
+                    self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+                yield
+        except BaseException:
+            if (
+                created
+                and backup
+                and not self._db.in_transaction
+                and self.version() == version
+                and backup.exists()
+                and os.path.samestat(created, backup.lstat())
+            ):
+                backup.unlink()
+            raise
+
+    def _backup_legacy(self, path: Path, output: BinaryIO) -> None:
+        """Verify a durable copy before modifying the schema."""
         data = self._db.serialize()
-        with os.fdopen(
-            os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb'
-        ) as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
         if path.read_bytes() != data:
             message = 'could not verify the ledger backup'
             raise BackfillError(message)
@@ -940,19 +1033,11 @@ class Ledger:
     ) -> int:
         """Upgrade and insert together. Exact repeats are inert, conflicts roll back."""
         inserted = 0
-        with self._transaction():
+        with self._paper_write(backup):
             first = self.first_evaluation(account)
             if not days or (first and launch > first):
                 message = 'supply statements and a launch no later than the first batch'
                 raise BackfillError(message)
-            version = self.version()
-            if version < SCHEMA_VERSION:
-                self._backup_legacy(backup)
-                migration = (_PAPER_SCHEMA if version == 1 else '') + _DETAIL_SCHEMA
-                for statement in migration.split(';'):
-                    if statement.strip():
-                        self._db.execute(statement)
-                self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
             if self.paper_launch(account) not in (None, launch):
                 message = 'the launch session differs from the first import'
                 raise BackfillError(message)
@@ -961,6 +1046,7 @@ class Ledger:
                 (account, launch.isoformat()),
             )
             known = self.daily_values(account)
+            self._check_caps(account, known, days, capital)
             for value in days:
                 previous = known.get(value.day)
                 if self._add_day(account, launch, value, previous, capital):
@@ -973,6 +1059,106 @@ class Ledger:
                     inserted += 1
         return inserted
 
+    def _check_caps(
+        self,
+        account: str,
+        known: dict[date, DailyValue],
+        days: Sequence[DailyValue],
+        capital: Decimal,
+    ) -> None:
+        """Bind each new day to its latest decision, including a lower sizing NAV."""
+        anchors = self._db.execute(
+            'SELECT evaluation_day, capital FROM batch WHERE account = ? ORDER BY evaluation_day, rowid',
+            (account,),
+        ).fetchall()
+        if not anchors:
+            return
+        reported = {row.day: row for row in days} | known
+        for value in days:
+            applicable = [row for row in anchors if row[0] <= value.day.isoformat()]
+            day, amount = applicable[-1] if applicable else anchors[0]
+            reference = reported.get(date.fromisoformat(day))
+            prior = known.get(value.day)
+            cap = (
+                prior.capital
+                if prior and prior.generated and prior.capital
+                else capital
+            )
+            allowed = {cap}
+            if reference:
+                allowed = {
+                    min(cap, reference.nav),
+                    min(cap, reference.cash + reference.stock),
+                }
+            if Decimal(amount) not in allowed or (
+                prior
+                and prior.capital
+                and not prior.generated
+                and prior.capital != capital
+            ):
+                message = f'capital cap conflicts with batch sizing on {day}, verify historical cap and account value before importing {value.day}'
+                raise BackfillError(message)
+
+    def _supplement(
+        self, account: str, old: DailyValue, new: DailyValue
+    ) -> DailyValue | None:
+        """Accept only additive detail, preserving prior amounts and duplicate counts."""
+        comparable = replace(
+            new,
+            capital=old.capital,
+            generated=old.generated,
+            distributions=old.distributions,
+            fees=old.fees,
+            cash_section=old.cash_section,
+            trades_section=old.trades_section,
+            ex_contracts=old.ex_contracts,
+            interest_balance=old.interest_balance,
+            dividend_balance=old.dividend_balance,
+        )
+        if (
+            old != comparable
+            or old.interest_balance not in (None, new.interest_balance)
+            or old.dividend_balance not in (None, new.dividend_balance)
+            or not (old.ex_contracts or frozenset()).issubset(
+                new.ex_contracts or frozenset()
+            )
+            or not Counter(old.distributions) <= Counter(new.distributions)
+            or not Counter(old.fees) <= Counter(new.fees)
+        ):
+            message = f'conflicting Activity statement on {new.day}'
+            raise BackfillError(message)
+        income = tuple(
+            (Counter(new.distributions) - Counter(old.distributions)).elements()
+        )
+        fees = tuple((Counter(new.fees) - Counter(old.fees)).elements())
+        sections = (
+            old.cash_section or new.cash_section,
+            old.trades_section or new.trades_section,
+        )
+        if new.ex_contracts is not None and new.ex_contracts != old.ex_contracts:
+            self._db.execute(
+                'UPDATE paper_day SET ex_contracts = ? WHERE account = ? AND day = ?',
+                (
+                    ' '.join(map(str, sorted(new.ex_contracts))),
+                    account,
+                    new.day.isoformat(),
+                ),
+            )
+        elif (
+            old.generated
+            and not income
+            and not fees
+            and sections == (old.cash_section, old.trades_section)
+        ):
+            return None
+        return replace(
+            new,
+            distributions=income,
+            fees=fees,
+            cash_section=sections[0],
+            trades_section=sections[1],
+        )
+
     def _add_day(
         self,
         account: str,
@@ -982,25 +1168,14 @@ class Ledger:
         capital: Decimal,
     ) -> bool:
         """Fill absent sections without replacing earlier details, totals or caps."""
-        expected = value
-        if previous:
-            expected = replace(
-                value,
-                capital=previous.capital,
-                distributions=value.distributions if previous.distributions else (),
-                fees=value.fees if previous.fees else (),
-            )
-        if value.day < launch or (previous and previous != expected):
-            message = f'pre-launch or conflicting Activity statement on {value.day}'
+        if value.day < launch:
+            message = f'pre-launch Activity statement on {value.day}'
             raise BackfillError(message)
-        if previous and previous.capital is not None:
-            value = replace(
-                value,
-                distributions=() if previous.distributions else value.distributions,
-                fees=() if previous.fees else value.fees,
-            )
-            if not value.distributions and not value.fees:
+        if previous:
+            supplement = self._supplement(account, previous, value)
+            if supplement is None:
                 return False
+            value = supplement
         if not previous:
             contracts = value.ex_contracts
             self._db.execute(
@@ -1027,9 +1202,11 @@ class Ledger:
         self._write_details(account, value, capital)
         return True
 
-    def record_paper_job(self, account: str, job: PaperJob) -> None:
+    def record_paper_job(
+        self, account: str, job: PaperJob, *, backup: Path | None = None
+    ) -> None:
         """Append an outcome after the scheduler has made its retry decision."""
-        with self._transaction():
+        with self._paper_write(backup) if backup is not None else self._transaction():
             self._db.execute(
                 'INSERT INTO paper_job VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                 (

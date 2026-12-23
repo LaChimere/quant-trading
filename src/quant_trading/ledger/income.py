@@ -44,21 +44,40 @@ def refunds(values: list[DailyValue]) -> list[Refund]:
     return result
 
 
-def missing_detail(row: DailyValue) -> bool:
-    """Tell whether a legacy summary still needs the detailed Activity query."""
-    return (
+def detail_problem(row: DailyValue) -> str:
+    """Use the same section and amount checks for refill and readiness."""
+    if (
         row.capital is None
-        or bool(row.commissions and not row.fees)
-        or bool(
-            (
-                row.dividends
-                or row.withholding
-                or row.dividend_change
-                or row.ex_contracts
-            )
-            and not row.distributions
+        or row.generated is None
+        or row.interest_balance is None
+        or row.dividend_balance is None
+    ):
+        return 'backfill the final statement with both accrual balances'
+    if row.ex_contracts is None:
+        return 'missing Change in Dividend Accruals section'
+    if not row.cash_section:
+        return 'missing Cash Transactions section'
+    if not row.trades_section:
+        return 'missing Trades section'
+    cash = [item for item in row.distributions if item.kind == 'cash']
+    if sum(item.dividend for item in cash) != row.dividends:
+        return 'dividend detail differs from Change in NAV (check payment in lieu)'
+    if sum(item.withholding for item in cash) != row.withholding:
+        return 'withholding detail differs from Change in NAV (debit negative, refund positive)'
+    if (row.dividend_change or row.ex_contracts) and not any(
+        item.kind == 'accrual' for item in row.distributions
+    ):
+        return 'missing dividend accrual detail'
+    if sum(fee.amount for fee in row.fees) != row.commissions:
+        return (
+            'commission detail differs from Change in NAV (expected negative USD fees)'
         )
-    )
+    return ''
+
+
+def missing_detail(row: DailyValue) -> bool:
+    """Tell whether another Activity download could complete the statement."""
+    return bool(detail_problem(row))
 
 
 def detail_gap(values: list[DailyValue], trades: list[Execution]) -> str:
@@ -69,27 +88,16 @@ def detail_gap(values: list[DailyValue], trades: list[Execution]) -> str:
         for execution in trade.executions
     }
     for row in values:
-        if missing_detail(row):
-            return f'missing Activity detail on {row.day}'
-        cash = [item for item in row.distributions if item.kind == 'cash']
-        if (
-            sum(item.dividend for item in cash) != row.dividends
-            or sum(item.withholding for item in cash) != row.withholding
-            or (
-                row.dividend_change
-                and not any(item.kind == 'accrual' for item in row.distributions)
-            )
-        ):
-            return f'incomplete income detail on {row.day}'
-        if sum(fee.amount for fee in row.fees) != row.commissions:
-            return f'incomplete commission detail on {row.day}'
+        problem = detail_problem(row)
+        if problem:
+            return f'{problem} on {row.day}'
         for fee in row.fees:
             order = expected.pop((row.day, fee.contract, fee.execution), None)
-            if not order or (fee.order and fee.order != order):
-                return f'unmatched commission on {row.day}'
+            if not order or fee.order != order:
+                return f'unmatched commission on {row.day}, check IB Execution ID and Order Reference'
     if expected:
-        return f'missing execution commission on {min(expected)[0]}'
+        return f'missing execution commission on {min(expected)[0]}, check IB Execution ID and Order Reference'
     for refund in refunds(values):
         if refund.original is None:
-            return f'unmatched tax credit on {refund.day}'
+            return f'unmatched tax credit on {refund.day}, check sign, originalTransactionID, actionID or value date'
     return ''
