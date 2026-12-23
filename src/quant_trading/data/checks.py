@@ -18,11 +18,18 @@ lazy from datetime import date
 
 lazy import polars as pl
 
-from quant_trading.common.checks import EXACT, require_amount, require_shares
+from quant_trading.common.checks import (
+    EXACT,
+    MAX_DECIMAL_PLACES,
+    require_amount,
+    require_shares,
+)
 from quant_trading.data.snapshots import Series
 
 _SHOWN = 5
 _ONE = Decimal(1)
+_UP = decimal.Context(prec=EXACT.prec)
+"""Precise enough for any price, and rounding is allowed in it."""
 
 
 class Rule(StrEnum):
@@ -416,7 +423,17 @@ def _closes_against_yahoo(
     shown = 0
     for day in common:
         theirs = float(yahoo.closes[day])
-        if not _same(theirs, closes[day], limit):
+        if not (math.isfinite(theirs) and theirs > 0):
+            shown += 1
+            if shown <= _SHOWN:
+                found.fail(
+                    Rule.YFINANCE,
+                    Series.TRADES,
+                    day,
+                    f'yfinance has {yahoo.closes[day]}, which is no usable price; that '
+                    'is a fault of the answer and not a different price',
+                )
+        elif not _same(theirs, closes[day], limit):
             shown += 1
             if shown <= _SHOWN:
                 found.fail(
@@ -549,6 +566,10 @@ def price_to_buy_at(
     dividends are not used can carry a step nobody confirmed, which may be
     such a price however long ago it began. Unless yfinance has the day's
     close, its highest close in the whole download counts as well.
+
+    yfinance hands over floats, whose decimals can be longer than the program
+    counts with. The price is rounded up to the places it has, so that it
+    stays the higher bound.
     """
     trades = [row[0] for row in new.trades.select('close').rows()]
     last: Decimal = trades[-1]
@@ -560,7 +581,9 @@ def price_to_buy_at(
         agree = max(day) - min(day) <= tolerance * min(day)
     if agree and (dividends_used or theirs is not None):
         return last
-    return max(day) if dividends_used else max(*trades, *day)
+    highest = max(day) if dividends_used else max(*trades, *day)
+    places = Decimal(1).scaleb(-MAX_DECIMAL_PLACES)
+    return highest.quantize(places, rounding=decimal.ROUND_CEILING, context=_UP)
 
 
 def _is_about_dividends(finding: Finding) -> bool:

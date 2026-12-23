@@ -1011,3 +1011,41 @@ def test_a_contradicted_price_buys_at_the_highest(
         assert price == highest
     else:
         assert price == last * Decimal(expected)
+
+
+@pytest.mark.parametrize('dividends_used', [True, False])
+def test_a_long_price_is_rounded_up_to_the_places_the_program_has(
+    *, dividends_used: bool
+):
+    """Rounded down it would be below what the source said, and buy too much."""
+    market = Market()
+    new = market.download()
+    theirs = Decimal('600.12345678901234')
+    outcome = dataclasses.replace(check(new, market), yahoo_close=theirs)
+
+    price = price_to_buy_at(
+        new, outcome, Decimal('0.001'), dividends_used=dividends_used
+    )
+
+    assert price == Decimal('600.123456789013')
+    assert price > theirs
+
+
+@pytest.mark.parametrize('theirs', ['0', '-1', 'NaN', 'Infinity'])
+def test_an_unusable_price_is_told_from_a_different_one(theirs: str):
+    """Both stop the run; one asks to look at the feed, the other at the price."""
+    market = Market()
+    closes = dict(market.yahoo().closes)
+    day = market.days[-1]
+
+    for bad, unusable in ((Decimal(theirs), True), (Decimal(1), False)):
+        outcome = without_dividends(
+            market.download(),
+            market,
+            previous=None,
+            yahoo=market.yahoo(closes=closes | {day: bad}),
+        )
+        assert outcome.verdict is Verdict.STOP
+        (message,) = messages(outcome)
+        assert ('no usable price' in message) is unusable
+        assert ('the tolerance is' in message) is not unusable

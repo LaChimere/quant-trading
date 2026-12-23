@@ -115,6 +115,15 @@ back. Look for `needs the owner` in the log and in the reports: buys failed on t
 sessions, or a rotation was not continued. Without the table the rule holds SPY with the whole capital, or
 cash.
 
+**Do not trade by hand in this account while the schedule runs.** The program reads the
+positions, then the open orders, then the cash, then the trading hours, and then sends. It
+does not see what somebody else does after the last reading of each: a trade after the
+positions were read, an order after the open orders were read, a withdrawal after the cash
+was read. It can then sell shares that are gone or buy the same twice, and finds out only
+at the next settling. Stop the agent first (`launchctl bootout`, below), and run `settle`
+and `adjust` before you start it again. This limit is accepted for the paper account and
+has to be assessed again before a live one (design section 4.2).
+
 To take the ETF out again, in this order:
 
 1. Stop the scheduled agent, if there is one (`launchctl bootout`, below).

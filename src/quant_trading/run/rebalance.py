@@ -107,6 +107,9 @@ _DECISION = re.compile(r'decided with (?P<hash>[0-9a-f]{64})')
 """How the note of a batch of the rule with a reserve begins."""
 _ENDED = re.compile(r'rotation ended \((?P<why>[a-z]+)\): (?P<reason>.+)')
 """A note on a weekly check's batch: its rotation is over, whatever is left of it."""
+_LACKS = re.compile(r'report of batch (?P<batch>\S+) lacks: (?P<reason>.+)')
+_COMPLETE = re.compile(r'report of batch (?P<batch>\S+) has: (?P<reason>.+)')
+"""Notes beside that one: a report that could not be written, and that it was later."""
 _SENT_STATES = frozenset({BatchState.SENT, BatchState.CLOSED})
 _STAMP = '%Y%m%dT%H%M%SZ'
 
@@ -232,8 +235,8 @@ class _Rotation:
     targets: dict[int, int]
     partly_bought: frozenset[int]
     """Instruments of which a buy has filled in part."""
-    left_to_owner: str = ''
-    """Why the program does not go on with it; empty while it does."""
+    ended: bool = False
+    """It is on record as ended, so the program does not go on with it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,10 +371,15 @@ def _decided_with(context: Context, batch: BatchRecord) -> str:
     return found['hash'] if found else ''
 
 
-def _ends(context: Context, check: str) -> dict[str, str]:
-    """Return why the rotation of a weekly batch has ended, as recorded on it."""
-    notes = [_ENDED.match(event.note) for event in context.ledger.batch_events(check)]
-    return {found['why']: found['reason'] for found in notes if found}
+def _notes(context: Context, batch: str, kind: re.Pattern[str]) -> list[re.Match[str]]:
+    """Return the notes of one kind among a batch's events, oldest first."""
+    found = [kind.match(event.note) for event in context.ledger.batch_events(batch)]
+    return [match for match in found if match]
+
+
+def _ends(context: Context, check: str) -> set[str]:
+    """Return the causes for which the rotation of a weekly batch has ended."""
+    return {match['why'] for match in _notes(context, check, _ENDED)}
 
 
 def _end_rotation(
@@ -381,22 +389,40 @@ def _end_rotation(
 
     The record is what later runs go by: whatever the configuration says by
     then, nothing goes on before the next weekly check. `tell` also writes
-    the reason into the latest batch's report. Returns what the console says
-    about it, or nothing when it was recorded before.
+    the reason into the latest batch's report; when that fails the ledger
+    keeps what the report lacks, for `_complete_reports`. Returns the one
+    line the console shows about it, or nothing when it was recorded before.
     """
-    check, last = batches[0].batch_id, batches[-1].batch_id
+    ledger, check, last = context.ledger, batches[0].batch_id, batches[-1].batch_id
     if why in _ends(context, check):
         return ''
     line = f'needs the owner: {reason}' if tell else f'the rotation ended: {reason}'
-    if tell:
-        # The report first: a run that dies in between finds the text there.
-        try:
-            _tell_owner(context, last, reason)
-        except OSError as error:
-            line += f' (its report could not be written: {type(error).__name__})'
+    if tell and (problem := _tell_owner(context, last, reason)):
+        line += f' (its report could not be written: {problem})'
+        lacks = f'report of batch {last} lacks: {reason}'
+        ledger.note_on_batch(check, lacks, at=context.now())
     note = f'rotation ended ({why}): {reason}'
-    context.ledger.note_on_batch(check, note, at=context.now())
+    ledger.note_on_batch(check, note, at=context.now())
     return line
+
+
+def _complete_reports(context: Context, decided: list[BatchRecord]) -> list[str]:
+    """Write what earlier runs could not write into a report, once it can be written.
+
+    The stop does not depend on this. A report that still cannot be written
+    is tried again by the next command that settles.
+    """
+    lines: list[str] = []
+    for batch in decided:
+        name = batch.batch_id
+        done = {match.groups() for match in _notes(context, name, _COMPLETE)}
+        for lacking in _notes(context, name, _LACKS):
+            if lacking.groups() in done or _tell_owner(context, *lacking.groups()):
+                continue
+            note = f'report of batch {lacking["batch"]} has: {lacking["reason"]}'
+            context.ledger.note_on_batch(name, note, at=context.now())
+            lines.append(f'the report of batch {lacking["batch"]} is complete now')
+    return lines
 
 
 def _held_by_ledger(context: Context) -> dict[int, int]:
@@ -481,7 +507,8 @@ def _watch_rotations(context: Context, settled: Settled) -> Settled:
     ]
     if not decided:
         return settled
-    lines = _end_failed_buys(context, settled, decided)
+    lines = _complete_reports(context, decided)
+    lines += _end_failed_buys(context, settled, decided)
     week, latest = _current_week(context)
     batches = _since_check(_concluded(context, week, latest), week)
     if (
@@ -491,6 +518,23 @@ def _watch_rotations(context: Context, settled: Settled) -> Settled:
     ):
         lines.append(_end_changed(context, batches, settled=settled.clean))
     return replace(settled, notes=(*settled.notes, *filter(None, lines)))
+
+
+def _has_its_targets(context: Context, batch: BatchRecord) -> bool:
+    """Tell whether a batch has exactly one target per instrument, all of the rule's.
+
+    A row of another strategy for the same instrument is no second opinion:
+    which of the two the batch traded on cannot be told.
+    """
+    strategy = context.config.strategy
+    found = Counter(
+        (target.strategy_id, target.contract_id)
+        for target in context.ledger.targets(batch.batch_id)
+    )
+    return found == Counter(
+        (strategy.strategy_id, contract_id)
+        for contract_id in _rule_instruments(strategy)
+    )
 
 
 def _unfinished_rotation(
@@ -516,19 +560,17 @@ def _unfinished_rotation(
     if not _decided_with(context, check):
         # A batch of the rule before it had a reserve has nothing to go on with.
         return None
-    ids = set(_rule_instruments(config.strategy))
     broken = [
-        batch.batch_id
-        for batch in batches
-        if {target.contract_id for target in ledger.targets(batch.batch_id)} != ids
+        batch.batch_id for batch in batches if not _has_its_targets(context, batch)
     ]
     if broken and not _ends(context, check.batch_id):
         reason = (
-            f'the targets on record of batch {", ".join(broken)} are not complete, so '
-            'the rotation is not continued before the next weekly check, after the '
-            f'close of {next_weekly_evaluation_day(week)}'
+            f'the targets on record of batch {", ".join(broken)} are not one for each '
+            'instrument of the rule, so the rotation is not continued before the next '
+            f'weekly check, after the close of {next_weekly_evaluation_day(week)}'
         )
-        _end_rotation(context, batches, 'targets', reason, tell=True)
+        line = _end_rotation(context, batches, 'targets', reason, tell=True)
+        context.console.say(f'note: {line}')
     ends = _ends(context, check.batch_id)
     minimum = Decimal(0) if ends else config.limits.minimum_trade_value
     if not broken and _is_finished(context, last, minimum):
@@ -546,16 +588,21 @@ def _unfinished_rotation(
             for record in _buys(context, batch)
             if 0 < record.filled_quantity < record.order.quantity
         ),
-        '; '.join(ends.values()),
+        bool(ends),
     )
 
 
-def _tell_owner(context: Context, batch: str, reason: str) -> None:
-    """Add a reason to a batch's report, unless it is there."""
+def _tell_owner(context: Context, batch: str, reason: str) -> str:
+    """Add a reason to a batch's report, unless it is there; return what went wrong."""
     path = context.config.paths.reports / f'{batch}.md'
     line = f'{reason[0].upper()}{reason[1:]}.'
-    if not (path.exists() and line in path.read_text(encoding='utf-8')):
+    try:
+        if path.exists() and line in path.read_text(encoding='utf-8', errors='replace'):
+            return ''
         append_section(path, 'Needs the owner', [line])
+    except OSError as error:
+        return type(error).__name__
+    return ''
 
 
 def _first_decision(context: Context, week: date, latest: date) -> str:
@@ -621,8 +668,15 @@ def _find_rebalance(context: Context, *, manual: bool) -> _Due | Ending:
             f'stopped: the owner rejected batch {rejected[-1]} for the evaluation '
             f'day {day}; the schedule approves no other',
         )
-    if due.rotation is not None and due.rotation.left_to_owner:
-        return Ending(1, f'stopped: needs the owner: {due.rotation.left_to_owner}')
+    if due.rotation is not None and due.rotation.ended:
+        # Why was said when it ended, and stands in the report.
+        return Ending(
+            1,
+            f'stopped: the rotation of weekly batch {due.rotation.check} has ended and '
+            'nothing is sent before the next weekly check, after the close of '
+            f'{next_weekly_evaluation_day(due.signal_day)}; the reason is in the '
+            f'report of batch {due.rotation.last}',
+        )
     return due
 
 
@@ -1469,13 +1523,18 @@ def _submit(context: Context, prepared: _Prepared, plan: OrderPlan) -> Ending:
     except BaseException:
         _stop_quietly(submitter)
         raise
-    if ending.status and context.config.strategy.reserve is not None:
-        _report_sending(context, prepared, ending)
     # What was sent stays sent: a submitter that fails to stop changes no status.
-    failure = _stop_quietly(submitter)
-    if failure:
-        return Ending(ending.status, f'{ending.line}; {failure}')
-    return ending
+    # It is stopped before the report is written, which may fail as well.
+    failures = [_stop_quietly(submitter)]
+    if ending.status and context.config.strategy.reserve is not None:
+        try:
+            _report_sending(context, prepared, ending)
+        except OSError as error:
+            failures.append(
+                'how it ended could not be written to its report '
+                f'({type(error).__name__}); see `status`'
+            )
+    return Ending(ending.status, '; '.join(filter(None, (ending.line, *failures))))
 
 
 _SENDING = {

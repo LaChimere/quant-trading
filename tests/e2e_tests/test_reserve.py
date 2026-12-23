@@ -37,7 +37,12 @@ from tests.e2e_tests.scenario import (
     eastern,
     rising,
 )
-from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
+from tests.e2e_tests.sim import (
+    YAHOO,
+    ScenarioSubmitter,
+    run_auction,
+    sent_orders,
+)
 lazy from tests.simulation.broker import SimulatedIb
 
 if TYPE_CHECKING:
@@ -216,6 +221,13 @@ class Rotation:
         else:
             answer[symbol]['closes'][str(day)] = close
         path.write_text(json.dumps(answer))
+
+    def sql(self, statement: str, *values: object) -> None:
+        """Damage the ledger as no command of the program would."""
+        database = sqlite3.connect(self.scene.folder / 'state' / 'ledger.sqlite')
+        with database:
+            database.execute(statement, values)
+        database.close()
 
     def place(
         self, contract_id: int, side: Side, shares: int, *, name: str = 'other'
@@ -595,7 +607,7 @@ def test_a_changed_configuration_ends_the_rotation(
         rotation.market(day, above=True)
         ran = rotation.tick(day, '16:12')
         assert ran.status == 1
-        assert 'configuration has changed' in ran.last_line
+        assert ('configuration has changed' in ran.output) is (day == MONDAY)
 
     assert len(rotation.sent()) == 1
     assert rotation.scene.report(FIRST).count('## Needs the owner') == 1
@@ -630,7 +642,7 @@ def test_a_rotation_without_all_its_targets_is_not_continued(
     ran = rotation.tick(MONDAY, '16:12')
 
     assert ran.status == 1
-    assert 'targets on record' in ran.last_line
+    assert 'targets on record' in ran.output
     assert len(rotation.sent()) == 1
 
 
@@ -845,7 +857,7 @@ def test_buys_that_fail_on_three_sessions_are_left_to_the_owner(rotation: Rotati
     for clock in ('16:12', '16:42'):
         ran = rotation.tick(THURSDAY, clock)
         assert ran.status == 1
-        assert 'needs the owner' in ran.last_line
+        assert 'has ended' in ran.last_line
 
     assert len(rotation.sent()) == 4
     report = rotation.scene.report('qt-paper-20261209-1')
@@ -1342,7 +1354,7 @@ def test_a_missing_target_of_a_batch_in_between_stops_the_rotation(
     ran = rotation.tick(WEDNESDAY, '16:12')
 
     assert ran.status == 1
-    assert SECOND in ran.last_line
+    assert f'targets on record of batch {SECOND}' in ran.output
     assert len(rotation.sent()) == 3
 
 
@@ -1432,3 +1444,174 @@ def test_a_denied_first_buy_leaves_its_outcome_and_the_way_out_in_the_report(
         answers=f'{FIRST}-2\n',
     )
     assert resolved.status == 0, resolved.output
+
+
+# Notices, records and files that go wrong.
+
+
+def failing_buys(rotation: Rotation, *, at_the_close: bool = False) -> None:
+    """Buy from cash on three sessions in vain; the last one is not settled yet."""
+    if at_the_close:
+        rotation.configure(
+            'order_type = "market"\ntime_in_force = "opening_auction"',
+            'order_type = "market_on_close"\ntime_in_force = "day"',
+        )
+    rotation.own(spy=0, sgov=0, cash='19000')
+    for day, following in ((FRIDAY, MONDAY), (MONDAY, TUESDAY), (TUESDAY, WEDNESDAY)):
+        rotation.market(day, above=False)
+        assert rotation.tick(day, '16:12').status == 0
+        run_auction(
+            rotation.scene.sim,
+            at=eastern(following, '16:00' if at_the_close else '09:30'),
+            price=PRICES,
+            fills={f'qt-paper-{day:%Y%m%d}-1-1': 0},
+        )
+        if not at_the_close and following != WEDNESDAY:
+            rotation.fill(following)
+
+
+@pytest.mark.parametrize('at_the_close', [True, False])
+def test_the_evening_that_settles_the_third_failure_says_so_once(
+    rotation: Rotation, *, at_the_close: bool
+):
+    """One command settles and stops: the owner reads the notice once, not twice."""
+    failing_buys(rotation, at_the_close=at_the_close)
+    rotation.market(WEDNESDAY, above=False)
+
+    evenings = [rotation.tick(WEDNESDAY, clock) for clock in ('16:12', '16:42')]
+
+    assert [ran.status for ran in evenings] == [1, 1]
+    for word in ('needs the owner', 'did not fill on 3 sessions'):
+        assert [ran.output.count(word) for ran in evenings] == [1, 0]
+    assert all(ran.last_line.startswith('stopped: ') for ran in evenings)
+    assert THIRD in evenings[1].last_line
+    assert rotation.scene.report(THIRD).count('## Needs the owner') == 1
+    assert len(rotation.sent()) == 3
+
+
+@pytest.mark.parametrize('cause', ['configuration', 'targets'])
+def test_a_rotation_that_ends_says_why_once(rotation: Rotation, cause: str):
+    """The same holds for the other two causes, in the run that finds them."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    if cause == 'configuration':
+        rotation.configure('band = "0.05"', 'band = "0.02"')
+    else:
+        rotation.sql('DELETE FROM target WHERE contract_id = ?', SGOV)
+
+    evenings = [rotation.tick(MONDAY, clock) for clock in ('16:12', '16:42')]
+
+    assert [ran.status for ran in evenings] == [1, 1]
+    assert [ran.output.count('needs the owner') for ran in evenings] == [1, 0]
+    assert rotation.scene.report(FIRST).count('## Needs the owner') == 1
+
+
+@pytest.mark.parametrize('row', ['another strategy', 'instead'])
+def test_a_target_of_another_strategy_ends_the_rotation(rotation: Rotation, row: str):
+    """Twenty SPY are still to be sold; a second row must not turn that into a buy."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY, fills={f'{FIRST}-1': 15})
+    rotation.market(MONDAY, above=False)
+    assert rotation.tick(MONDAY, '16:12').status == 0
+    rotation.fill(TUESDAY, fills={f'{SECOND}-1': 5})
+    if row == 'instead':
+        rotation.sql(
+            "UPDATE target SET strategy_id = 'other' WHERE batch_id = ? "
+            'AND contract_id = ?',
+            *(SECOND, SPY),
+        )
+    else:
+        rotation.sql(
+            "INSERT INTO target VALUES (?, 'other', ?, 20, '430')", SECOND, SPY
+        )
+    rotation.market(TUESDAY, above=False)
+
+    ran = rotation.tick(TUESDAY, '16:12')
+
+    assert ran.status == 1
+    assert f'targets on record of batch {SECOND}' in ran.output
+    assert len(rotation.sent()) == 2
+
+
+@pytest.mark.parametrize(
+    ('theirs', 'adjusted'),
+    [
+        ('100.08999633789062', '99.95'),
+        ('100.09', '99.95'),
+        ('100.08999633789062', '100.00'),
+    ],
+)
+def test_a_price_with_many_places_does_not_stop_the_exit(
+    rotation: Rotation, theirs: str, adjusted: str
+):
+    """Yfinance hands floats over; SPY is sold however many places SGOV's has."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    days = [bar.day for bar in rotation.scene.ib.bars[SGOV, Series.ADJUSTED_LAST]]
+    rotation.reprice(SGOV, days, adjusted, Series.ADJUSTED_LAST)
+    rotation.answer('SGOV', FRIDAY, theirs)
+
+    ran = rotation.tick(FRIDAY, '16:12')
+
+    assert ran.status == 0, ran.output
+    assert rotation.sent() == [(FIRST, 'sell', SPY, 40)]
+
+
+def test_a_notice_whose_report_could_not_be_written_is_written_later(
+    rotation: Rotation,
+):
+    """The stop holds at once; the report gets its section when it can be written."""
+    failing_buys(rotation)
+    report = rotation.scene.folder / 'state' / 'reports' / f'{THIRD}.md'
+    aside = report.with_suffix('.aside')
+    report.rename(aside)
+    report.mkdir()
+
+    settled = rotation.tick(WEDNESDAY, '09:41')
+
+    assert settled.output.count('needs the owner') == 1
+    assert 'could not be written' in settled.output
+    rotation.market(WEDNESDAY, above=False)
+    assert rotation.tick(WEDNESDAY, '16:12').status == 1
+    report.rmdir()
+    aside.rename(report)
+    rotation.scene.set_clock(eastern(THURSDAY, '10:00'))
+    outputs = [rotation.scene.run('settle').output for _ in range(2)]
+    assert not any('needs the owner' in output for output in outputs)
+    assert rotation.scene.report(THIRD).count('## Needs the owner') == 1
+    assert 'did not fill on 3 sessions' in rotation.scene.report(THIRD)
+    assert len(rotation.sent()) == 3
+
+
+def test_the_submitter_is_stopped_when_the_report_cannot_be_written(
+    rotation: Rotation, monkeypatch: pytest.MonkeyPatch
+):
+    """A node left running would keep the one client id every command uses."""
+    rotation.own(spy=0, sgov=0, cash='19000')
+    rotation.market(FRIDAY, above=True)
+    rotation.scene.control(answer='deny', on_call=1)
+    report = rotation.scene.folder / 'state' / 'reports' / f'{FIRST}.md'
+    stops: list[bool] = []
+    stop = ScenarioSubmitter.stop
+
+    def counted(submitter: ScenarioSubmitter) -> None:
+        stops.append(True)
+        stop(submitter)
+
+    def spoil() -> None:
+        report.rename(report.with_suffix('.aside'))
+        report.mkdir()
+
+    monkeypatch.setattr(ScenarioSubmitter, 'stop', counted)
+
+    ran = rotation.tick_with(FRIDAY, '16:12', {('trading_hours', 1): spoil})
+
+    assert ran.status == 1
+    assert f'order {FIRST}-1 was denied' in ran.last_line
+    assert 'report' in ran.last_line
+    assert stops == [True]

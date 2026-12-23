@@ -15,7 +15,8 @@ last settling comes weeks later. After every tick:
 4. the buys cost no more than the cash with the buffer, and leave no debit
    after fees when SPY opens up to 1.5% higher;
 5. a batch never sells and buys, and never sells what is not held;
-6. a rotation whose buys failed on three sessions tells the owner once;
+6. a rotation whose buys failed on three sessions tells the owner once, in a
+   report and on the screen;
 7. a rotation that has ended sends nothing before the next weekly check;
 8. orders follow the weekly check's signal;
 9. a sell goes down to the weight at the current price and no further.
@@ -313,6 +314,8 @@ class World:
         default_factory=dict[tuple[date, int], int]
     )
     """What a rotation's first sell of an instrument was to leave of it."""
+    said: Counter[date] = field(default_factory=Counter[date])
+    """Per weekly check, how often the screen said that its buys had failed."""
     quotes: Quotes | None = None
     names: int = 0
     acted: bool = False
@@ -486,7 +489,8 @@ def quote(world: World, number: int) -> None:
         world.counts['prices around the tolerance'] += 1
         feed = 'whole'
         adjusted[SGOV][-1] = _off(true[SGOV][-1], spread[0])
-        theirs[SGOV][-1] = _off(true[SGOV][-1], spread[1])
+        # yfinance hands floats over, whose decimals can be long.
+        theirs[SGOV][-1] = Decimal(repr(float(true[SGOV][-1]) * (1 + spread[1] / 1e4)))
     state = world.rotation.scene.ib
     for kind, series in ((Series.TRADES, trades), (Series.ADJUSTED_LAST, adjusted)):
         for contract_id, prices in series.items():
@@ -845,7 +849,11 @@ def _note_decision(world: World, number: int, ran: Ran) -> None:
 
 
 def note_ends(world: World, at: datetime, ran: Ran) -> None:
-    """Remember a rotation that a command has seen under another configuration."""
+    """Take in what a command said, and a rotation it saw under another file."""
+    for told_of in re.findall(
+        r'the buys of the weekly batch qt-paper-(\d+)-', ran.output
+    ):
+        world.said[date.fromisoformat(told_of)] += 1
     week = world.week_of(at)
     decided = world.decisions.get(week)
     if ran.output and decided is not None and decided != world.text():
@@ -881,6 +889,9 @@ def check_notices(world: World) -> None:
         told_owner = sum(text.count(line) for text in texts)
         assert told_owner == (failed[week] >= 3), (
             f'6: {failed[week]} failures of the week of {week}, told {told_owner} times'
+        )
+        assert world.said[week] == told_owner, (
+            f'6: the screen told of the week of {week} {world.said[week]} times'
         )
         if told_owner and week not in world.over:
             world.counts['rotations whose buys failed three times'] += 1
@@ -972,8 +983,9 @@ def live_through(world: World) -> None:
         open_market(world, story.sessions)
         last = world.session(story.sessions).day + timedelta(days=story.later)
         for clock in ('10:00', '10:05'):
-            rotation.scene.set_clock(eastern(last, clock))
-            rotation.scene.run('settle')
+            at = eastern(last, clock)
+            rotation.scene.set_clock(at)
+            note_ends(world, at, rotation.scene.run('settle'))
             check_notices(world)
 
 
