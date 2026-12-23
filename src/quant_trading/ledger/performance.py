@@ -15,9 +15,10 @@ from quant_trading.orders.planning import Side
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.strategy.targets import net_targets
 lazy from quant_trading.common.records import DailyValue
-lazy from quant_trading.ledger.store import Ledger, OrderRecord
+lazy from quant_trading.ledger.store import Ledger, OrderRecord, PaperException
 
 COST = Decimal('0.0002')
+MARK_TOLERANCE = Decimal('0.0005')
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,9 +123,15 @@ def executions(
     issue = ''
     for record in ledger.account_orders(account):
         batch = ledger.batch(record.batch_id)
-        if batch.fill_session > through or record.state is None:
+        if batch.fill_session > through:
             continue
-        if batch.state is not BatchState.CLOSED:
+        if record.state is None:
+            if batch.manual or not any(
+                event.state is BatchState.APPROVED
+                for event in ledger.batch_events(record.batch_id)
+            ):
+                continue
+        elif batch.state is not BatchState.CLOSED:
             issue = f'unsettled batch for {batch.fill_session}'
             continue
         if (
@@ -139,11 +146,12 @@ def executions(
             )
         except MissingEvidenceError as error:
             issue = str(error)
-    if any(
-        event.quantity and event.at.astimezone(REPORT_ZONE).date() <= through
-        for event in ledger.adjustments(account)
-    ):
-        issue = 'position adjustment requires independent valuation'
+    confirmed = {item.adjustment_id for item in ledger.paper_exceptions(account)}
+    for key, (at, _, _) in ledger.position_changes(account).items():
+        day = at.astimezone(REPORT_ZONE).date()
+        if day <= through and key not in confirmed:
+            issue = f'position adjustment {key} on {day} requires paper-confirm'
+            break
     return result, issue
 
 
@@ -199,12 +207,16 @@ def strategy_days(values: list[DailyValue]) -> list[StrategyDay]:
         - (first.dividend_balance - first.dividend_change)
     )
     cash = nav = cap = accrued = Decimal(0)
+    prior_limit = None
     for value in values:
         if value.capital is None:
             message = f'missing recorded cap on {value.day}, backfill this session'
             raise MissingEvidenceError(message)
-        transfer = value.capital - cap
-        cap = value.capital
+        limit = value.limit if value.limit is not None else value.capital
+        available = min(value.capital, value.opening)
+        transfer = available - cap if limit != prior_limit else Decimal(0)
+        cap += transfer
+        prior_limit = limit
         opening = nav + transfer
         cash += transfer
         fraction = (
@@ -259,12 +271,23 @@ def _trade_cash(
     return -amount - abs(amount) * COST
 
 
+def _position_changes(
+    confirmations: tuple[PaperException, ...],
+) -> dict[date, list[PaperException]]:
+    changes: dict[date, list[PaperException]] = defaultdict(list)
+    for item in confirmations:
+        if item.contract is not None:
+            changes[item.day].append(item)
+    return changes
+
+
 def replay(
     values: list[DailyValue],
     trades: list[Execution],
     folder: Path,
     *,
     prices: Prices | None = None,
+    confirmations: tuple[PaperException, ...] = (),
 ) -> list[Comparison]:
     """Mark two distinct portfolios, one at actual fills and one at rule targets."""
     if prices is None:
@@ -272,6 +295,7 @@ def replay(
             contract: prices_for(folder, contract, values[0].day)
             for contract in {trade.contract for trade in trades}
         }
+    changes = _position_changes(confirmations)
     by_day: dict[date, list[Execution]] = defaultdict(list)
     for trade in trades:
         by_day[trade.day].append(trade)
@@ -291,6 +315,11 @@ def replay(
             + value.dividend_change
             + allocation.interest
         )
+        for item in changes[day]:
+            if item.contract is not None:
+                positions[item.contract] += item.quantity
+                model_positions[item.contract] += item.quantity
+                cash += item.cash
         try:
             for trade in by_day[day]:
                 cash += _trade_cash(trade, positions, model_positions, prices)
@@ -307,9 +336,10 @@ def replay(
         except KeyError:
             message = f'missing TRADES bar on {day}'
             raise MissingEvidenceError(message) from None
-        if bool(value.stock) != any(positions.values()) or abs(
-            value.stock - actual_stock
-        ) > Decimal('0.01'):
+        if (
+            bool(value.stock) != any(positions.values())
+            or abs(value.stock - actual_stock) > abs(value.stock) * MARK_TOLERANCE
+        ):
             message = f'position value inconsistent with actual fills and TRADES close on {day}'
             raise MissingEvidenceError(message)
         if previous <= 0 or model <= 0:

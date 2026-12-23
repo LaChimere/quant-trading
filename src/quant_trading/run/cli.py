@@ -145,11 +145,41 @@ def _reason(text: str) -> str:
     return text
 
 
+def _paper_arguments(command: argparse.ArgumentParser, name: str) -> None:
+    if name == paper.BACKFILL:
+        command.add_argument(
+            '--since', type=date.fromisoformat, required=True, help='launch session'
+        )
+        command.add_argument(
+            '--flex',
+            type=Path,
+            nargs='+',
+            help='local XML files or directories instead of the configured Activity query',
+        )
+    if name == paper.CAP:
+        command.add_argument('--effective', type=date.fromisoformat, required=True)
+    if name == paper.CONFIRM:
+        command.add_argument('--day', type=date.fromisoformat, required=True)
+        command.add_argument('--reason', type=_reason, required=True)
+        kind = command.add_mutually_exclusive_group(required=True)
+        kind.add_argument('--adjustment', type=_difference)
+        kind.add_argument('--statement', type=Path)
+        command.add_argument(
+            '--cash-change', help='signed USD impact of an adjustment (default 0)'
+        )
+    if name == paper.READINESS:
+        command.add_argument(
+            '--treasury', help='configured symbol of the short Treasury ETF'
+        )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
     for name, description in (
         (paper.BACKFILL, 'import Activity Flex reports from the service or local XML'),
+        (paper.CONFIRM, 'confirm one paper position adjustment or revised statement'),
+        (paper.CAP, 'date a change of the configured paper capital limit'),
         (paper.REPLAY, 'compare actual and model NAV since paper launch'),
         (
             paper.READINESS,
@@ -158,20 +188,7 @@ def _parser() -> argparse.ArgumentParser:
     ):
         command = commands.add_parser(name, help=description)
         command.add_argument('--config', type=Path, required=True)
-        if name == paper.BACKFILL:
-            command.add_argument(
-                '--since', type=date.fromisoformat, required=True, help='launch session'
-            )
-            command.add_argument(
-                '--flex',
-                type=Path,
-                nargs='+',
-                help='local XML files or directories instead of the configured Activity query',
-            )
-        if name == paper.READINESS:
-            command.add_argument(
-                '--treasury', help='configured symbol of the short Treasury ETF'
-            )
+        _paper_arguments(command, name)
     for name, summary in (
         (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
         (SETTLE, 'only settle what earlier runs left'),

@@ -211,14 +211,14 @@ installation. The field names in the table are the XML attributes.
 | Ending NAV | `total` and `endingValue` must agree exactly. Compare raw precision on a mismatch. |
 | Monday opening | Friday's closing NAV equals Monday's opening NAV, and both accrual balances roll forward. Investigate separate weekend interest entries if continuity fails. |
 | Opening cash and accruals | Check `interestAccruals` and `dividendAccruals` and their changes. Opening cash equals opening NAV less opening accruals for a flat launch. Cash, stock and both closing balances must sum to total NAV. |
-| Dates and numbers | Use `yyyyMMdd`, `yyyyMMdd;HHmmss` for generation and plain decimal amounts without commas or exponents. |
+| Dates and numbers | Use `yyyyMMdd`, `yyyyMMdd;HHmmss` for generation and plain decimal amounts with up to 18 integer and 12 fractional digits, without commas or exponents. |
 | Commission signs and currency | Check non-positive USD charges in Trades and Change in NAV, including `ibCommissionCurrency`. Check totals per day. |
 | Withholding signs | Verify negative debits and positive refunds. Cash detail must sum to signed daily withholding. Investigate unexpected credits. |
 | Refund reference | Check whether IB supplies `originalTransactionID`, `actionID` or the original value date. Inspect any unmatched or ambiguous refund against the original debit. |
 | Payments in lieu | Check the transaction type. The importer rejects substitute payments and other unexpected cash types. |
-| Fill identifiers | Match IB execution IDs and order references to the API ledger, including both rotation legs and corrections. Check actual shares valued at the TRADES close against reported stock within one cent. |
+| Fill identifiers | Match IB execution IDs and order references to the API ledger, including both rotation legs and corrections. Compare actual shares at the TRADES close to reported stock value. A gap above 0.05% blocks replay only. Drawdown uses the statement balances. |
 | Empty sections | Confirm that Trades, Cash Transactions and Change in Dividend Accruals have empty wrappers on quiet days. Missing sections leave a named gap. Correct the query and reimport to add detail without replacing existing amounts. |
-| Fees and transfers | Inspect Change in NAV for other fees, internal transfers, transaction taxes and other unmodeled changes. Request those fields where available. Nonzero unsupported adjustments require investigation before using the returns. |
+| Fees and transfers | Inspect Change in NAV for other fees, internal transfers, transaction taxes and other unmodeled changes. Reconcile signed gross dividend accruals less tax to the reported change. Request those fields where available. Nonzero unsupported adjustments require investigation before using the returns. |
 | Position sizing | Compare the cap for each historical period with the batch's sizing capital, which may be constrained by NAV or available cash plus stock. Import under the effective cap. |
 | Daily closes | After settlement check the prior session's final TRADES bars in `snapshots/paper-days`. Verify that the current incomplete bar is absent and both commands show the same cutoff. |
 
@@ -245,15 +245,29 @@ For offline imports, add `--flex` with one or more XML files or directories of
 `*.xml` files, one statement per session. This also works without an Activity
 query ID. Keep statements, backups and command output private.
 
+The input XML itself must be outside a Git working copy or ignored there.
+Each file may contain up to 2,000 XML elements. A local import may contain
+up to 2,000 combined statement and detail rows. Split larger exports into
+smaller files and import them in separate runs. The first daily price
+snapshot covers available history. Later snapshots append only previously
+uncovered dates. A gap in the new tail is retried on the next settlement.
+
 Both read-only commands print the last session with a statement and TRADES bars
 for all configured instruments. Later uncovered dates appear in the output.
-An interior gap blocks the full-period comparison. The model trades each
-sent rule order to its target at the appropriate auction, even if it expired
-or only partly filled. The report shows the largest absolute cumulative
-deviation and its date. The 0.3% deviation and 20% drawdown tests require
-20 sessions and two fully filled rule orders. Incomplete rule orders leave
-the deviation verdict pending. A successful command exit means a report
-was generated. Read each result, including "尚无数据" (insufficient evidence).
+A lag above three closed exchange sessions leaves all five checks at
+"尚无数据" (insufficient evidence). Check 3 reports known job failures through
+the current time, even after the cutoff. It includes pending Flex comparisons
+for both manual and rule batches. Only jobs completed by the cutoff count
+toward the path totals.
+
+The model executes approved rule targets at the intended auction, including
+skipped, stopped, denied, cancelled, expired and partially filled orders. A
+still-open rule order defers the deviation verdict. Once final, the actual
+gap determines the result. Check 4 uses the largest absolute cumulative gap
+over the whole period and reports its date. Checks 4 and 5 need 20 sessions,
+two fully filled rule orders, continuous history and verified income and fee
+details. Check 5 uses actual strategy NAV independently of the model mark.
+A successful command exit means the report was generated. Read each verdict.
 
 Readiness checks the strategy reserve, then configured SGOV, then the optional
 `--treasury SYMBOL`. A rule rotation needs adjacent weekly SPY targets on
@@ -270,25 +284,65 @@ with only the old full-file hash can be verified against the identical file.
 Daily reports show strategy and model NAV, full account NAV, stock value,
 strategy cash, idle cash and strategy interest. The two readiness limits use
 strategy NAV. The ledger keeps the account totals for comparison. The strategy
-starts flat at `capital.cap`. Deposits and withdrawals belong to idle cash.
+starts flat at the lower of opening account NAV and `capital.cap`. Deposits and withdrawals belong to idle cash.
 Allocate interest by the opening fraction of cash inside the strategy.
 See design section 7.1 for the accrual and return calculations.
 
-Before changing the cap, backfill through the prior session under the old cap.
-Start the new cap with the next session. Both curves treat the difference as
-an opening transfer. Reimporting a day preserves its recorded cap. When
-backfilling across historical cap changes, supply the appropriate dated files
-with `--flex` under each period's configuration.
+The initial backfill records the launch limit. When the cap changes, set
+`capital.cap` in the private configuration and record its effective date
+before the next import. This command dates the reporting limit. The trading
+program uses the configuration directly.
+
+```sh
+uv run --locked python -m quant_trading paper-cap --config config/paper.toml --effective YYYY-MM-DD
+```
+
+Append changes in date order before importing any affected sessions. A
+Saturday change applies from Monday's opening if Monday is a session.
+Friday's late statement still uses Friday's limit. The configured schedule
+is stored in `paper_limit`. Daily funding is limited by available opening
+NAV. Only an effective change transfers capital on the two curves. Neither
+gains nor losses reset principal. To reconstruct history, first import the
+launch statement at the original cap, register subsequent limits with their
+dates, then backfill the outstanding days under the latest configuration.
 
 The ledger keeps ex-date accruals and actual cash bookings in `paper_income`,
 and execution charges in `paper_commission`. A tax credit without a unique
 original withholding stays unresolved. Check the source records when the
 daily record check flags a missing link.
 
+#### Confirming an individual paper exception
+
+Use the ID and Eastern date reported for a position adjustment. Check the
+quantity and net cash movement against the broker record. Supply the signed
+cash impact in USD, including charges, using zero for a noncash change.
+The default is zero. Replay applies the confirmed quantity and cash before
+that session's orders. The actual NAV still comes from the statement.
+
+```sh
+uv run --locked python -m quant_trading paper-confirm --config config/paper.toml \
+    --day YYYY-MM-DD --adjustment NUMBER --cash-change=-100.00 --reason "Verified transfer and cash entry"
+```
+
+For an IB revision, supply exactly one private, final Activity XML statement
+for the selected day, at least as recent as the stored version. First verify
+the corrected amounts. The ledger retains both versions and the reason in
+the same transaction. Check adjacent opening and closing balances again.
+
+```sh
+uv run --locked python -m quant_trading paper-confirm --config config/paper.toml \
+    --day YYYY-MM-DD --statement /private/path/revised.xml --reason "IB revised the closing balance"
+```
+
+Both commands require an existing daily record and a single-line reason.
+The evidence log lists every confirmation and the checks show
+"含人工确认 N 项" where applicable. Conflicting unrelated days, pending
+orders and failed checks still require their own resolution.
+
 #### Ledger upgrade and rollback
 
-An import, or job recording with the Activity query enabled, upgrades
-versions 1–3 to version 4. Before changing tables it reserves the SQLite
+A paper evidence write, including job recording with the Activity query
+enabled, upgrades versions 1–4 to version 5. Before changing tables it reserves the SQLite
 writer, flushes a private `<ledger>.v<old-version>-<unique-id>.bak` beside
 the ledger and verifies its bytes. Backup failure prevents migration. A
 confirmed rollback removes the copy created by that attempt. A process
@@ -303,14 +357,16 @@ copies with owner-only permissions.
    Restore a copy at the configured ledger path along with its original
    build and matching configuration.
 2. **Keep newer trading records** when orders, fills, adjustments or other
-   state changed. Make a fresh SQLite backup of the stopped version 4
+   state changed. Make a fresh SQLite backup of the stopped version 5
    ledger. On a disposable copy of this latest backup, use the following
-   transaction to prepare a version 1 ledger. It removes only the seven
-   evidence tables. Preserve the full version 4 backup for future replay.
+   transaction to prepare a version 1 ledger. It removes only the nine
+   evidence tables. Preserve the full version 5 backup for future replay.
 
 ```sql
 PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
+DROP TABLE paper_exception;
+DROP TABLE paper_limit;
 DROP TABLE paper_validation;
 DROP TABLE paper_commission;
 DROP TABLE paper_income;

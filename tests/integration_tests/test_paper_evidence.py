@@ -213,7 +213,7 @@ def test_legacy_ledger_rolls_back_upgrade_on_conflict_and_preserves_history(
                 capital=Decimal(20000),
             )
         assert ledger.daily_values(ACCOUNT) == {
-            MONDAY: replace(second, capital=Decimal(20000))
+            MONDAY: replace(second, capital=Decimal(20000), limit=Decimal(20000))
         }
         assert (
             ledger.backfill(ACCOUNT, FRIDAY, [first, second], capital=Decimal(20000))
@@ -502,6 +502,14 @@ def test_four_weeks_checks_every_due_job_and_differences(tmp_path: Path):
     assert 'four weeks 尚无数据' in paper._operations(
         replace(data, jobs=jobs[:-1]), config, NOW
     )
+    foreign = replace(
+        jobs[1],
+        config_hash='different-settings',
+        started=jobs[1].started + timedelta(seconds=1),
+    )
+    assert 'four weeks 尚无数据' in paper._operations(
+        replace(data, jobs=[*jobs, foreign]), config, NOW
+    )
     jobs[1] = replace(jobs[1], finished=sessions[1].closes)
     assert 'four weeks FAIL' in paper._operations(data, config, NOW)
 
@@ -743,6 +751,7 @@ def test_income_dates_refund_and_order_charges_survive_out_of_order_import(
             'originalTransactionID="T"/></CashTransactions></FlexStatement>',
         )
     )
+    ex = ex.replace('changeInDividendAccruals="0"', 'changeInDividendAccruals="7"')
     rows = activity_days(xml(credit, paid, ex), ACCOUNT)
     with closing(Ledger.create(tmp_path / 'book')) as ledger:
         ledger.backfill(ACCOUNT, FRIDAY, rows, capital=Decimal(20000))
@@ -964,7 +973,7 @@ def test_missed_or_partial_exit_replays_the_target(tmp_path: Path, filled: int):
     assert rows[-1].actual == 49999 - (50 - filled) * 20
     assert abs(rows[-1].cumulative) > Decimal('0.01')
     cfg = load_config(Scene(tmp_path).config)
-    assert 'deviation 尚无数据' in paper._readiness(data, cfg, None, NOW)
+    assert 'deviation FAIL' in paper._readiness(data, cfg, None, NOW)
 
 
 def test_peak_deviation_survives_recovery_and_minimum_history(tmp_path: Path):
@@ -1360,5 +1369,5 @@ def test_an_incomplete_v3_history_requires_final_activity_proof(tmp_path: Path):
             capital=Decimal(20000),
             backup=tmp_path / 'backup',
         )
-        assert ledger.version() == 4
+        assert ledger.version() == 5
         assert ledger.daily_values(ACCOUNT)[FRIDAY].generated is not None

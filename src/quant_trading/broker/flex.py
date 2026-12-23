@@ -13,7 +13,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from http.client import HTTPException
 from typing import NoReturn, Protocol, override
 from urllib.parse import urlencode, urlsplit
@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 lazy from collections.abc import Callable, Iterable, Mapping
 lazy from pathlib import Path
 
+from quant_trading.common.checks import EXACT, require_amount
 from quant_trading.common.records import Commission, DailyValue, Distribution
 from quant_trading.orders.planning import Side
 
@@ -40,6 +41,8 @@ REQUEST_SECONDS = 15.0
 WAITS = (2.0, 3.0, 5.0, 8.0, 12.0)
 """Seconds before each try to fetch the statement; IB allows 10 requests a minute."""
 MAX_BYTES = 20_000_000
+_MAX_NUMBER_LENGTH = 32
+MAX_ACTIVITY_ROWS = 2000
 _CONTRACT_DIGITS = 12
 MAX_SECRET = 128
 EXECUTION = 'EXECUTION'
@@ -281,6 +284,18 @@ def _one(parent: ET.Element, path: str) -> ET.Element:
     return rows[0]
 
 
+def _activity_amount(row: ET.Element, name: str) -> Decimal:
+    """Apply the project's bounded decimal contract before summing Activity fields."""
+    raw = _field(row, name)
+    if len(raw) <= _MAX_NUMBER_LENGTH and _DECIMAL.fullmatch(raw):
+        try:
+            return require_amount(name, Decimal(raw), negative=True)
+        except ValueError:
+            pass
+    message = f'invalid Activity amount in {name}: expected fewer than 19 integer digits and at most 12 decimals'
+    raise FlexError(message)
+
+
 def _contract(row: ET.Element) -> int:
     text = _field(row, 'conid')
     if not (
@@ -316,16 +331,25 @@ def _accruals(
         if _field(row, 'code') not in {'Po', 'Re'}:
             message = 'expected Po or Re in Change in Dividend Accruals'
             raise FlexError(message)
-        if _number(row, 'quantity') > 0 and row.get('code') != 'Re':
+        quantity = _activity_amount(row, 'quantity')
+        if quantity > 0 and row.get('code') != 'Re':
             contracts.add(contract)
         _currency(row)
+        if row.get('fee') and _activity_amount(row, 'fee'):
+            message = 'unsupported dividend accrual fee'
+            raise FlexError(message)
+        if not quantity:
+            if _activity_amount(row, 'grossAmount') or _activity_amount(row, 'tax'):
+                message = 'nonzero accrual on zero shares'
+                raise FlexError(message)
+            continue
         accruals.append(
             Distribution(
                 contract,
                 'accrual',
                 day,
-                _number(row, 'grossAmount'),
-                _number(row, 'tax'),
+                _activity_amount(row, 'grossAmount'),
+                _activity_amount(row, 'tax'),
                 ex_date=ex,
                 pay_date=_day(_field(row, 'payDate'), 'pay date'),
                 action=row.get('actionID', ''),
@@ -344,7 +368,7 @@ def _payments(statement: ET.Element) -> list[Distribution]:
             message = 'unsupported cash transaction (check payment in lieu, fees or transfers). Select dividends and withholding only'
             raise FlexError(message)
         _currency(row)
-        amount = _number(row, 'amount')
+        amount = _activity_amount(row, 'amount')
         paid = _day(_field(row, 'dateTime').partition(';')[0], 'payment date')
         payments.append(
             Distribution(
@@ -372,7 +396,7 @@ def _commissions(statement: ET.Element) -> tuple[Commission, ...]:
         _currency(row)
         if (
             _field(row, 'ibCommissionCurrency') != 'USD'
-            or _number(row, 'ibCommission') > 0
+            or _activity_amount(row, 'ibCommission') > 0
         ):
             message = 'Activity Trades requires non-positive IB Commission in USD'
             raise FlexError(message)
@@ -384,7 +408,7 @@ def _commissions(statement: ET.Element) -> tuple[Commission, ...]:
                 _contract(row),
                 _field(row, 'ibExecID'),
                 _field(row, 'orderReference'),
-                _number(row, 'ibCommission'),
+                _activity_amount(row, 'ibCommission'),
             )
         )
     return tuple(charges)
@@ -400,22 +424,33 @@ def _check_activity_fields(statement: ET.Element, change: ET.Element) -> None:
         ):
             message = f'expected only {entry} detail rows in {section}'
             raise FlexError(message)
-    if _number(change, 'commissions') > 0:
+    if _activity_amount(change, 'commissions') > 0:
         message = 'positive Change in NAV commissions, verify commission signs'
         raise FlexError(message)
-    for name in (
-        'otherFees',
-        'fees',
-        'internalCashTransfers',
-        'transfers',
-        'transactionTax',
-        'other',
-        'paymentInLieuOfDividends',
-        'otherIncome',
-        'advisorFees',
-        'regulatoryFee',
-    ):
-        if change.get(name) and _number(change, name):
+    included = {
+        'accountId',
+        'currency',
+        'model',
+        'acctAlias',
+        'fromDate',
+        'toDate',
+        'reportDate',
+        'startingValue',
+        'endingValue',
+        'commissions',
+        'dividends',
+        'withholdingTax',
+        'depositsWithdrawals',
+        'interest',
+        'changeInDividendAccruals',
+        'changeInInterestAccruals',
+        'mtm',
+    }
+    for name in change.attrib.keys() - included:
+        if not re.fullmatch('[A-Za-z][A-Za-z0-9]{0,49}', name):
+            message = 'unexpected Change in NAV attribute'
+            raise FlexError(message)
+        if change.get(name) and _activity_amount(change, name):
             message = f'unsupported Change in NAV field {name} is nonzero'
             raise FlexError(message)
 
@@ -441,32 +476,38 @@ def _daily_value(statement: ET.Element, account: str) -> DailyValue:
         raise FlexError(message)
     equity = _one(statement, 'EquitySummaryInBase/EquitySummaryByReportDateInBase')
     change = _one(statement, 'ChangeInNAV')
-    nav = _number(equity, 'total')
+    nav = _activity_amount(equity, 'total')
     if _day(_field(equity, 'reportDate'), 'report date') != day or (
-        nav != _number(change, 'endingValue')
+        nav != _activity_amount(change, 'endingValue')
     ):
         message = f'Activity date or NAV mismatch on {day}'
         raise FlexError(message)
     _check_activity_fields(statement, change)
-    interest = _number(equity, 'interestAccruals')
-    dividends = _number(equity, 'dividendAccruals')
-    if _number(equity, 'cash') + _number(equity, 'stock') + interest + dividends != nav:
+    interest = _activity_amount(equity, 'interestAccruals')
+    dividends = _activity_amount(equity, 'dividendAccruals')
+    if (
+        _activity_amount(equity, 'cash')
+        + _activity_amount(equity, 'stock')
+        + interest
+        + dividends
+        != nav
+    ):
         message = f'cash + stock + interestAccruals + dividendAccruals differs from NAV on {day}'
         raise FlexError(message)
     contracts, accruals = _accruals(statement, day)
     return DailyValue(
         day,
-        _number(change, 'startingValue'),
+        _activity_amount(change, 'startingValue'),
         nav,
-        _number(equity, 'cash'),
-        _number(equity, 'stock'),
-        _number(change, 'commissions'),
-        _number(change, 'dividends'),
-        _number(change, 'withholdingTax'),
-        _number(change, 'depositsWithdrawals'),
-        _number(change, 'interest'),
-        _number(change, 'changeInDividendAccruals'),
-        _number(change, 'changeInInterestAccruals'),
+        _activity_amount(equity, 'cash'),
+        _activity_amount(equity, 'stock'),
+        _activity_amount(change, 'commissions'),
+        _activity_amount(change, 'dividends'),
+        _activity_amount(change, 'withholdingTax'),
+        _activity_amount(change, 'depositsWithdrawals'),
+        _activity_amount(change, 'interest'),
+        _activity_amount(change, 'changeInDividendAccruals'),
+        _activity_amount(change, 'changeInInterestAccruals'),
         contracts,
         tuple(accruals + _payments(statement)),
         _commissions(statement),
@@ -485,7 +526,11 @@ def activity_days(data: bytes, account: str) -> list[DailyValue]:
     if root.tag != 'FlexQueryResponse' or root.get('type') != 'AF' or not statements:
         message = 'expected Activity Flex XML with daily statements'
         raise FlexError(message)
-    return [_daily_value(statement, account) for statement in statements]
+    if sum(1 for _ in root.iter()) > MAX_ACTIVITY_ROWS:
+        message = f'Activity XML exceeds {MAX_ACTIVITY_ROWS} elements, split the export'
+        raise FlexError(message)
+    with localcontext(EXACT):
+        return [_daily_value(statement, account) for statement in statements]
 
 
 def _local(element: ET.Element) -> str:

@@ -1,6 +1,7 @@
 """Import Activity Flex statements and check paper evidence offline (design 7.1)."""
 
 import os
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
@@ -13,13 +14,21 @@ from uuid import uuid4
 lazy import argparse
 
 from quant_trading.broker.flex import (
+    MAX_ACTIVITY_ROWS,
     MAX_BYTES,
     REPORT_ZONE,
     FlexError,
     activity_days,
     activity_source,
 )
-from quant_trading.data.snapshots import Series, SnapshotError, write_snapshot
+from quant_trading.common.checks import require_amount
+from quant_trading.data.snapshots import (
+    Series,
+    SnapshotError,
+    read_snapshot,
+    snapshots,
+    write_snapshot,
+)
 from quant_trading.ledger.income import (
     detail_gap,
     detail_problem,
@@ -38,6 +47,7 @@ from quant_trading.ledger.store import (
     BackfillError,
     Ledger,
     LedgerError,
+    PaperException,
 )
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run.config import (
@@ -61,7 +71,10 @@ lazy from quant_trading.run.schedule import Session
 BACKFILL = 'paper-backfill'
 REPLAY = 'paper-replay'
 READINESS = 'paper-readiness'
-COMMANDS = (BACKFILL, REPLAY, READINESS)
+CONFIRM = 'paper-confirm'
+CAP = 'paper-cap'
+COMMANDS = (BACKFILL, REPLAY, READINESS, CONFIRM, CAP)
+MAX_LAG = 3
 UNKNOWN = '尚无数据'
 MIN_COUNT = 2
 ROTATION_SESSIONS = 3
@@ -133,6 +146,16 @@ def _capture_bars(config: Config, ports: Ports, folder: Path, today: date) -> No
         if not final or final[-1].day != previous:
             message = f'missing final TRADES bar for {previous}'
             raise SnapshotError(message)
+        history = snapshots(folder, instrument.contract_id, Series.TRADES)
+        if history:
+            last = read_snapshot(history[-1].path).get_column('day')[-1]
+            final = [bar for bar in final if bar.day > last]
+            if not final:
+                continue
+            expected = exchange_sessions(last + timedelta(days=1), previous)
+            if [bar.day for bar in final] != [session.day for session in expected]:
+                message = 'missing intermediate daily TRADES bars'
+                raise SnapshotError(message)
         write_snapshot(
             folder,
             contract_id=instrument.contract_id,
@@ -190,6 +213,31 @@ def _download(
     return inserted, note
 
 
+def _local_activity(file: Path, account: str) -> list[DailyValue]:
+    """Apply the project's private-path check before opening any statement."""
+    if unignored_inside_a_working_copy(
+        file.absolute()
+    ) or unignored_inside_a_working_copy(file.resolve()):
+        message = 'Activity XML is visible to git, use a private ignored location'
+        raise ConfigError(message)
+    with file.open('rb') as stream:
+        return activity_days(stream.read(MAX_BYTES + 1), account)
+
+
+def _local_days(paths: list[Path], account: str) -> list[DailyValue]:
+    days: list[DailyValue] = []
+    count = 0
+    for path in paths:
+        for file in sorted(path.glob('*.xml')) if path.is_dir() else [path]:
+            rows = _local_activity(file, account)
+            count += sum(1 + len(row.distributions) + len(row.fees) for row in rows)
+            if count > MAX_ACTIVITY_ROWS:
+                message = f'Activity import exceeds {MAX_ACTIVITY_ROWS} rows, split the files into smaller runs'
+                raise BackfillError(message)
+            days.extend(rows)
+    return days
+
+
 def _backfill(
     config: Config,
     since: date | None,
@@ -222,13 +270,7 @@ def _backfill(
         if not expected:
             return 'Activity Flex: no prior session due'
     if paths:
-        days: list[DailyValue] = []
-        for path in paths:
-            for file in sorted(path.glob('*.xml')) if path.is_dir() else [path]:
-                with file.open('rb') as stream:
-                    days.extend(
-                        activity_days(stream.read(MAX_BYTES + 1), config.account)
-                    )
+        days = _local_days(paths, config.account)
         if not days or any(row.day not in expected for row in days):
             message = 'supply daily statements for closed sessions since launch'
             raise ValueError(message)
@@ -295,6 +337,8 @@ class Evidence:
     prices: Prices | None = None
     coverage_note: str = ''
     open_rule: bool = False
+    lag: int = 0
+    confirmations: tuple[PaperException, ...] = ()
 
     def gap(self) -> str:
         """Describe the first reason the NAV history cannot be used."""
@@ -386,19 +430,28 @@ def _read(config: Config, now: datetime) -> Evidence:
         launch = ledger.paper_launch(account)
         values = ledger.daily_values(account)
         trades, issue = executions(ledger, account, now.date())
-        jobs = ledger.paper_jobs(account)
+        jobs = [job for job in ledger.paper_jobs(account) if job.finished <= now]
+        confirmations = tuple(ledger.paper_exceptions(account))
         differences = len(ledger.open_differences(account))
         decisions = _decisions(ledger, config)
         closed = [
             (batch, ledger.orders(batch.batch_id))
             for batch in ledger.batches(account, BatchState.CLOSED)
-            if not batch.manual
         ]
         open_rule = any(
             not batch.manual for batch in ledger.batches(account, BatchState.SENT)
         )
     if not launch:
-        return Evidence([], [], trades, issue, jobs, differences, open_rule=open_rule)
+        return Evidence(
+            [],
+            [],
+            trades,
+            issue,
+            jobs,
+            differences,
+            open_rule=open_rule,
+            confirmations=confirmations,
+        )
     sessions = _closed(launch, now)
     try:
         prices = {
@@ -416,25 +469,40 @@ def _read(config: Config, now: datetime) -> Evidence:
             jobs,
             differences,
             coverage_note='unreadable TRADES snapshot',
+            confirmations=confirmations,
         )
+    total = len(sessions)
     sessions, note = _cutoff(sessions, values, prices)
+    lag = total - len(sessions)
     if not sessions:
-        return Evidence([], [], [], issue, jobs, differences, coverage_note=note)
+        return Evidence(
+            [],
+            [],
+            [],
+            issue,
+            jobs,
+            differences,
+            coverage_note=note,
+            lag=lag,
+            confirmations=confirmations,
+        )
     last = sessions[-1].day
-    recent = {s.day for s in sessions if s.day > last - timedelta(weeks=4)}
     batches = [
-        (batch, orders) for batch, orders in closed if batch.fill_session in recent
+        (batch, orders)
+        for batch, orders in closed
+        if now.date() - timedelta(weeks=4) < batch.fill_session <= now.date()
     ]
     return Evidence(
         sessions,
         [values[s.day] for s in sessions if s.day in values],
         [trade for trade in trades if trade.day <= last],
         issue,
-        [job for job in jobs if job.day <= last],
+        jobs,
         differences,
         sum(
             order.state != OrderState.FILLED
-            for _, orders in batches
+            for batch, orders in batches
+            if not batch.manual
             for order in orders
         ),
         sum(batch.flex_compared_at is None for batch, _ in batches),
@@ -442,6 +510,8 @@ def _read(config: Config, now: datetime) -> Evidence:
         prices,
         note,
         open_rule,
+        lag,
+        confirmations,
     )
 
 
@@ -451,7 +521,11 @@ def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
         return [], gap
     try:
         return replay(
-            evidence.values, evidence.trades, folder, prices=evidence.prices
+            evidence.values,
+            evidence.trades,
+            folder,
+            prices=evidence.prices,
+            confirmations=evidence.confirmations,
         ), ''
     except MissingEvidenceError as error:
         return [], str(error)
@@ -622,6 +696,7 @@ def _market_paths(
         for event in row.distributions
         if event.kind == 'accrual'
         and event.code == 'Po'
+        and event.dividend > 0
         and event.ex_date in days
         and event.contract in (row.ex_contracts or ())
     }
@@ -636,6 +711,7 @@ def _market_paths(
         for job in evidence.jobs
         if job.job == Job.RUN
         and job.day in windows
+        and job.finished.astimezone(REPORT_ZONE).date() <= last
         and windows[job.day][0] <= job.started <= job.finished < windows[job.day][1]
     ]
     successes = [job for job in runs if job.succeeded]
@@ -760,6 +836,8 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
     verdict = True if enough else None
     if missed or evidence.differences or evidence.failed_orders:
         verdict = False
+    if evidence.lag > MAX_LAG:
+        verdict = None
     first = min(missed + absent, default='none')
     return (
         f'3. four weeks {_status(passed=verdict)} | {start.date()}..{now.date()} ET, '
@@ -769,25 +847,58 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
     )
 
 
+def _confirmation_lines(evidence: Evidence) -> list[str]:
+    lines: list[str] = []
+    for item in evidence.confirmations:
+        kind = (
+            f'adjustment {item.adjustment_id}, cash {item.cash:+f}'
+            if item.adjustment_id
+            else 'statement revision'
+        )
+        lines.append(
+            f'{item.day} {kind}, confirmed {item.at.astimezone(REPORT_ZONE):%Y-%m-%d %H:%M:%S} ET: {item.reason}'
+        )
+    return lines
+
+
 def _readiness(
     evidence: Evidence, config: Config, symbol: str | None, now: datetime
 ) -> str:
-    gap = evidence.gap()
-    record_gap = gap or detail_gap(evidence.values, evidence.trades) or evidence.issue
-    coverage = f'{len(evidence.values)}/{len(evidence.sessions)} sessions'
-    if evidence.sessions:
-        coverage += f' {evidence.sessions[0].day}..{evidence.sessions[-1].day} ET'
     cutoff = evidence.sessions[-1].day if evidence.sessions else None
-    if cutoff:
-        now = min(now, now.combine(cutoff, time.max, tzinfo=REPORT_ZONE))
-    lines = [
-        f'cutoff {cutoff or "unavailable"} ET {evidence.coverage_note}'.rstrip(),
-        f'1. daily records {_status(passed=None if record_gap else True)} | {coverage} {record_gap}'.rstrip(),
-        _paths(evidence, config, symbol),
-        _operations(evidence, config, now),
+    header = f'cutoff {cutoff or "unavailable"} ET, lag {evidence.lag} sessions {evidence.coverage_note}'.rstrip()
+    operations = _operations(evidence, config, now)
+    if evidence.lag > MAX_LAG:
+        header += f', evidence exceeds {MAX_LAG}-session limit'
+        lines = [
+            f'1. daily records {UNKNOWN}',
+            f'2. paths {UNKNOWN}',
+            operations,
+            f'4. strategy deviation {UNKNOWN}',
+            f'5. strategy drawdown {UNKNOWN}',
+        ]
+    else:
+        record_gap = (
+            evidence.gap()
+            or detail_gap(evidence.values, evidence.trades)
+            or evidence.issue
+        )
+        coverage = f'{len(evidence.values)}/{len(evidence.sessions)} sessions'
+        lines = [
+            f'1. daily records {_status(passed=None if record_gap else True)} | {coverage} {record_gap}'.rstrip(),
+            _paths(evidence, config, symbol),
+            operations,
+            *_financial_checks(evidence, config),
+        ]
+    relevant = [
+        item for item in evidence.confirmations if cutoff and item.day <= cutoff
     ]
-    lines.extend(_financial_checks(evidence, config))
-    return '\n'.join(lines)
+    revisions = sum(item.adjustment_id is None for item in relevant)
+    for index, count in enumerate(
+        (len(relevant), len(relevant), 0, len(relevant), revisions)
+    ):
+        if count:
+            lines[index] += f' | 含人工确认 {count} 项'
+    return '\n'.join([header, *lines, *_confirmation_lines(evidence)])
 
 
 def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
@@ -799,12 +910,16 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
     if len(evidence.values) < MIN_SESSIONS or count < MIN_COUNT:
         minimum = f'{len(evidence.values)}/{MIN_SESSIONS} sessions, {count}/{MIN_COUNT} filled rule orders'
     rows, issue = _compare(evidence, config.paths.snapshots)
-    pending = evidence.open_rule or any(
-        not t.complete and not t.manual for t in evidence.trades
-    )
+    pending = evidence.open_rule
+    integrity = evidence.gap() or detail_gap(evidence.values, evidence.trades)
     reasons = [
         reason
-        for reason in (minimum, issue, 'incomplete rule order' if pending else '')
+        for reason in (
+            minimum,
+            integrity,
+            issue if issue != integrity else '',
+            'unsettled rule order' if pending else '',
+        )
         if reason
     ]
     gap = ' | '.join(reasons)
@@ -817,7 +932,7 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
     else:
         gap = f'{UNKNOWN} | {gap}'
     lines = [f'4. strategy deviation {gap}']
-    reason = evidence.gap() or minimum or issue
+    reason = integrity or minimum
     try:
         loss = None if reason else drawdown(evidence.values)
     except MissingEvidenceError as error:
@@ -831,6 +946,53 @@ def _financial_checks(evidence: Evidence, config: Config) -> list[str]:
     return lines
 
 
+def _exception(
+    args: argparse.Namespace, config: Config, now: datetime
+) -> tuple[PaperException, DailyValue | None]:
+    statement = None
+    if args.statement:
+        rows = _local_activity(args.statement, config.account)
+        if len(rows) != 1 or rows[0].day != args.day or args.cash_change is not None:
+            message = (
+                'supply just the revised statement for --day without --cash-change'
+            )
+            raise ConfigError(message)
+        statement = rows[0]
+    raw = args.cash_change if args.cash_change is not None else '0'
+    if not re.fullmatch(r'[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?', raw):
+        message = 'expected a signed decimal cash change'
+        raise ConfigError(message)
+    cash = require_amount('cash change', Decimal(raw), negative=True)
+    item = PaperException(args.day, args.reason, now, args.adjustment, cash=cash)
+    return item, statement
+
+
+def _record(args: argparse.Namespace, config: Config, now: datetime) -> tuple[int, str]:
+    """Acknowledge one dated event or record a limit without placing any order."""
+    check_paths_are_private(args.config, config)
+    if args.command == BACKFILL:
+        return 0, _backfill(config, args.since, args.flex, now)
+    exception = _exception(args, config, now) if args.command == CONFIRM else None
+    config.paths.locks.mkdir(parents=True, exist_ok=True)
+    with (
+        RunLock.acquire(lock_path(config.paths.locks, config.account)),
+        closing(Ledger.open(config.paths.ledger)) as ledger,
+    ):
+        backup = backup_path(config, ledger.version())
+        if exception is None:
+            ledger.set_paper_limit(
+                config.account, args.effective, config.capital_cap, backup=backup
+            )
+            return 0, f'paper limit effective {args.effective} ET'
+        item, statement = exception
+        changed = ledger.confirm_paper(
+            config.account, item, statement=statement, backup=backup
+        )
+        return 0, f'{item.day} ET: ' + (
+            'confirmation recorded' if changed else 'already recorded'
+        )
+
+
 def command(arguments: argparse.Namespace) -> tuple[int, str]:
     """Report observed evidence, keeping file paths and account ids out of errors."""
     try:
@@ -838,9 +1000,8 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
         if config.mode is not Mode.PAPER:
             return 2, 'usage: paper accounts only'
         now = datetime.now(REPORT_ZONE)
-        if arguments.command == BACKFILL:
-            check_paths_are_private(arguments.config, config)
-            return 0, _backfill(config, arguments.since, arguments.flex, now)
+        if arguments.command in (BACKFILL, CONFIRM, CAP):
+            return _record(arguments, config, now)
         evidence = _read(config, now)
         if arguments.command == READINESS:
             if arguments.treasury and _treasury(config, arguments.treasury) in (
@@ -850,10 +1011,11 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
                 return 2, 'usage: designate a configured short Treasury ETF'
             return 0, _readiness(evidence, config, arguments.treasury, now)
         rows, issue = _compare(evidence, config.paths.snapshots)
-        if issue:
-            return 1, f'{UNKNOWN} | {issue}'
-        return 0, _comparison(rows) + (
-            f'\n{evidence.coverage_note}' if evidence.coverage_note else ''
+        summary = f'{UNKNOWN} | {issue}' if issue else _comparison(rows)
+        return int(bool(issue)), '\n'.join(
+            filter(
+                None, [summary, evidence.coverage_note, *_confirmation_lines(evidence)]
+            )
         )
     except ConfigError as error:
         return 2, f'usage: {error}'

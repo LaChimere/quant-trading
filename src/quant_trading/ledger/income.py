@@ -1,8 +1,10 @@
 """Trace Activity credits and fees to their earlier paper records (design 7.1)."""
 
 from dataclasses import dataclass
+from decimal import localcontext
 lazy from datetime import date
 
+from quant_trading.common.checks import EXACT
 lazy from quant_trading.common.records import DailyValue, Distribution
 lazy from quant_trading.ledger.performance import Execution
 
@@ -45,7 +47,12 @@ def refunds(values: list[DailyValue]) -> list[Refund]:
 
 
 def detail_problem(row: DailyValue) -> str:
-    """Use the same section and amount checks for refill and readiness."""
+    """Use exact signed totals for both automatic refill and readiness."""
+    with localcontext(EXACT):
+        return _check_totals(row)
+
+
+def _check_totals(row: DailyValue) -> str:
     if (
         row.capital is None
         or row.generated is None
@@ -64,10 +71,14 @@ def detail_problem(row: DailyValue) -> str:
         return 'dividend detail differs from Change in NAV (check payment in lieu)'
     if sum(item.withholding for item in cash) != row.withholding:
         return 'withholding detail differs from Change in NAV (debit negative, refund positive)'
-    if (row.dividend_change or row.ex_contracts) and not any(
-        item.kind == 'accrual' for item in row.distributions
-    ):
+    accruals = [item for item in row.distributions if item.kind == 'accrual']
+    if row.ex_contracts and not accruals:
         return 'missing dividend accrual detail'
+    if (
+        sum(item.dividend - item.withholding for item in accruals)
+        != row.dividend_change
+    ):
+        return 'net dividend accrual detail differs from Change in NAV'
     if sum(fee.amount for fee in row.fees) != row.commissions:
         return (
             'commission detail differs from Change in NAV (expected negative USD fees)'
