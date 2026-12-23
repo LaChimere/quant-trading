@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 294" role="img" aria-labelledby="title">
+  <title id="title">The two phases of the paper trial: a drill with a 2-day average, then the 210-day rule for four weeks</title>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#416273"/></marker>
+  </defs>
+  <rect width="860" height="294" fill="#fff"/>
+  <g stroke="#416273">
+    <rect x="16" y="16" width="250" height="124" rx="6" fill="#fff5dd"/>
+    <rect x="306" y="16" width="238" height="124" rx="6" fill="#eef5f8"/>
+    <rect x="584" y="16" width="260" height="124" rx="6" fill="#e4f4ec"/>
+  </g>
+  <g fill="none" stroke="#416273" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M266 78H302"/><path d="M544 78H580"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" font-size="14" fill="#162f3b">
+    <text x="141" y="40" font-size="16" font-weight="bold">Drill: window = 2</text>
+    <text x="141" y="65">new ledger, flat account</text>
+    <text x="141" y="87">the rule rotates by itself</text>
+    <text x="141" y="109">ends after one rotation each way</text>
+    <text x="141" y="129">four weeks at most</text>
+    <text x="425" y="40" font-size="16" font-weight="bold">Switch: window = 210</text>
+    <text x="425" y="65">both legs filled, nothing open</text>
+    <text x="425" y="87">same strategy id and ledger</text>
+    <text x="425" y="109">the next weekly check adjusts</text>
+    <text x="425" y="129">what is held, as a rotation</text>
+    <text x="714" y="40" font-size="16" font-weight="bold">Formal: window = 210</text>
+    <text x="714" y="65">four weeks without a drill job</text>
+    <text x="714" y="87">all five checks must pass</text>
+    <text x="714" y="109">the owner decides on live trading</text>
+  </g>
+  <g fill="#416273">
+    <rect x="16" y="166" width="828" height="28" rx="4"/>
+    <rect x="16" y="208" width="828" height="28" rx="4"/>
+    <rect x="584" y="250" width="260" height="28" rx="4" fill="#2f7a54"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" font-size="14" fill="#fff">
+    <text x="430" y="185">Check 2, path counts: from the launch of the ledger, kept through the switch</text>
+    <text x="430" y="227">Checks 1, 4 and 5: from the launch, so the results of the drill stay in them</text>
+    <text x="714" y="269">Check 3, four weeks: starts afresh</text>
+  </g>
+</svg>

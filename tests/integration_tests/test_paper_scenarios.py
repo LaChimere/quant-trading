@@ -554,7 +554,8 @@ def test_accrual_amount_and_zero_quantity_are_checked_per_row(tmp_path: Path):
     data = paper.Evidence(
         exchange_sessions(date(2026, 12, 3), fixtures.FRIDAY), [row], [], '', [], 0
     )
-    assert paper._market_paths(data, cfg, 2, None)['SPY ex'] == 1
+    found = paper._market_paths(data, cfg, 2, None)['SPY ex']
+    assert (*found.handled, *found.failed, *found.open) == (fixtures.FRIDAY,)
 
 
 def test_later_retry_is_not_counted_before_it_finishes(tmp_path: Path):
@@ -574,9 +575,10 @@ def test_later_retry_is_not_counted_before_it_finishes(tmp_path: Path):
         for clock, ok in [('07:30', False), ('08:30', True)]
     ]
     data = paper.Evidence(exchange_sessions(day, day), [], [], '', jobs, 0)
-    assert paper._market_paths(data, cfg, SPY, None)['delay retry'] == 0
+    assert not paper._market_paths(data, cfg, SPY, None)['delay retry'].handled
     later_data = replace(data, sessions=exchange_sessions(day, later))
-    assert paper._market_paths(later_data, cfg, SPY, None)['delay retry'] == 1
+    found = paper._market_paths(later_data, cfg, SPY, None)['delay retry']
+    assert found.handled == (day,)
 
 
 @pytest.mark.parametrize(

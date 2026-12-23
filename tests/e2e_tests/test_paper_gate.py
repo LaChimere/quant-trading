@@ -28,7 +28,7 @@ from quant_trading.orders.planning import Side
 from quant_trading.run import paper
 from quant_trading.run.cli import main
 from quant_trading.run.schedule import Session, exchange_sessions
-from tests.e2e_tests.scenario import ACCOUNT, FIRST_BAR, SPY, Ran
+from tests.e2e_tests.scenario import ACCOUNT, FIRST_BAR, SPY, WINDOW, Ran
 from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_reserve import SGOV, Rotation, run_with
 from tests.simulation.broker import HoursText
@@ -61,10 +61,14 @@ class Months:
     spy: dict[date, Decimal] = field(init=False)
     sgov: dict[date, Decimal] = field(init=False)
     statements: list[str] = field(default_factory=list[str])
+    events: dict[str, Decimal] = field(default_factory=dict[str, Decimal])
     closing: Decimal = CASH
     """The net value on the last statement."""
     asleep: set[date] = field(default_factory=set[date])
     """Days on which the evening tick never starts."""
+    pays: dict[date, Decimal] = field(default_factory=dict[date, Decimal])
+    """What a share of SGOV pays, per ex date; the cash comes a session later."""
+    owed: Decimal = Decimal(0)
 
     def __post_init__(self) -> None:
         """Lay out prices, hours and the account's cash."""
@@ -149,6 +153,7 @@ class Months:
             if day > until:
                 return
             if before is not None:
+                self._distribute(day, before)
                 self.quote(before)
                 prices = {SPY: self.spy[before], SGOV: self.sgov[before]}
                 run_auction(
@@ -165,6 +170,45 @@ class Months:
             self._statement(day)
             before = day
 
+    def _distribute(self, day: date, before: date) -> None:
+        """Book what was owed as cash, and owe what goes ex on this day."""
+        state = self.rotation.scene.ib
+        self.events = {}
+        if self.owed:
+            self.events['Re'] = self.owed
+            state.summary = dataclasses.replace(
+                state.summary, total_cash=state.summary.total_cash + self.owed
+            )
+            self.rotation.scene.change_ib(state)
+            self.owed = Decimal(0)
+        shares = state.positions.get(SGOV, 0)
+        if day in self.pays and shares:
+            assert before < day
+            self.owed = self.events['Po'] = shares * self.pays[day]
+
+    def _income(self, day: date) -> dict[str, object]:
+        """Return the statement's fields and rows on distributions."""
+        paid = self.events.get('Re', Decimal(0))
+        accruals = ''.join(
+            f'<ChangeInDividendAccrual conid="{SGOV}" currency="USD" quantity="1" '
+            f'code="{code}" exDate="{day:%Y%m%d}" payDate="{day:%Y%m%d}" '
+            f'grossAmount="{amount if code == "Po" else -amount}" tax="0"/>'
+            for code, amount in self.events.items()
+        )
+        booked = (
+            f'<CashTransaction type="Dividends" conid="{SGOV}" amount="{paid}" '
+            f'currency="USD" dateTime="{day:%Y%m%d}"/>'
+            if paid
+            else ''
+        )
+        return {
+            'dividends': paid,
+            'accrued': self.owed,
+            'change': self.events.get('Po', Decimal(0)) - paid,
+            'accruals': accruals,
+            'booked': booked,
+        }
+
     def _statement(self, day: date) -> None:
         """Write IB's statement of a session from the simulated account."""
         state = self.rotation.scene.ib
@@ -177,7 +221,7 @@ class Months:
             if done.at.date() == day
         )
         cash, stock = state.summary.total_cash, self.stock(day)
-        nav = cash + stock
+        nav = cash + stock + self.owed
         self.statements.append(
             STATEMENT.format(
                 account=ACCOUNT,
@@ -188,6 +232,7 @@ class Months:
                 cash=cash,
                 stock=stock,
                 trades=trades,
+                **self._income(day),
             )
         )
         self.closing = nav
@@ -241,12 +286,13 @@ STATEMENT = (
     'period="LastBusinessDay" whenGenerated="{after};120000">'
     '<AccountInformation accountId="{account}" currency="USD"/>'
     '<ChangeInNAV startingValue="{opening}" endingValue="{nav}" commissions="0" '
-    'dividends="0" withholdingTax="0" depositsWithdrawals="0" interest="0" '
-    'changeInDividendAccruals="0" changeInInterestAccruals="0"/>'
+    'dividends="{dividends}" withholdingTax="0" depositsWithdrawals="0" '
+    'interest="0" changeInDividendAccruals="{change}" changeInInterestAccruals="0"/>'
     '<EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="{day}" '
     'total="{nav}" cash="{cash}" stock="{stock}" interestAccruals="0" '
-    'dividendAccruals="0"/></EquitySummaryInBase>'
-    '<Trades>{trades}</Trades><CashTransactions/><ChangeInDividendAccruals/>'
+    'dividendAccruals="{accrued}"/></EquitySummaryInBase>'
+    '<Trades>{trades}</Trades><CashTransactions>{booked}</CashTransactions>'
+    '<ChangeInDividendAccruals>{accruals}</ChangeInDividendAccruals>'
     '</FlexStatement>'
 )
 
@@ -262,7 +308,7 @@ def verdict(lines: list[str], number: int) -> str:
 def rotations(lines: list[str]) -> int:
     """Return how many rotations of the rule the second check counts."""
     line = next(line for line in lines if line.startswith('2. '))
-    found = re.search(r'rule buy \d+, sell \d+, rotation (\d+)', line)
+    found = re.search(r'rule rotation (\d+)', line)
     assert found, line
     return int(found[1])
 
@@ -470,3 +516,136 @@ def test_the_strategys_net_value_is_its_three_parts(tmp_path: Path):
         for order in months.rotation.scene.ledger().orders('qt-paper-20261030-1')
     ]
     assert bought == [True, True]
+
+
+# First a drill with a very short average, then the rule itself (design 7.1).
+
+DRILL = f'window = {WINDOW}', 'window = 2'
+FORMAL = 'window = 2', 'window = 30'
+SWITCH = date(2026, 11, 18)
+SWINGS = weeks('up', 'down', 'up', 'up', 'up', 'up', 'up', 'up')
+"""A 2-day average goes out on 2026-11-06 and back in on 2026-11-13."""
+
+
+def drilled(folder: Path) -> Months:
+    """Start with the drill's window; SGOV pays in November and in December."""
+    rotation = Rotation(folder)
+    rotation.configure(*DRILL)
+    months = Months(rotation, SWINGS)
+    months.pays = {
+        date(2026, 11, 12): Decimal('0.3'),
+        date(2026, 12, 1): Decimal('0.3'),
+    }
+    return months
+
+
+def switching(months: Months) -> Callable[[date], dict[str, int]]:
+    """Return what switches to the long average before the market opens on a day."""
+
+    def switch(day: date) -> dict[str, int]:
+        if day == SWITCH:
+            months.rotation.configure(*FORMAL)
+            months.rotation.configure('version = 1', 'version = 2')
+        return {}
+
+    return switch
+
+
+def test_a_drill_makes_the_rule_rotate_both_ways(tmp_path: Path):
+    """With a 2-day average a week that ends up holds SPY and one that ends down does not.
+
+    The path is the rule's own: weekly checks, two batches, no manual target.
+    SPY is bought on Tuesday the 17th. The report counts it a session later,
+    because no prices are downloaded on an evening without a batch.
+    """
+    months = drilled(tmp_path)
+
+    months.live(until=date(2026, 11, 18))
+
+    line = next(x for x in months.readiness(date(2026, 11, 18)) if x[0] == '2')
+    assert 'rule rotation 2 (out of SPY 1, into SPY 1), manual rotation 0' in line
+    assert 'buy 3 (rule 3, manual 0) | sell 2 (rule 2, manual 0)' in line
+    assert 'still needed: Treasury ex 1/2' in line
+
+
+def test_the_rule_itself_takes_over_and_the_paths_are_kept(tmp_path: Path):
+    """Four weeks count afresh; the drill's rotations stay, and one more adjusts.
+
+    The long average says out while the drill had bought SPY, so the first
+    weekly check after the switch sells it. That is a rotation of the rule.
+    The drill's last job ran on Tuesday 2026-11-17, after the close. The four
+    weeks are full on the first Tuesday evening with no drill job in them.
+    """
+    months = drilled(tmp_path)
+
+    months.live(until=date(2026, 11, 25), fills=switching(months))
+    adjusted = months.readiness(date(2026, 11, 25))
+    months.live(until=date(2026, 12, 14))
+    early = months.readiness(date(2026, 12, 14))
+    months.live(until=date(2026, 12, 15))
+    enough = months.readiness(date(2026, 12, 15))
+    months.live()
+    lines = months.readiness()
+
+    assert 'out of SPY 2, into SPY 1' in next(x for x in adjusted if x[0] == '2')
+    assert verdict(early, 3) == '尚无数据', early
+    assert verdict(enough, 3) == 'PASS', enough
+    assert verdict(early, 2) == 'PASS', early
+    assert rotations(lines) >= 3
+    assert [verdict(lines, number) for number in range(1, 6)] == ['PASS'] * 5, lines
+    line = next(x for x in lines if x[0] == '2')
+    for part in (
+        'Treasury ex: 2 handled',
+        'SPY ex: 证据期内未发生',
+        'early close: 1 handled',
+        'delay retry: 证据期内未发生',
+    ):
+        assert part in line
+
+
+def test_an_early_close_the_rule_slept_through_fails_the_paths(tmp_path: Path):
+    """The Friday after Thanksgiving is an evaluation day, and nobody evaluated."""
+    months = drilled(tmp_path)
+    friday = date(2026, 11, 27)
+    months.asleep = {friday}
+
+    months.live(fills=switching(months))
+
+    lines = months.readiness()
+    assert verdict(lines, 2) == 'FAIL', lines
+    assert f'early close: 0 handled, 1 FAILED ({friday})' in '\n'.join(lines)
+
+
+def test_spys_ex_date_is_seen_in_the_prices_while_it_is_not_held(tmp_path: Path):
+    """The rule is out over it, so no statement shows it; the download does."""
+    months = Months(Rotation(tmp_path), FLIPS)
+    ex = date(2026, 11, 18)
+    plain = months.quote
+
+    def quoted(last: date) -> None:
+        plain(last)
+        if last < ex:
+            return
+        state = months.rotation.scene.ib
+        state.bars[SPY, Series.ADJUSTED_LAST] = [
+            bar
+            if bar.day >= ex
+            else Bar(
+                bar.day,
+                *(
+                    (price * Decimal('0.997')).quantize(Decimal('0.000001'))
+                    for price in (bar.open, bar.high, bar.low, bar.close)
+                ),
+            )
+            for bar in state.bars[SPY, Series.TRADES]
+        ]
+        months.rotation.scene.change_ib(state)
+        path = months.rotation.scene.sim / YAHOO
+        answer = json.loads(path.read_text())
+        answer['SPY']['dividend_days'] = [str(ex)]
+        path.write_text(json.dumps(answer))
+
+    months.quote = quoted
+    months.live(until=date(2026, 12, 4))
+
+    assert 'SPY ex: 1 handled' in '\n'.join(months.readiness(date(2026, 12, 4)))

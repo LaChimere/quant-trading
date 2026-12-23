@@ -16,6 +16,7 @@ import pytest
 
 from quant_trading.broker import flex
 from quant_trading.broker.flex import FlexError, activity_days
+from quant_trading.common.records import Distribution
 from quant_trading.data.snapshots import Bar, Series, write_snapshot
 from quant_trading.ledger.income import detail_gap, refunds
 from quant_trading.ledger.performance import Execution, drawdown, replay, strategy_days
@@ -155,8 +156,10 @@ def test_end_to_end_with_a_missing_bar_then_a_complete_read_only_replay(tmp_path
     status, result = run(scene, 'paper-readiness')
     assert status == 0
     assert 'daily records PASS' in result
-    assert 'buy 1, sell 0, rotation 0' in result
-    assert 'delay retry 1' in result
+    assert 'buy 1 (rule 1, manual 0) | sell 0 (rule 0, manual 0)' in result
+    assert 'rule rotation 0 (out of SPY 0, into SPY 0)' in result
+    assert 'delay retry: 1 handled' in result
+    assert 'SPY ex: 证据期内未发生' in result
     assert 'four weeks 尚无数据' in result
     assert 'deviation 尚无数据' in result
     assert 'drawdown 尚无数据' in result
@@ -531,8 +534,8 @@ def test_rotations_require_a_later_batch_of_the_same_signal():
         follows='one',
     )
     third = replace(buy, day=date(2026, 12, 10))
-    assert paper._rotations([buy, sale, third], SPY, 2, decisions) == {buy.day}
-    assert paper._rotations([sale, third], SPY, 2, decisions) == {third.day}
+    assert paper._rotations([buy, sale, third], SPY, 2, decisions) == {buy.day: True}
+    assert paper._rotations([sale, third], SPY, 2, decisions) == {third.day: True}
     for invalid in (
         replace(buy, day=MONDAY),
         replace(buy, batch='one'),
@@ -553,7 +556,7 @@ def test_rotations_require_a_later_batch_of_the_same_signal():
     exit_spy = replace(sale, contract=SPY, target=0)
     reserve = replace(buy, contract=2)
     leaving = [replace(previous, spy=10), replace(current, spy=0)]
-    assert paper._rotations([exit_spy, reserve], SPY, 2, leaving) == {buy.day}
+    assert paper._rotations([exit_spy, reserve], SPY, 2, leaving) == {buy.day: False}
     assert not paper._rotations(
         [replace(exit_spy, target=8), reserve], SPY, 2, decisions
     )
@@ -1202,12 +1205,16 @@ def test_early_close_needs_a_timely_run_and_manual_counts_are_separate(tmp_path:
         0,
     )
     detail = paper._paths(data, config, 'QQQ')
-    assert 'rule buy 0' in detail
-    assert 'manual buy 1' in detail
-    assert 'early close 0' in detail
-    assert 'early close 1' in paper._paths(replace(data, jobs=[early]), config, 'QQQ')
+    assert 'buy 1 (rule 0, manual 1)' in detail
+    # Until Monday's cutoff the evaluation can still be done.
+    assert 'early close: 0 handled, 1 not over (2026-11-27)' in detail
+    timely = paper._paths(replace(data, jobs=[early]), config, 'QQQ')
+    assert 'early close: 1 handled' in timely
     late = replace(early, finished=eastern(date(2026, 11, 30), '09:28'))
-    assert 'early close 0' in paper._paths(replace(data, jobs=[late]), config, 'QQQ')
+    over = replace(data, sessions=exchange_sessions(day, date(2026, 11, 30)))
+    for jobs in ([late], [settle], [settle, replace(early, succeeded=False)]):
+        detail = paper._paths(replace(over, jobs=jobs), config, 'QQQ')
+        assert 'early close: 0 handled, 1 FAILED (2026-11-27)' in detail
 
 
 def test_ex_date_uses_the_posting_event_date_across_sessions(tmp_path: Path):
@@ -1221,93 +1228,306 @@ def test_ex_date_uses_the_posting_event_date_across_sessions(tmp_path: Path):
     )
     (row,) = activity_days(xml(text), ACCOUNT)
     data = paper.Evidence(exchange_sessions(FRIDAY, FRIDAY), [row], [], '', [], 0)
-    assert 'SPY ex 0' in paper._paths(data, cfg, None)
+    assert 'SPY ex: 证据期内未发生' in paper._paths(data, cfg, None)
     later = replace(data, sessions=exchange_sessions(FRIDAY, MONDAY))
     result = paper._paths(later, cfg, None)
-    assert 'SPY ex 1' in result
+    assert 'SPY ex: 0 handled, 1 FAILED (2026-12-07)' in result
+    settled = PaperJob(
+        'settle',
+        MONDAY,
+        eastern(MONDAY, '09:41'),
+        eastern(MONDAY, '09:42'),
+        succeeded=True,
+        delayed=False,
+        config_hash=cfg.trading_hash,
+    )
+    handled = paper._paths(replace(later, jobs=[settled]), cfg, None)
+    assert 'SPY ex: 1 handled' in handled
     assert 'posting date differs' in result
 
 
-def test_the_two_rotations_must_include_a_rule_flip(tmp_path: Path):
-    """Two drills alone cannot satisfy the path gate, even with all market events."""
-    from quant_trading.common.records import Distribution
+class PathCase:
+    """Evidence for check 2 that passes, for a test to spoil in one place.
 
-    cfg = load_config(Scene(tmp_path, second_instrument=True).config)
-    reserve = cfg.instruments[1].contract_id
-    sessions = exchange_sessions(date(2026, 11, 20), date(2026, 12, 24))
-    (first,) = activity_days(xml(STATEMENT), ACCOUNT)
-    rows: list[DailyValue] = []
-    jobs: list[PaperJob] = []
-    for session in sessions:
-        day = session.day
-        events = tuple(
-            Distribution(
-                contract, 'accrual', day, Decimal(1), Decimal(0), ex_date=day, code='Po'
-            )
-            for contract in (SPY, reserve)
-        )
-        rows.append(
+    Five weeks from 2026-11-20 with Thanksgiving's and Christmas's early
+    closes. The Treasury ETF pays twice. SPY pays nothing.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        """Lay out the statements, the jobs and two rotations of the rule."""
+        self.config = load_config(Scene(folder, second_instrument=True).config)
+        self.reserve = self.config.instruments[1].contract_id
+        sessions = exchange_sessions(date(2026, 11, 20), date(2026, 12, 28))
+        (first,) = activity_days(xml(STATEMENT), ACCOUNT)
+        self.rows = [
             replace(
                 first,
-                day=day,
-                capital=cfg.capital_cap,
-                ex_contracts=frozenset({SPY, reserve}),
-                distributions=events,
+                day=session.day,
+                capital=self.config.capital_cap,
+                ex_contracts=frozenset({SPY, self.reserve}),
+            )
+            for session in sessions
+        ]
+        self.pay(self.reserve, date(2026, 12, 1))
+        self.pay(self.reserve, date(2026, 12, 18))
+        self.jobs = [
+            PaperJob(
+                job,
+                day,
+                start,
+                start + timedelta(minutes=1),
+                succeeded=True,
+                delayed=False,
+                config_hash=self.config.trading_hash,
+            )
+            for job, day, start, _ in paper._windows(
+                self.config, sessions[0].day, sessions[-1].day
+            )
+        ]
+        into, out = date(2026, 11, 27), FRIDAY
+        self.decisions = [
+            paper.Decision(date(2026, 11, 20), 'before', 0),
+            paper.Decision(into, 'in', 10),
+            paper.Decision(out, 'out', 0),
+        ]
+        self.trades = [
+            self.trade(date(2026, 11, 30), 'in', self.reserve, -10, 1),
+            self.trade(date(2026, 12, 1), 'in-2', SPY, 10, 10, follows='in'),
+            self.trade(MONDAY, 'out', SPY, -10, 0),
+            self.trade(date(2026, 12, 8), 'out-2', self.reserve, 10, 11, follows='out'),
+        ]
+        self.sessions = sessions
+        self.own_ex_days: frozenset[date] = frozenset()
+
+    @staticmethod
+    def trade(
+        day: date,
+        batch: str,
+        contract: int,
+        shares: int,
+        target: int,
+        follows: str | None = None,
+    ) -> Execution:
+        """Return one fully filled order of the rule."""
+        return Execution(
+            day,
+            batch,
+            contract,
+            shares,
+            target,
+            at_open=True,
+            complete=True,
+            follows=follows,
+        )
+
+    def pay(self, contract: int, day: date) -> None:
+        """Post a distribution on its ex date."""
+        event = Distribution(
+            contract, 'accrual', day, Decimal(1), Decimal(0), ex_date=day, code='Po'
+        )
+        self.rows = [
+            replace(row, distributions=(*row.distributions, event))
+            if row.day == day
+            else row
+            for row in self.rows
+        ]
+
+    def fail(self, job: str, day: date, *, delayed: bool = False) -> None:
+        """Let a job fail on a day."""
+        self.jobs = [
+            replace(item, succeeded=False, delayed=delayed)
+            if (item.job, item.day) == (job, day)
+            else item
+            for item in self.jobs
+        ]
+
+    def line(self) -> str:
+        """Return the report's line for check 2."""
+        data = paper.Evidence(
+            self.sessions,
+            self.rows,
+            self.trades,
+            '',
+            self.jobs,
+            0,
+            decisions=self.decisions,
+            own_ex_days=self.own_ex_days,
+        )
+        return paper._paths(data, self.config, 'QQQ')
+
+
+THANKSGIVING_FRIDAY, CHRISTMAS_EVE = date(2026, 11, 27), date(2026, 12, 24)
+
+
+def test_check_two_passes_without_what_did_not_happen(tmp_path: Path):
+    """SPY paid nothing and no data came late; that is said and not held against it."""
+    line = PathCase(tmp_path).line()
+
+    assert line.startswith('2. paths PASS | buy 2 (rule 2, manual 0) | sell 2')
+    assert 'rule rotation 2 (out of SPY 1, into SPY 1), manual rotation 0' in line
+    assert 'Treasury ex: 2 handled' in line
+    assert 'SPY ex: 证据期内未发生' in line
+    assert 'early close: 2 handled' in line
+    assert 'delay retry: 证据期内未发生' in line
+    assert 'still needed' not in line
+
+
+@pytest.mark.parametrize(
+    ('spoil', 'needed'),
+    [
+        ('one way', 'rule rotation 1/2, rotation into SPY 0/1'),
+        ('same way twice', 'rotation into SPY 0/1'),
+        ('manual rotation', 'rule rotation 1/2, rotation out of SPY 0/1'),
+        ('one Treasury payment', 'Treasury ex 1/2'),
+        ('one sell', 'sell 1/2, rule rotation 1/2, rotation into SPY 0/1'),
+    ],
+)
+def test_check_two_names_what_is_still_needed(tmp_path: Path, spoil: str, needed: str):
+    """Each requirement alone keeps the check from passing.
+
+    A manual buy or sell counts as one: with one rotation made by hand, only
+    the rule's rotations are short.
+    """
+    case = PathCase(tmp_path)
+    match spoil:
+        case 'one way':
+            case.trades[:2] = [
+                replace(item, manual=True, target=99) for item in case.trades[:2]
+            ]
+        case 'same way twice':
+            week = timedelta(days=7)
+            again = [replace(t, day=t.day + 2 * week) for t in case.trades[2:]]
+            case.trades = [
+                *case.trades[2:],
+                replace(again[0], batch='again'),
+                replace(again[1], batch='again-2', follows='again'),
+            ]
+            case.decisions += [
+                paper.Decision(FRIDAY + week, 'hold', 10),
+                paper.Decision(FRIDAY + 2 * week, 'again', 0),
+            ]
+        case 'manual rotation':
+            case.trades[2:] = [replace(item, manual=True) for item in case.trades[2:]]
+        case 'one Treasury payment':
+            case.rows = [
+                replace(row, distributions=()) if row.day == date(2026, 12, 18) else row
+                for row in case.rows
+            ]
+        case _:
+            case.trades[0] = replace(case.trades[0], complete=False)
+
+    line = case.line()
+
+    assert line.startswith('2. paths FAIL')
+    assert line.split('still needed: ')[1] == needed
+
+
+def test_manual_buys_and_sells_count_and_manual_rotations_are_shown(tmp_path: Path):
+    """The rule's own two rotations bring the buys and sells already; drills add."""
+    case = PathCase(tmp_path)
+    case.trades += [
+        replace(case.trades[2], day=date(2026, 12, 14), batch='drill', manual=True),
+        replace(
+            case.trades[3],
+            day=date(2026, 12, 15),
+            batch='drill-2',
+            follows='drill',
+            manual=True,
+        ),
+    ]
+
+    line = case.line()
+
+    assert 'buy 3 (rule 2, manual 1) | sell 3 (rule 2, manual 1)' in line
+    assert 'rule rotation 2 (out of SPY 1, into SPY 1), manual rotation 1' in line
+
+
+@pytest.mark.parametrize('job', ['settle', 'run'])
+def test_an_early_close_that_was_not_handled_fails_check_two(tmp_path: Path, job: str):
+    """It happened, so both of its jobs had to succeed."""
+    case = PathCase(tmp_path)
+    case.fail(job, THANKSGIVING_FRIDAY)
+
+    line = case.line()
+
+    assert line.startswith('2. paths FAIL')
+    assert f'early close: 1 handled, 1 FAILED ({THANKSGIVING_FRIDAY})' in line
+
+
+def test_an_early_close_in_the_middle_of_a_week_asks_for_its_settling(tmp_path: Path):
+    """No evaluation is due then, and none is missed."""
+    case = PathCase(tmp_path)
+    wednesday = date(2026, 12, 16)
+    case.sessions = [
+        replace(item, closes=item.closes - timedelta(hours=3))
+        if item.day == wednesday
+        else item
+        for item in case.sessions
+    ]
+    assert 'early close: 3 handled' in case.line()
+
+    case.fail('settle', wednesday)
+    assert f'2 handled, 1 FAILED ({wednesday})' in case.line()
+
+
+def test_what_can_still_be_done_leaves_check_two_open(tmp_path: Path):
+    """On Christmas Eve itself the evaluation has until Monday's cutoff."""
+    case = PathCase(tmp_path)
+    case.fail('run', CHRISTMAS_EVE)
+    case.sessions = case.sessions[:-1]
+    case.rows = case.rows[:-1]
+
+    line = case.line()
+
+    assert line.startswith('2. paths 尚无数据')
+    assert f'1 not over ({CHRISTMAS_EVE})' in line
+
+
+@pytest.mark.parametrize('seen_in', ['statement', 'prices'])
+@pytest.mark.parametrize('handled', [True, False])
+def test_spys_ex_date_counts_once_it_comes_held_or_not(
+    tmp_path: Path, seen_in: str, *, handled: bool
+):
+    """December 18 is an evaluation day; while SPY is not held only prices show it."""
+    case = PathCase(tmp_path)
+    day = date(2026, 12, 18)
+    if seen_in == 'statement':
+        case.pay(SPY, day)
+    else:
+        case.own_ex_days = frozenset({day, date(2026, 9, 18)})
+    if not handled:
+        case.fail('run', day)
+
+    line = case.line()
+
+    assert line.startswith(f'2. paths {"PASS" if handled else "FAIL"}')
+    found = '1 handled' if handled else f'0 handled, 1 FAILED ({day})'
+    assert f'SPY ex: {found}' in line
+
+
+@pytest.mark.parametrize('retried', [True, False])
+def test_late_data_must_have_been_made_up_for(tmp_path: Path, *, retried: bool):
+    """A run stopped by a late bar counts as handled by a later one that succeeds."""
+    case = PathCase(tmp_path)
+    case.fail('run', FRIDAY, delayed=True)
+    if retried:
+        case.jobs.append(
+            PaperJob(
+                'run',
+                FRIDAY,
+                eastern(FRIDAY, '16:45'),
+                eastern(FRIDAY, '16:46'),
+                succeeded=True,
+                delayed=False,
+                config_hash=case.config.trading_hash,
             )
         )
-        if session.closes.astimezone(paper.REPORT_ZONE).hour < 16:
-            jobs.extend(
-                [
-                    PaperJob(
-                        'run',
-                        day,
-                        eastern(day, '13:12'),
-                        eastern(day, '13:13'),
-                        succeeded=False,
-                        delayed=True,
-                        config_hash=cfg.trading_hash,
-                    ),
-                    PaperJob(
-                        'run',
-                        day,
-                        eastern(day, '13:45'),
-                        eastern(day, '13:46'),
-                        succeeded=True,
-                        delayed=False,
-                        config_hash=cfg.trading_hash,
-                    ),
-                ]
-            )
-    sale = Execution(
-        MONDAY, 'check', reserve, -10, 1, at_open=True, complete=True, manual=True
-    )
-    buy = Execution(
-        date(2026, 12, 8),
-        'follow',
-        SPY,
-        10,
-        10,
-        at_open=True,
-        complete=True,
-        manual=True,
-        follows='check',
-    )
-    second = [
-        replace(sale, day=date(2026, 12, 14), batch='sell', contract=SPY, target=0),
-        replace(buy, day=date(2026, 12, 15), batch='buy', contract=reserve),
-    ]
-    decisions = [
-        paper.Decision(date(2026, 11, 27), 'prior', 0),
-        paper.Decision(FRIDAY, 'check', 10),
-    ]
-    data = paper.Evidence(
-        sessions, rows, [sale, buy, *second], '', jobs, 0, decisions=decisions
-    )
-    assert 'paths (>=2) FAIL' in paper._paths(data, cfg, 'QQQ')
-    mixed = replace(
-        data, trades=[replace(sale, manual=False), replace(buy, manual=False), *second]
-    )
-    assert 'paths (>=2) PASS' in paper._paths(mixed, cfg, 'QQQ')
+
+    line = case.line()
+
+    assert line.startswith(f'2. paths {"PASS" if retried else "FAIL"}')
+    found = '1 handled' if retried else f'0 handled, 1 FAILED ({FRIDAY})'
+    assert f'delay retry: {found}' in line
 
 
 def test_an_interior_gap_is_not_a_shorter_observation_window():

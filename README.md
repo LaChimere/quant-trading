@@ -330,11 +330,39 @@ Readiness checks the strategy reserve, then configured SGOV, then the optional
 `--treasury SYMBOL`. A rule rotation needs adjacent weekly SPY targets on
 opposite sides of zero and two fully executed legs under the same signal,
 one to three sessions apart. A retained Treasury position is allowed.
-Rule trades and manual target drills are counted separately. Each path needs
-two observations overall, including one complete rule rotation. An early
-close counts only after an on-time successful post-close evaluation.
+Check 2 shows how often each path came and whether the rule or a manual target
+caused it. It needs two buys, two sells, two ex dates of the Treasury ETF and two
+rotations by the rule, at least one in each direction. An ex date of SPY, an early
+close and a run after late data are not needed. If one came, its scheduled jobs must
+have succeeded in time, or the check fails; if none came, the line says
+"证据期内未发生" (did not occur in the evidence period). `still needed` lists what is short.
+A rotation appears one session after its purchase, when that day's prices are stored.
 Only trading settings reset the four-week observation window. A legacy job
 with only the old full-file hash can be verified against the identical file.
+
+#### Drill first, then the formal rule
+
+![The two phases of the paper trial](docs/images/paper-phases.svg)
+
+The 210-day rule rotates too rarely to be tested in four weeks. Start with
+`window = 2` in `[strategy]` and everything else as in the formal configuration.
+The rule then holds SPY after a week whose last close is above the close before it.
+With `window = 1` it could never hold. Design section 7.1 has the reasons and the odds.
+
+To switch to the formal rule:
+
+1. Wait until `paper-readiness` shows `rule rotation` with at least one out of SPY and
+   one into SPY.
+2. Run `status`. Go on only if no order is open and the last rotation has both legs.
+   A change during a rotation ends it until the next weekly check.
+3. Between two scheduled jobs, set `window = 210` and raise `version` by 1. Change
+   nothing else: `id` in `[strategy]` and `paths.ledger` tie the evidence together.
+4. Run `status` again. The timer needs no change, since the file's path is the same.
+5. After the next weekly check, compare the batch with the 210-day signal. If other
+   instruments are held, it sells, and a second batch buys after the next session.
+
+The path counts stay. Check 3 is undecided until four weeks after the last job of the
+drill. Checks 1, 4 and 5 go on from the launch.
 
 #### Strategy capital and income
 

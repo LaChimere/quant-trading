@@ -22,6 +22,7 @@ from quant_trading.broker.flex import (
     activity_source,
 )
 from quant_trading.common.checks import require_amount
+from quant_trading.data.checks import Download, dividend_days
 from quant_trading.data.snapshots import (
     Series,
     SnapshotError,
@@ -85,6 +86,8 @@ COMMANDS = (BACKFILL, REPLAY, READINESS, CONFIRM, CAP)
 MAX_LAG = 3
 UNKNOWN = '尚无数据'
 MIN_COUNT = 2
+ABSENT = '证据期内未发生'
+"""A path the calendar or the market did not offer; nothing is asked of it."""
 MIN_SESSIONS = 20
 MAX_GAP = Decimal('0.003')
 MAX_DRAWDOWN = Decimal('0.20')
@@ -349,6 +352,8 @@ class Evidence:
     limit_history: tuple[str, ...] = ()
     adjustment_issue: str = ''
     missing_actions: int = 0
+    own_ex_days: frozenset[date] = frozenset()
+    """The strategy instrument's ex-dividend dates by IB's prices, held or not."""
 
     def gap(self) -> str:
         """Describe the first reason the NAV history cannot be used."""
@@ -478,6 +483,7 @@ def _read(config: Config, now: datetime) -> Evidence:
             )
             for instrument in config.instruments
         }
+        own_ex_days = _own_ex_days(config)
     except SnapshotError, OSError:
         return Evidence(
             [],
@@ -541,7 +547,23 @@ def _read(config: Config, now: datetime) -> Evidence:
         limit_history,
         adjustment_issue,
         sum(t.day > now.date() - timedelta(weeks=4) for t in missing),
+        own_ex_days,
     )
+
+
+def _own_ex_days(config: Config) -> frozenset[date]:
+    """Return the strategy instrument's ex dates from the latest pair of downloads."""
+    folder, contract = config.paths.snapshots, config.strategy.contract_id
+    if not folder.is_dir():
+        return frozenset()
+    pair = [
+        snapshots(folder, contract, series)
+        for series in (Series.TRADES, Series.ADJUSTED_LAST)
+    ]
+    if not all(pair):
+        return frozenset()
+    trades, adjusted = (read_snapshot(history[-1].path) for history in pair)
+    return dividend_days(Download(trades, adjusted), config.check_limits)
 
 
 def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
@@ -645,10 +667,13 @@ def _rotations(
     decisions: list[Decision] | None = None,
     *,
     manual: bool = False,
-) -> set[date]:
-    """Require a weekly SPY flip for rules, a program target crossing zero for drills."""
+) -> dict[date, bool]:
+    """Return the day each rotation was completed and whether it went into SPY.
+
+    Require a weekly SPY flip for rules, a program target crossing zero for drills.
+    """
     if not spy or not treasury or spy == treasury:
-        return set()
+        return {}
     flips = _weekly_flips(decisions or [])
     eligible = sorted(
         (
@@ -659,12 +684,12 @@ def _rotations(
         key=lambda trade: trade.day,
     )
     if not eligible:
-        return set()
+        return {}
     sessions = {
         s.day: i
         for i, s in enumerate(exchange_sessions(eligible[0].day, eligible[-1].day))
     }
-    matches: set[date] = set()
+    matches: dict[date, bool] = {}
     sale: Execution | None = None
     for trade in eligible:
         if trade.manual != manual or trade.day not in sessions:
@@ -675,7 +700,7 @@ def _rotations(
             if 1 <= sessions[trade.day] - sessions[
                 sale.day
             ] <= MAX_FAILED_BUYS and _matched(sale, trade, spy, flips):
-                matches.add(trade.day)
+                matches[trade.day] = trade.contract == spy
             sale = None
     return matches
 
@@ -701,29 +726,85 @@ def _matched(sale: Execution, buy: Execution, spy: int, flips: dict[str, bool]) 
     return flips.get(signal) is entering and linked and (entering or sale.target == 0)
 
 
-def _path_counts(
-    evidence: Evidence, spy: int | None, treasury: int | None, *, manual: bool
-) -> dict[str, int]:
-    completed = [t for t in evidence.trades if t.complete and t.manual == manual]
-    return {
-        'buy': len({t.day for t in completed if t.shares > 0}),
-        'sell': len({t.day for t in completed if t.shares < 0}),
-        'rotation': len(
-            _rotations(
-                evidence.trades, spy, treasury, evidence.decisions, manual=manual
+@dataclass(frozen=True, slots=True)
+class _Handling:
+    """How the days on which something happened were handled, as of the cutoff."""
+
+    handled: tuple[date, ...] = ()
+    failed: tuple[date, ...] = ()
+    open: tuple[date, ...] = ()
+    """Days whose jobs can still be done after the cutoff."""
+
+    def text(self) -> str:
+        """Say what happened, or that nothing did."""
+        if not (self.handled or self.failed or self.open):
+            return ABSENT
+        parts = [f'{len(self.handled)} handled']
+        for name, days in (('FAILED', self.failed), ('not over', self.open)):
+            if days:
+                parts.append(f'{len(days)} {name} ({", ".join(map(str, days))})')
+        return ', '.join(parts)
+
+
+def _handling(
+    evidence: Evidence, config: Config, days: set[date], *, retried: bool = False
+) -> _Handling:
+    """Judge days by the scheduled jobs that were due on them.
+
+    A day is handled when each of its jobs succeeded within its window: the
+    settling, except on the launch day, which the program did not open, and
+    the rule's evaluation where the day is one. With `retried` only the runs
+    are asked, whatever day it is, for one that succeeded after a delay.
+    """
+    if not days:
+        return _Handling()
+    launch, last = evidence.sessions[0].day, evidence.sessions[-1].day
+    done: dict[bool | None, list[date]] = {True: [], False: [], None: []}
+    windows = _windows(config, launch, last, every_run=retried)
+    for day in sorted(days):
+        verdicts: list[bool | None] = []
+        for job, due, earliest, deadline in windows:
+            if due != day or (job == Job.SETTLE and (retried or day == launch)):
+                continue
+            jobs = [
+                item
+                for item in evidence.jobs
+                if (item.job, item.day) == (job, day)
+                and earliest <= item.started <= item.finished < deadline
+                and item.finished.astimezone(REPORT_ZONE).date() <= last
+            ]
+            good = any(
+                item.succeeded and (not retried or _after_delay(item, jobs))
+                for item in jobs
             )
-        ),
-    }
+            over = deadline.astimezone(REPORT_ZONE).date() <= last
+            verdicts.append(True if good else False if over else None)
+        worst = False if False in verdicts else None if None in verdicts else True
+        done[worst].append(day)
+    return _Handling(tuple(done[True]), tuple(done[False]), tuple(done[None]))
+
+
+def _after_delay(job: PaperJob, jobs: list[PaperJob]) -> bool:
+    """Tell whether a run made up for one that late data had stopped."""
+    return any(
+        prior.delayed
+        and not prior.succeeded
+        and prior.finished < job.started
+        and prior.config_hash == job.config_hash
+        for prior in jobs
+    )
 
 
 def _market_paths(
     evidence: Evidence, config: Config, spy: int | None, treasury: int | None
-) -> dict[str, int]:
+) -> dict[str, _Handling]:
+    """Return what the calendar and the market brought, and how it was handled."""
     if not evidence.sessions:
-        return {'SPY ex': 0, 'Treasury ex': 0, 'early close': 0, 'delay retry': 0}
-    start, last = evidence.sessions[0].day, evidence.sessions[-1].day
+        return dict.fromkeys(
+            ('SPY ex', 'Treasury ex', 'early close', 'delay retry'), _Handling()
+        )
     days = {session.day for session in evidence.sessions}
-    events = {
+    posted = {
         (event.contract, event.ex_date)
         for row in evidence.values
         for event in row.distributions
@@ -733,52 +814,71 @@ def _market_paths(
         and event.ex_date in days
         and event.contract in (row.ex_contracts or ())
     }
-    calendar = exchange_sessions(start, last + timedelta(days=10))
-    windows = {
-        s.day: (s.closes + RUN_AFTER_CLOSE, following.opens - config.timing.cutoff_lead)
-        for s, following in pairwise(calendar)
-        if s.day in days
+    ex_days = {
+        contract: {day for key, day in posted if key == contract and day is not None}
+        for contract in (spy, treasury)
     }
-    runs = [
-        job
-        for job in evidence.jobs
-        if job.job == Job.RUN
-        and job.day in windows
-        and job.finished.astimezone(REPORT_ZONE).date() <= last
-        and windows[job.day][0] <= job.started <= job.finished < windows[job.day][1]
-    ]
-    successes = [job for job in runs if job.succeeded]
     early = {
         s.day
         for s in evidence.sessions
         if s.closes.astimezone(REPORT_ZONE).time() < time(16)
     }
-    retries = {
+    delayed = {
         job.day
-        for job in successes
-        if any(
-            prior.day == job.day
-            and not prior.succeeded
-            and prior.delayed
-            and prior.finished < job.started
-            and prior.config_hash == job.config_hash
-            for prior in runs
-        )
+        for job in evidence.jobs
+        if job.job == Job.RUN
+        and job.day in days
+        and job.delayed
+        and not job.succeeded
+        and job.finished.astimezone(REPORT_ZONE).date() <= evidence.sessions[-1].day
     }
+    # SPY is not held while the rule is out, and the ex date still tests the data.
+    own = ex_days[spy] | (evidence.own_ex_days & days)
     return {
-        'SPY ex': sum(contract == spy for contract, _ in events),
-        'Treasury ex': sum(contract == treasury for contract, _ in events),
-        'early close': len(early & {job.day for job in successes}),
-        'delay retry': len(retries),
+        'SPY ex': _handling(evidence, config, own),
+        'Treasury ex': _handling(evidence, config, ex_days[treasury]),
+        'early close': _handling(evidence, config, early),
+        'delay retry': _handling(evidence, config, delayed, retried=True),
     }
 
 
 def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
+    """Report check 2: what the rule must do often, and what may not happen at all.
+
+    Buys and sells count from the rule and from manual targets. Rotations must
+    be the rule's, in both directions. The Treasury ETF pays every month, so its
+    ex dates are asked for. SPY's ex dates, early closes and late data come when
+    they come: each that came must have been handled (design section 7.1).
+    """
     spy, treasury = config.strategy.contract_id, _treasury(config, symbol)
-    rule = _path_counts(evidence, spy, treasury, manual=False)
-    drills = _path_counts(evidence, spy, treasury, manual=True)
+
+    def days(sign: int, *, manual: bool) -> int:
+        return len(
+            {
+                t.day
+                for t in evidence.trades
+                if t.complete and t.manual == manual and t.shares * sign > 0
+            }
+        )
+
+    found = {
+        name: (days(sign, manual=False), days(sign, manual=True))
+        for name, sign in (('buy', 1), ('sell', -1))
+    }
+    rule = _rotations(evidence.trades, spy, treasury, evidence.decisions)
+    drills = _rotations(evidence.trades, spy, treasury, manual=True)
+    into = sum(rule.values())
     market = _market_paths(evidence, config, spy, treasury)
-    totals = [rule[key] + drills[key] for key in rule] + list(market.values())
+    reserve = market['Treasury ex']
+    asked = [
+        *((name, sum(counts), MIN_COUNT) for name, counts in found.items()),
+        ('rule rotation', len(rule), MIN_COUNT),
+        ('rotation out of SPY', len(rule) - into, 1),
+        ('rotation into SPY', into, 1),
+        ('Treasury ex', len(reserve.handled), MIN_COUNT),
+    ]
+    short = [f'{name} {count}/{least}' for name, count, least in asked if count < least]
+    offered = [market[name] for name in ('SPY ex', 'early close', 'delay retry')]
     complete = bool(
         spy
         and treasury
@@ -788,11 +888,22 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
         and not evidence.gap()
         and all(row.ex_contracts is not None for row in evidence.values)
     )
-    passed = min(totals) >= MIN_COUNT and rule['rotation'] >= 1
+    passed: bool | None = not short and not any(item.failed for item in offered)
+    if not complete or (passed and any(item.open for item in offered)):
+        passed = None
     parts = [
-        name + ', '.join(f'{key} {v}' for key, v in counts.items())
-        for name, counts in (('rule ', rule), ('manual ', drills), ('market ', market))
+        *(
+            f'{name} {sum(counts)} (rule {counts[0]}, manual {counts[1]})'
+            for name, counts in found.items()
+        ),
+        (
+            f'rule rotation {len(rule)} (out of SPY {len(rule) - into}, into SPY {into}), '
+            f'manual rotation {len(drills)}'
+        ),
+        *(f'{name}: {item.text()}' for name, item in market.items()),
     ]
+    if short:
+        parts.append('still needed: ' + ', '.join(short))
     if not treasury:
         parts.append('Treasury ETF unspecified')
     if any(row.ex_contracts is None for row in evidence.values):
@@ -803,39 +914,35 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
         for item in row.distributions
     ):
         parts.append('posting date differs from ex date, counted by ex date')
-    return (
-        f'2. paths (>=2) {_status(passed=passed if complete else None)} | '
-        + ' | '.join(parts)
-    )
+    return f'2. paths {_status(passed=passed)} | ' + ' | '.join(parts)
+
+
+def _windows(
+    config: Config, first: date, last: date, *, every_run: bool = False
+) -> list[tuple[Job, date, datetime, datetime]]:
+    """Return when each session's jobs may run: its settling and the rule's evaluation.
+
+    Evaluations are due on the rule's evaluation days, or with `every_run`
+    after each session, as the schedule starts them for a reserve.
+    """
+    windows: list[tuple[Job, date, datetime, datetime]] = []
+    sessions = exchange_sessions(first, last + timedelta(days=10))
+    for current, following in pairwise(sessions):
+        opened, closed = current.opens + SETTLE_AFTER_OPEN, current.closes
+        windows.append((Job.SETTLE, current.day, opened, closed))
+        weekly = current.day.isocalendar()[:2] != following.day.isocalendar()[:2]
+        if every_run or config.strategy.frequency is Frequency.DAILY or weekly:
+            cutoff = following.opens - config.timing.cutoff_lead
+            windows.append((Job.RUN, current.day, closed + RUN_AFTER_CLOSE, cutoff))
+    return windows
 
 
 def _due(
     config: Config, start: datetime, now: datetime
 ) -> list[tuple[Job, date, datetime, datetime]]:
-    """Include a rule run once its submission deadline has passed."""
-    windows: list[tuple[Job, date, datetime, datetime]] = []
-    sessions = exchange_sessions(
-        start.date() - timedelta(days=14), now.date() + timedelta(days=14)
-    )
-    for current, following in pairwise(sessions):
-        if start < current.closes <= now:
-            windows.append(
-                (
-                    Job.SETTLE,
-                    current.day,
-                    current.opens + SETTLE_AFTER_OPEN,
-                    current.closes,
-                )
-            )
-        weekly = current.day.isocalendar()[:2] != following.day.isocalendar()[:2]
-        cutoff = following.opens - config.timing.cutoff_lead
-        if (
-            config.strategy.frequency is Frequency.DAILY or weekly
-        ) and start < cutoff <= now:
-            windows.append(
-                (Job.RUN, current.day, current.closes + RUN_AFTER_CLOSE, cutoff)
-            )
-    return windows
+    """Return the jobs whose deadline has passed, a run's being its submission cutoff."""
+    first, last = start.date() - timedelta(days=14), now.date() + timedelta(days=4)
+    return [due for due in _windows(config, first, last) if start < due[3] <= now]
 
 
 def _operations(evidence: Evidence, config: Config, now: datetime) -> str:

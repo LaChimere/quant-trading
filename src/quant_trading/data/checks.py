@@ -307,6 +307,11 @@ def _steps(found: _Findings, new: Download, limits: CheckLimits) -> list[Dividen
     return steps
 
 
+def dividend_days(download: Download, limits: CheckLimits) -> frozenset[date]:
+    """Return the ex-dividend dates that a checked download shows (rule 4)."""
+    return frozenset(step.day for step in _steps(_Findings(), download, limits))
+
+
 @dataclass(frozen=True, slots=True)
 class _Compared:
     """The ratio of new to old closes of one series over the common days."""
