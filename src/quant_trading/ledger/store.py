@@ -468,7 +468,7 @@ class SnapshotUse:
 
 @dataclass(frozen=True, slots=True)
 class Confirmation:
-    """The owner's answer to one question of the data checks."""
+    """What was confirmed: a question of the data checks, or the formal settings."""
 
     account: str
     at: datetime

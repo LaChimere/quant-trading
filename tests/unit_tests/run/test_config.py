@@ -284,7 +284,7 @@ def test_a_reserve_that_does_not_add_up_is_refused(
         ('band = "0.05"', '# a remark\nband = "0.05"', True),
         ('band = "0.05"', 'band = "0.050"', True),
         ('period_days = 30', 'period_days = 30\nactivity_query_id = "7"', True),
-        ('period_days = 30', 'period_days = 31', True),
+        ('period_days = 30', 'period_days = 31', False),
         ('request_seconds = 5', 'request_seconds = 6', True),
         ('band = "0.05"', 'band = "0.06"', False),
         ('hold_weight = "0.90"', 'hold_weight = "0.80"', False),

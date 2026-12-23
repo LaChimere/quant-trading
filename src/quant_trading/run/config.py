@@ -183,7 +183,11 @@ class Config:
         return self._settings_hash(cap=False)
 
     def _settings_hash(self, *, cap: bool) -> str:
-        """Hash what decides on trades: not the version, reports, paths or connection."""
+        """Hash what decides on trades: not the version, reports, paths or connection.
+
+        How far back the Trade Confirmation query reaches does count: a
+        shorter reach skips comparisons that would have stopped a run.
+        """
         limits = asdict(self.limits)
         limits.pop('instruments')  # Already represented by the sorted instrument list.
         fields = (
@@ -197,6 +201,7 @@ class Config:
             asdict(self.timing),
             asdict(self.check_limits),
             self.history_years,
+            self.flex_period_days,
         )
         data = json.dumps(fields, sort_keys=True, default=_setting)
         return hashlib.sha256(data.encode()).hexdigest()
@@ -747,18 +752,19 @@ def check_paths_are_private(
     ticks = (
         [
             paths.locks / 'x.scheduled.lock',
-            paths.locks / 'x.scheduled.json',
-            paths.locks / '.x.scheduled.json.y.partial',
         ]
         if scheduled
         else []
     )
+    state = paths.ledger.with_name(f'{paths.ledger.name}.x.scheduled.json')
+    states = [state, state.with_name(f'.{state.name}.y.partial')] if scheduled else []
     log = [paths.reports / 'scheduled.log'] if scheduled else []
     named = {
         'the configuration file': [config_file.resolve()],
         'paths.ledger': [
             paths.ledger,
             paths.ledger.with_name(f'{paths.ledger.name}-journal'),
+            *states,
         ],
         'paths.locks': [paths.locks / 'x.lock', *ticks],
         'paths.snapshots': [

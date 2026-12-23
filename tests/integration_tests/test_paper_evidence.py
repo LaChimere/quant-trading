@@ -122,7 +122,7 @@ def populated(scene: Scene) -> Path:
 
 
 def test_end_to_end_with_a_missing_bar_then_a_complete_read_only_replay(tmp_path: Path):
-    """The fill price is 431. Model open 430, close 432, size 46, model cost 3.956."""
+    """The fill price is 431. Model open 430, close 432, size 46, IB's commission 1."""
     scene = Scene(tmp_path)
     report = populated(scene)
     command = ('paper-backfill', '--since', str(FRIDAY), '--flex', str(report))
@@ -150,16 +150,20 @@ def test_end_to_end_with_a_missing_bar_then_a_complete_read_only_replay(tmp_path
     before = config.paths.ledger.read_bytes()
     status, result = run(scene, 'paper-replay')
     assert status == 0
-    assert '20045.00   20088.04' in result
-    assert 'cumulative gap -0.2143%' in result
-    assert 'largest daily gaps: 2026-12-07 -0.2152%' in result
+    assert '20045.00   20091.00' in result
+    assert 'cumulative gap -0.2290%' in result
+    assert 'largest daily gaps: 2026-12-07 -0.2300%' in result
+    assert (
+        'commissions 1.00 USD on 19826.00 USD traded, 0.0050% one way; '
+        'at the 0.02% of the backtests it would be 3.97 USD'
+    ) in result
     status, result = run(scene, 'paper-readiness')
     assert status == 0
     assert 'daily records PASS' in result
     assert 'buy 1 (rule 1, manual 0) | sell 0 (rule 0, manual 0)' in result
     assert 'rule rotation 0 (out of SPY 0, into SPY 0)' in result
     assert 'delay retry: 1 handled' in result
-    assert 'SPY ex: 证据期内未发生' in result
+    assert 'SPY ex: 尚未核对到 2026-12-07' in result
     assert 'four weeks 尚无数据' in result
     assert 'deviation 尚无数据' in result
     assert 'drawdown 尚无数据' in result
@@ -491,7 +495,7 @@ def test_four_weeks_checks_every_due_job_and_differences(tmp_path: Path):
         )
         for day in fridays
     )
-    data = paper.Evidence(sessions, [], [], '', jobs, 0)
+    data = paper.Evidence(sessions, [], [], '', jobs, 0, formal=config.trading_hash)
     assert 'four weeks PASS' in paper._operations(data, config, NOW)
     assert 'four weeks FAIL' in paper._operations(
         replace(data, differences=1), config, NOW
@@ -563,10 +567,15 @@ def test_rotations_require_a_later_batch_of_the_same_signal():
 
 
 def test_replay_charges_each_leg_once_and_respects_closing_orders(tmp_path: Path):
-    """Price the opening purchase and closing sale independently of actual commissions."""
+    """Fill at the auctions' prices and pay the commissions IB charged."""
     first, second = activity_days(xml(STATEMENT, PURCHASE), ACCOUNT)
     values = [
-        replace(first, stock=Decimal(1010), capital=Decimal(50000)),
+        replace(
+            first,
+            stock=Decimal(1010),
+            capital=Decimal(50000),
+            commissions=Decimal('-0.35'),
+        ),
         replace(second, stock=Decimal(0), capital=Decimal(50000)),
     ]
     trades = [
@@ -584,8 +593,9 @@ def test_replay_charges_each_leg_once_and_respects_closing_orders(tmp_path: Path
         downloaded_at=NOW,
     )
     result = replay(values, trades, tmp_path)
-    assert result[0].model == Decimal('50009.8')
-    assert result[1].model == Decimal('50029.594')
+    assert result[0].model == Decimal('50009.65')
+    assert second.commissions == -1
+    assert result[1].model == Decimal('50028.65')
 
 
 def test_missing_launch_day_prevents_shortening_the_measurement_period(tmp_path: Path):
@@ -609,14 +619,14 @@ def test_missing_launch_day_prevents_shortening_the_measurement_period(tmp_path:
 @pytest.mark.parametrize(
     ('nav', 'deviation', 'loss'),
     [
-        ('50148.997', 'PASS', 'PASS'),
-        ('50148.998', 'FAIL', 'PASS'),
+        ('50150', 'PASS', 'PASS'),
+        ('50150.001', 'FAIL', 'PASS'),
         ('40000', 'FAIL', 'PASS'),
         ('39999', 'FAIL', 'FAIL'),
     ],
 )
 def test_gate_limits_are_inclusive(tmp_path: Path, nav: str, deviation: str, loss: str):
-    """Buying 50 at 100 costs one dollar, leaving a model NAV of 49,999."""
+    """The model buys 50 at 100, which leaves its NAV at 50,000."""
     config = load_config(Scene(tmp_path).config)
     data = observation(Decimal(nav))
     lines = paper._readiness(data, config, None, NOW)
@@ -625,13 +635,13 @@ def test_gate_limits_are_inclusive(tmp_path: Path, nav: str, deviation: str, los
 
 
 def observation(nav: Decimal) -> paper.Evidence:
-    """Twenty sessions and two distinct filled rule orders, each costing fifty cents."""
+    """Twenty sessions and two distinct filled rule orders, free of charge."""
     sessions = exchange_sessions(date(2026, 11, 2), FRIDAY)[:20]
     (first,) = activity_days(xml(STATEMENT), ACCOUNT)
     previous = first.opening
     values: list[DailyValue] = []
     for index, session in enumerate(sessions):
-        ending = Decimal('49999.5') if not index else nav
+        ending = first.opening if not index else nav
         stock = Decimal(2500 if not index else 5000)
         values.append(
             replace(
@@ -683,7 +693,7 @@ def test_idle_cash_cannot_hide_a_strategy_loss_or_price_gap(tmp_path: Path):
     assert drawdown([value]) == Decimal('0.21')
     (comparison,) = replay([value], [trade], config.paths.snapshots)
     assert comparison.actual == 15800
-    assert comparison.model == 15996
+    assert comparison.model == 16000
     assert comparison.allocation.idle_cash == 980000
 
 
@@ -949,19 +959,19 @@ def test_missing_actual_position_is_not_a_replay(tmp_path: Path):
 @pytest.mark.parametrize('filled', [0, 10])
 def test_missed_or_partial_exit_replays_the_target(tmp_path: Path, filled: int):
     """The model exits fully. The actual account keeps the missed shares through a fall."""
-    data = observation(Decimal('49999'))
+    data = observation(Decimal(50000))
     sell_day = data.sessions[2].day
     sale = Execution(sell_day, 'three', SPY, -filled, 0, at_open=True, complete=False)
     values = data.values[:2]
     previous = values[-1].nav
     for value in data.values[2:]:
-        nav = Decimal(49999 - (50 - filled) * 20)
+        nav = Decimal(50000 - (50 - filled) * 20)
         values.append(
             replace(
                 value,
                 opening=previous,
                 nav=nav,
-                cash=Decimal(44999 + filled * 100),
+                cash=Decimal(45000 + filled * 100),
                 stock=Decimal((50 - filled) * 80),
             )
         )
@@ -972,8 +982,8 @@ def test_missed_or_partial_exit_replays_the_target(tmp_path: Path, filled: int):
     data = replace(data, trades=[*data.trades, sale], values=values)
     rows, issue = paper._compare(data, tmp_path)
     assert issue == ''
-    assert rows[-1].model == 49998
-    assert rows[-1].actual == 49999 - (50 - filled) * 20
+    assert rows[-1].model == 50000
+    assert rows[-1].actual == 50000 - (50 - filled) * 20
     assert abs(rows[-1].cumulative) > Decimal('0.01')
     cfg = load_config(Scene(tmp_path).config)
     assert 'deviation FAIL' in paper._readiness(data, cfg, None, NOW)
@@ -1227,9 +1237,13 @@ def test_ex_date_uses_the_posting_event_date_across_sessions(tmp_path: Path):
         'code="Po"/></ChangeInDividendAccruals>',
     )
     (row,) = activity_days(xml(text), ACCOUNT)
-    data = paper.Evidence(exchange_sessions(FRIDAY, FRIDAY), [row], [], '', [], 0)
+    data = paper.Evidence(
+        exchange_sessions(FRIDAY, FRIDAY), [row], [], '', [], 0, own_checked=FRIDAY
+    )
     assert 'SPY ex: 证据期内未发生' in paper._paths(data, cfg, None)
-    later = replace(data, sessions=exchange_sessions(FRIDAY, MONDAY))
+    later = replace(
+        data, sessions=exchange_sessions(FRIDAY, MONDAY), own_checked=MONDAY
+    )
     result = paper._paths(later, cfg, None)
     assert 'SPY ex: 0 handled, 1 FAILED (2026-12-07)' in result
     settled = PaperJob(
@@ -1298,6 +1312,7 @@ class PathCase:
         ]
         self.sessions = sessions
         self.own_ex_days: frozenset[date] = frozenset()
+        self.own_checked: date | None = sessions[-1].day
 
     @staticmethod
     def trade(
@@ -1352,6 +1367,7 @@ class PathCase:
             0,
             decisions=self.decisions,
             own_ex_days=self.own_ex_days,
+            own_checked=self.own_checked,
         )
         return paper._paths(data, self.config, 'QQQ')
 

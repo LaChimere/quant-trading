@@ -25,7 +25,7 @@ lazy from typing import TextIO
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger, PaperJob
-from quant_trading.orders.states import OrderState
+from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import kill_cli, paper, scheduled, status
 from quant_trading.run.adjust import Request, adjust
 from quant_trading.run.config import (
@@ -40,7 +40,13 @@ from quant_trading.run.lock import (
     RunLockLostError,
     lock_path,
 )
-from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
+from quant_trading.run.rebalance import (
+    BY_SCHEDULE,
+    Context,
+    Ending,
+    rebalance,
+    settle_only,
+)
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
 from quant_trading.run.schedule import Frequency, sessions_near
@@ -180,6 +186,8 @@ def _paper_arguments(command: argparse.ArgumentParser, name: str) -> None:
             '--replace', type=date.fromisoformat, action=_Once, metavar='OLD-DATE'
         )
         command.add_argument('--reason', type=_reason, action=_Once)
+    if name == paper.FORMAL:
+        command.add_argument('--reason', type=_reason, required=True, action=_Once)
     if name == paper.CONFIRM:
         command.add_argument(
             '--day', type=date.fromisoformat, required=True, action=_Once
@@ -211,6 +219,10 @@ def _parser() -> argparse.ArgumentParser:
         (paper.BACKFILL, 'import Activity Flex reports from the service or local XML'),
         (paper.CONFIRM, 'confirm one paper position adjustment or revised statement'),
         (paper.CAP, 'date a change of the configured paper capital limit'),
+        (
+            paper.FORMAL,
+            'register this configuration as the formal one the four weeks count for',
+        ),
         (paper.REPLAY, 'compare actual and model NAV since paper launch'),
         (
             paper.READINESS,
@@ -420,7 +432,10 @@ def _under_lock(
     *,
     attempt: scheduled.Attempts | None = None,
 ) -> Ending:
-    """Open the ledger and run the command; the caller holds the run lock."""
+    """Open the ledger and run the command; the caller holds the run lock.
+
+    Data seen to be late stays on the ending, whatever failed after it.
+    """
     try:
         ledger = _open_ledger(config.paths.ledger)
     except (ValueError, OSError, sqlite3.Error) as error:
@@ -429,6 +444,15 @@ def _under_lock(
         return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
     try:
         context = Context(config, ports, ledger, lock, console, attempt)
+        ending = _run_command(context, arguments)
+        return replace(ending, late_data=context.observed.late_data)
+    finally:
+        ledger.close()
+
+
+def _run_command(context: Context, arguments: argparse.Namespace) -> Ending:
+    """Run one command that needs the ledger and turn a failure into its ending."""
+    try:
         if arguments.command == SETTLE:
             return settle_only(context)
         if arguments.command == RESOLVE:
@@ -457,8 +481,6 @@ def _under_lock(
         return Ending(USAGE, f'usage: {error}')
     except _FAILURES as error:
         return Ending(1, f'stopped: {_failure(error)}')
-    finally:
-        ledger.close()
 
 
 def _command(
@@ -571,26 +593,76 @@ def _due(config: Config, now: datetime) -> scheduled.Due | None:
     )
 
 
+def _attempts(config: Config, path: Path) -> dict[scheduled.Job, scheduled.Attempts]:
+    """Read what was started before.
+
+    An earlier version kept the file with the locks; that one is moved here.
+    When neither is there although the schedule has worked with this ledger,
+    a folder was changed and the file left behind. Starting afresh would
+    forget a retry that waits for a dividend, so the tick stops.
+    """
+    former = scheduled.former_attempts_path(config.paths.locks, config.account)
+    if path.is_symlink() or path.exists():
+        return scheduled.read_attempts(path)
+    if former.is_symlink() or former.exists():
+        attempts = scheduled.read_attempts(former)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scheduled.write_attempts(path, attempts)
+        former.unlink()
+        return attempts
+    if _was_scheduled(config):
+        message = (
+            'the state of the schedule is not beside the ledger, although the '
+            'schedule has worked with it; paths.locks or paths.ledger was changed. '
+            'Move <account>.scheduled.json from the former locks folder to the present '
+            'one, or <ledger>.<account>.scheduled.json to beside the ledger. If it is '
+            'lost, see that no order is open and write {} into a new one beside the ledger'
+        )
+        raise scheduled.AttemptsFileError(message)
+    return {}
+
+
+def _was_scheduled(config: Config) -> bool:
+    """Tell whether a tick has started a job with this ledger."""
+    if not config.paths.ledger.exists():
+        return False
+    try:
+        with (
+            contextlib.closing(Ledger.open_read_only(config.paths.ledger)) as ledger,
+            ledger.snapshot(),
+        ):
+            return bool(ledger.paper_jobs(config.account)) or any(
+                BY_SCHEDULE in event.note
+                for state in BatchState
+                for batch in ledger.batches(config.account, state)
+                for event in ledger.batch_events(batch.batch_id)
+            )
+    except ValueError, sqlite3.Error:
+        # The job itself says what is wrong with the ledger.
+        return False
+
+
 def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     """Start the due job if the attempts file allows it; the caller holds the tick lock.
 
     The attempt is recorded before the job starts, so a tick that crashes
     counts as one, and again with its end time once it ends.
     """
-    path = scheduled.attempts_path(config.paths.locks, config.account)
+    path = scheduled.attempts_path(config.paths.ledger, config.account)
     now = ports.clock.now()
     try:
         # Asked again under the lock: the moment may have moved on.
         due = _due(config, now)
         if due is None:
             return Ending(0, '')
-        attempts = scheduled.read_attempts(path)
+        attempts = _attempts(config, path)
         if not scheduled.should_start(
             attempts, due, now, send_margin=config.timing.send_margin
         ):
             return Ending(0, '')
         attempt = scheduled.next_attempt(attempts.get(due.job), due, now)
         attempts[due.job] = attempt.start_record()
+        path.parent.mkdir(parents=True, exist_ok=True)
         scheduled.write_attempts(path, attempts)
     except (scheduled.AttemptsFileError, OSError) as error:
         return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
@@ -627,7 +699,7 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
         now,
         ended.last,
         ended.done and (due.job is scheduled.Job.SETTLE or ending.evaluated),
-        ending.late_bars or bool(ending.missing_dividends),
+        ending.late_data,
         config.trading_hash,
     )
     _record_evidence(config, ports, console, evidence)
@@ -641,12 +713,21 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
 def _record_evidence(
     config: Config, ports: Ports, console: StreamConsole, evidence: PaperJob
 ) -> None:
-    """Persist the job before any fallible or interruptible download."""
+    """Persist the job before any fallible or interruptible download.
+
+    An old ledger is upgraded only by the holder of the account's run lock.
+    The outcome of a tick that another command kept from the account is still
+    recorded in a ledger that needs no upgrade.
+    """
+    try:
+        lock = RunLock.acquire(lock_path(config.paths.locks, config.account))
+    except RunLockHeldError, OSError:
+        lock = None
     try:
         with contextlib.closing(Ledger.open(config.paths.ledger)) as ledger:
             backup = (
-                paper.backup_path(config, ledger.version())
-                if config.activity_query_id is not None
+                paper.backup_path(config, ledger.version(), lock)
+                if lock is not None and config.activity_query_id is not None
                 else None
             )
             ledger.record_paper_job(config.account, evidence, backup=backup)
@@ -656,6 +737,9 @@ def _record_evidence(
                 )
     except OSError, ValueError, sqlite3.Error:
         console.say('paper evidence: job outcome unavailable')
+    finally:
+        if lock is not None:
+            lock.release()
     if evidence.job == scheduled.Job.SETTLE and evidence.succeeded:
         paper.daily_prices(config, ports, console, evidence.day)
         if config.activity_query_id is not None:

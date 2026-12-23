@@ -32,6 +32,7 @@ from tests.e2e_tests.scenario import ACCOUNT, FIRST_BAR, SPY, WINDOW, Ran
 from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_reserve import SGOV, Rotation, run_with
 from tests.simulation.broker import HoursText
+lazy from quant_trading.broker.port import BrokerExecution
 
 START, END = date(2026, 10, 30), date(2026, 12, 18)
 CASH = Decimal(50_000)
@@ -69,10 +70,18 @@ class Months:
     pays: dict[date, Decimal] = field(default_factory=dict[date, Decimal])
     """What a share of SGOV pays, per ex date; the cash comes a session later."""
     owed: Decimal = Decimal(0)
+    since: date = FIRST_BAR
+    before: Decimal = Decimal('1.002')
+    """What SPY did each day until the start."""
+    fee: Decimal = Decimal(0)
+    """IB's commission on each order that fills."""
+    formal: int = WINDOW
+    """The average registered as the formal one, by the first report."""
+    registered: bool = False
 
     def __post_init__(self) -> None:
         """Lay out prices, hours and the account's cash."""
-        history = exchange_sessions(FIRST_BAR, START)
+        history = exchange_sessions(self.since, START)
         self.sessions = [*history[:-1], *exchange_sessions(START, END + timedelta(7))]
         steps = {
             'up': Decimal('1.002'),
@@ -82,9 +91,9 @@ class Months:
         price, self.spy = Decimal(400), {}
         for session in self.sessions:
             end = next((day for day in self.moves if day >= session.day), None)
-            step = (
-                steps[self.moves[end]] if end and session.day > START else steps['up']
-            )
+            step = steps[self.moves[end]] if end else steps['up']
+            if session.day < START:
+                step = self.before
             price = (price * step).quantize(Decimal('0.01'))
             self.spy[session.day] = price
         self.sgov = {session.day: Decimal(100) for session in self.sessions}
@@ -162,6 +171,7 @@ class Months:
                     price=prices,
                     fills=fills(day),
                 )
+                self._charge(day)
                 settled = self.tick(session.opens + timedelta(minutes=11))
                 assert settled.status == 0, settled.output
             self.quote(day)
@@ -169,6 +179,20 @@ class Months:
                 self.tick(session.closes + timedelta(minutes=12))
             self._statement(day)
             before = day
+
+    def _filled(self, day: date) -> list[BrokerExecution]:
+        """Return the executions IB has for a day."""
+        done = self.rotation.scene.ib.executions
+        return [item for item in done if item.at.date() == day]
+
+    def _charge(self, day: date) -> None:
+        """Take the commissions of the day's fills from the cash."""
+        state = self.rotation.scene.ib
+        charged = self.fee * len(self._filled(day))
+        state.summary = dataclasses.replace(
+            state.summary, total_cash=state.summary.total_cash - charged
+        )
+        self.rotation.scene.change_ib(state)
 
     def _distribute(self, day: date, before: date) -> None:
         """Book what was owed as cash, and owe what goes ex on this day."""
@@ -216,9 +240,8 @@ class Months:
             f'<Trade conid="{done.contract_id}" currency="USD" '
             f'levelOfDetail="EXECUTION" ibExecID="{done.execution_id}" '
             f'orderReference="{done.order_ref}" ibCommissionCurrency="USD" '
-            'ibCommission="0"/>'
-            for done in state.executions
-            if done.at.date() == day
+            f'ibCommission="{-self.fee}"/>'
+            for done in self._filled(day)
         )
         cash, stock = state.summary.total_cash, self.stock(day)
         nav = cash + stock + self.owed
@@ -232,19 +255,20 @@ class Months:
                 cash=cash,
                 stock=stock,
                 trades=trades,
+                fees=-self.fee * len(self._filled(day)),
                 **self._income(day),
             )
         )
         self.closing = nav
 
-    def command(self, *arguments: str, at: datetime) -> str:
+    def command(self, *arguments: str, at: datetime, file: Path | None = None) -> str:
         """Run an offline paper command as of a moment."""
         out = io.StringIO()
         ports = Mock(side_effect=AssertionError('an offline command built ports'))
         with patch.object(paper, 'datetime') as clock:
             clock.now.return_value = at.astimezone(paper.REPORT_ZONE)
             status = main(
-                [*arguments, '--config', str(self.rotation.scene.config)],
+                [*arguments, '--config', str(file or self.rotation.scene.config)],
                 ports,
                 ports,
                 stdin=io.StringIO(),
@@ -253,11 +277,28 @@ class Months:
         assert status == 0, out.getvalue()
         return out.getvalue()
 
+    def register(self, at: datetime) -> None:
+        """Register the configuration with the formal average, whatever runs now."""
+        config = self.rotation.scene.config
+        path = config.with_name('formal.toml')
+        text, count = re.subn(
+            r'(?m)^window = \d+$', f'window = {self.formal}', config.read_text()
+        )
+        assert count == 1
+        path.write_text(text)
+        with patch.object(paper, 'FORMAL_WINDOW', self.formal):
+            self.command(
+                'paper-formal', '--reason', 'the rule\nthat goes live', at=at, file=path
+            )
+        self.registered = True
+
     def readiness(self, last: date = END) -> list[str]:
         """Import the statements up to a session and return the report's lines."""
         days = [session.day for session in self.days]
         upto = days.index(last) + 1
         at = self.days[upto - 1].closes + timedelta(minutes=30)
+        if not self.registered:
+            self.register(at)
         path = self.rotation.scene.folder / 'activity.xml'
         path.write_text(
             '<FlexQueryResponse type="AF"><FlexStatements>'
@@ -285,7 +326,7 @@ STATEMENT = (
     '<FlexStatement accountId="{account}" fromDate="{day}" toDate="{day}" '
     'period="LastBusinessDay" whenGenerated="{after};120000">'
     '<AccountInformation accountId="{account}" currency="USD"/>'
-    '<ChangeInNAV startingValue="{opening}" endingValue="{nav}" commissions="0" '
+    '<ChangeInNAV startingValue="{opening}" endingValue="{nav}" commissions="{fees}" '
     'dividends="{dividends}" withholdingTax="0" depositsWithdrawals="0" '
     'interest="0" changeInDividendAccruals="{change}" changeInInterestAccruals="0"/>'
     '<EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="{day}" '
@@ -521,17 +562,27 @@ def test_the_strategys_net_value_is_its_three_parts(tmp_path: Path):
 # First a drill with a very short average, then the rule itself (design 7.1).
 
 DRILL = f'window = {WINDOW}', 'window = 2'
-FORMAL = 'window = 2', 'window = 30'
+FORMAL = 'window = 2', 'window = 210'
 SWITCH = date(2026, 11, 18)
 SWINGS = weeks('up', 'down', 'up', 'up', 'up', 'up', 'up', 'up')
 """A 2-day average goes out on 2026-11-06 and back in on 2026-11-13."""
 
 
 def drilled(folder: Path) -> Months:
-    """Start with the drill's window; SGOV pays in November and in December."""
+    """Start with the drill's window; SGOV pays in November and in December.
+
+    SPY has fallen for a year and stays below its 210-day average, whatever
+    a week of the drill does.
+    """
     rotation = Rotation(folder)
     rotation.configure(*DRILL)
-    months = Months(rotation, SWINGS)
+    months = Months(
+        rotation,
+        SWINGS,
+        since=date(2025, 10, 1),
+        before=Decimal('0.999'),
+        formal=paper.FORMAL_WINDOW,
+    )
     months.pays = {
         date(2026, 11, 12): Decimal('0.3'),
         date(2026, 12, 1): Decimal('0.3'),
@@ -649,3 +700,86 @@ def test_spys_ex_date_is_seen_in_the_prices_while_it_is_not_held(tmp_path: Path)
     months.live(until=date(2026, 12, 4))
 
     assert 'SPY ex: 1 handled' in '\n'.join(months.readiness(date(2026, 12, 4)))
+
+
+def test_the_drill_alone_never_passes_the_four_weeks(tmp_path: Path):
+    """Seven clean weeks with a 2-day average say nothing of the 210-day rule."""
+    months = drilled(tmp_path)
+
+    months.live()
+
+    lines = months.readiness()
+    line = next(x for x in lines if x[0] == '3')
+    assert '演练阶段 (window 2)' in line
+    assert '0 failed, 0 unknown' in line
+    assert verdict(lines, 3) == '尚无数据', lines
+
+
+@pytest.mark.parametrize('window', ['2', '209'])
+def test_the_settings_of_a_drill_cannot_be_registered(tmp_path: Path, window: str):
+    """What the file says of itself does not matter; the rule in it does."""
+    months = drilled(tmp_path)
+    months.live(until=START)
+    config = months.rotation.scene.config
+    config.write_text(
+        config.read_text()
+        .replace('window = 2', f'window = {window}')
+        .replace('label = "paper"', 'label = "formal"')
+    )
+
+    shown = io.StringIO()
+    status = main(
+        ['paper-formal', '--reason', 'formal', '--config', str(config)],
+        Mock(),
+        Mock(),
+        stdin=io.StringIO(),
+        stdout=shown,
+    )
+
+    assert status == 2
+    assert 'an average of 210 days' in shown.getvalue()
+    lines = months.command('paper-readiness', at=months.days[0].closes).splitlines()
+    assert lines[0].startswith('正式配置未登记')
+
+
+def test_another_formal_setting_is_not_the_registered_one(tmp_path: Path):
+    """After the switch the band differs too, so nothing counts until it is put right."""
+    months = drilled(tmp_path)
+    months.live(until=date(2026, 11, 18), fills=switching(months))
+    months.register(months.days[0].closes)
+    right = months.readiness(date(2026, 11, 18))
+    months.rotation.configure('band = "0.05"', 'band = "0.04"')
+
+    wrong = months.readiness(date(2026, 11, 18))
+
+    assert right[0].startswith('正式阶段')
+    assert wrong[0].startswith('演练阶段')
+    assert verdict(wrong, 3) == '尚无数据'
+
+
+def test_commissions_cost_the_model_what_they_cost_the_account(tmp_path: Path):
+    """A dollar an order leaves no gap; the backtests' rate is shown beside it."""
+    months = Months(Rotation(tmp_path), FLIPS, fee=Decimal(1))
+
+    months.live()
+
+    lines = months.readiness()
+    orders = len(months.sent())
+    (text,) = [item for item in lines if item.startswith('commissions ')]
+    assert text.startswith(f'commissions {orders}.00 USD on ')
+    assert 'at the 0.02% of the backtests it would be ' in text
+    worst = next(item for item in lines if item[0] == '4')
+    assert 'max 0.0000%' in worst, lines
+    assert verdict(lines, 4) == 'PASS'
+
+
+def test_the_phase_is_known_before_the_first_statement(tmp_path: Path):
+    """The registration is made when the ledger is new and has no launch yet."""
+    months = drilled(tmp_path)
+    months.live(until=START)
+    at = months.days[0].closes
+
+    months.register(at)
+
+    first = months.command('paper-readiness', at=at).splitlines()[0]
+    assert first.startswith('演练阶段 | cutoff unavailable')

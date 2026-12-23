@@ -17,14 +17,14 @@
     <text x="141" y="65">new ledger, flat account</text>
     <text x="141" y="87">the rule rotates by itself</text>
     <text x="141" y="109">ends after one rotation each way</text>
-    <text x="141" y="129">four weeks at most</text>
+    <text x="141" y="129">six weekly checks at most</text>
     <text x="425" y="40" font-size="16" font-weight="bold">Switch: window = 210</text>
     <text x="425" y="65">both legs filled, nothing open</text>
     <text x="425" y="87">same strategy id and ledger</text>
     <text x="425" y="109">the next weekly check adjusts</text>
     <text x="425" y="129">what is held, as a rotation</text>
     <text x="714" y="40" font-size="16" font-weight="bold">Formal: window = 210</text>
-    <text x="714" y="65">four weeks without a drill job</text>
+    <text x="714" y="65">four weeks, registered settings only</text>
     <text x="714" y="87">all five checks must pass</text>
     <text x="714" y="109">the owner decides on live trading</text>
   </g>

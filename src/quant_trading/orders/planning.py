@@ -26,8 +26,8 @@ from quant_trading.common.checks import (
 MAX_FAILED_BUYS = 3
 """Sessions on which the buys after a sale are tried, one batch for each.
 
-The rule gives up after them (design section 4.2), and the paper checks call a
-buy missing once they have passed (section 7.1).
+The rule gives up after so many failures (design section 4.2). The paper checks
+call a buy late or missing after as many sessions, tried or not (section 7.1).
 """
 
 

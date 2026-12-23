@@ -66,9 +66,14 @@ def scene(tmp_path: Path) -> Scene:
     return scene
 
 
+def attempts_file(scene: Scene) -> Path:
+    """Return where the attempts file of the scene's account is, beside the ledger."""
+    return scheduled.attempts_path(scene.folder / 'state' / 'ledger.sqlite', ACCOUNT)
+
+
 def attempts(scene: Scene) -> dict[str, dict[str, object]]:
     """Return the attempts file of the scene's account."""
-    path = scene.folder / 'state' / 'locks' / f'{ACCOUNT}.scheduled.json'
+    path = attempts_file(scene)
     return json.loads(path.read_text(encoding='utf-8'))
 
 
@@ -169,9 +174,8 @@ def test_a_live_configuration_is_never_scheduled(scene: Scene):
 
 def test_a_broken_attempts_file_stops_the_tick(scene: Scene):
     """A file it cannot read is not taken as empty: that could start a job twice."""
-    locks = scene.folder / 'state' / 'locks'
-    locks.mkdir(parents=True)
-    (locks / f'{ACCOUNT}.scheduled.json').write_text('not json')
+    attempts_file(scene).parent.mkdir()
+    attempts_file(scene).write_text('not json')
 
     ran = scene.run('scheduled')
 
@@ -200,7 +204,7 @@ def test_a_tick_that_finds_another_running_starts_nothing(scene: Scene):
 
     assert (ran.status, ran.output) == (0, '')
     assert sent_orders(scene.sim) == []
-    assert not (locks / f'{ACCOUNT}.scheduled.json').exists()
+    assert not attempts_file(scene).exists()
 
 
 def test_the_retry_gap_counts_from_the_end_of_the_failed_attempt(
@@ -347,17 +351,18 @@ def test_an_interrupted_attempt_counts_its_gap_from_the_interruption(
 
 
 def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene):
-    """A locks folder that ignores only lock files still serves the other commands."""
+    """An ignore list that names the ledger alone still serves the other commands."""
     ignore = scene.folder / '.gitignore'
     subprocess.run(['git', 'init', '-q', str(scene.folder)], check=True)  # noqa: S603, S607 - git from the PATH, as the program uses it
     ignore.write_text(
-        '/sim/\n/paper.toml\n/state/*\n!/state/locks/\n/state/locks/*.lock\n'
+        '/sim/\n/paper.toml\n/state/locks/\n/state/reports/\n/state/snapshots/\n'
+        '/state/ledger.sqlite\n/state/ledger.sqlite-journal\n'
     )
 
     assert scene.run('settle').status == 0
     ran = scene.run('scheduled')
     assert ran.status == 2
-    assert 'paths.locks' in ran.last_line
+    assert 'paths.ledger' in ran.last_line
 
 
 def test_an_unattended_live_batch_is_stopped_at_the_approval(
@@ -729,10 +734,13 @@ def test_exchange_open_controls_the_retry_across_dst_and_christmas(
 def test_old_attempts_keep_their_budget(
     scene: Scene, capsys: pytest.CaptureFixture[str], count: int
 ):
-    """An old record has no evidence of a dividend failure, even on December 18."""
+    """An old record has no evidence of a dividend failure, even on December 18.
+
+    Earlier versions kept it with the locks; it is taken over from there.
+    """
     locks = scene.folder / 'state/locks'
     locks.mkdir(parents=True)
-    path = scheduled.attempts_path(locks, ACCOUNT)
+    path = scheduled.former_attempts_path(locks, ACCOUNT)
     old: dict[str, object] = {
         'day': str(EVALUATION),
         'count': count,
@@ -761,7 +769,7 @@ def test_pending_retry_cannot_move_to_another_fill_or_evaluation(
     pending = records['run']['pending']
     assert isinstance(pending, dict)
     pending['fill'] = '2026-12-22'
-    path = scheduled.attempts_path(delayed.folder / 'state/locks', ACCOUNT)
+    path = attempts_file(delayed)
     path.write_text(json.dumps(records))
     delayed.set_clock(eastern(FILL, '08:00'))
     assert tick(delayed, capsys).output == ''

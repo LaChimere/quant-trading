@@ -15,6 +15,12 @@ from quant_trading.broker.flex import FlexError, activity_days
 from quant_trading.common.records import Fill, Target
 from quant_trading.data.snapshots import Bar, Series, write_snapshot
 from quant_trading.ledger.income import detail_gap
+from quant_trading.ledger.instructions import (
+    Overdue,
+    Unordered,
+    missing_instructions,
+)
+from quant_trading.ledger.performance import Execution
 from quant_trading.ledger.store import (
     MARKET_ON_OPEN,
     Adjustment,
@@ -36,6 +42,7 @@ from tests.integration_tests import test_paper_evidence as fixtures
 
 FIRST = date(2026, 10, 30)
 LAST = date(2026, 12, 18)
+MONDAY = date(2026, 12, 7)
 NOW = eastern(LAST, '17:00')
 SEED = 735991
 
@@ -321,6 +328,9 @@ class Trial:
     def load(self) -> None:
         """Exercise the effective date on both sides of a weekend."""
         self.bars()
+        window = self.config.strategy.window
+        with patch.object(paper, 'FORMAL_WINDOW', window):
+            self.run('paper-formal', '--reason', 'invented')
         statements = self.statements()
         if self.event == 'cap':
             friday = date(2026, 12, 4)
@@ -938,33 +948,77 @@ def test_asset_transfer_is_not_strategy_profit(tmp_path: Path):
     assert 'drawdown FAIL' in trial.run('paper-readiness')
 
 
-def test_deferred_target_waits_for_the_last_try_and_matches_only_its_signal():
-    """Thanksgiving and a weekend do not consume retry sessions."""
-    from quant_trading.ledger.instructions import Unordered, missing_instructions
-    from quant_trading.ledger.performance import Execution
-
+@pytest.mark.parametrize(
+    ('bought', 'due'),
+    [
+        (1, None),
+        (3, None),
+        (4, 'late'),
+        (None, 'missing'),
+    ],
+)
+def test_a_purchase_is_due_by_the_third_session_after_the_sale(
+    bought: int | None, due: str | None
+):
+    """Thanksgiving and a weekend are no sessions. The model buys on the first."""
     sold = date(2026, 11, 25)
     days = [s.day for s in exchange_sessions(sold, date(2026, 12, 3))]
     goal = Unordered('decision', sold, QQQ, 50, selling=True, at_open=True)
-    sale = Execution(sold, 'decision', SPY, -10, 0, at_open=True, complete=True)
-    buy = Execution(
-        days[MAX_FAILED_BUYS],
-        'later',
-        QQQ,
-        50,
-        50,
-        at_open=True,
-        complete=True,
-        signal_batch='decision',
+    trades = [Execution(sold, 'decision', SPY, -10, 0, at_open=True, complete=True)]
+    if bought is not None:
+        trades.append(
+            Execution(
+                days[bought],
+                'later',
+                QQQ,
+                50,
+                50,
+                at_open=True,
+                complete=True,
+                signal_batch='decision',
+            )
+        )
+
+    found = missing_instructions([goal], trades, days, ())
+
+    assert [(item.day, item.target, item.shares) for item in found.model] == (
+        [] if bought == 1 else [(date(2026, 11, 27), 50, 0)]
     )
-    assert not missing_instructions([goal], [sale], days[:MAX_FAILED_BUYS], ())
-    assert not missing_instructions([goal], [sale, buy], days, ())
-    for other in (replace(buy, day=days[4]), replace(buy, signal_batch='unrelated')):
-        (lost,) = missing_instructions([goal], [sale, other], days, ())
-        assert lost.day == date(2026, 12, 1)
-        assert lost.target == 50
-        assert lost.shares == 0
-        assert lost.missing_order
+    late = days[4] if due == 'late' else None
+    assert found.overdue == (
+        [Overdue(date(2026, 12, 1), 'decision', QQQ, late)] if due else []
+    )
+    # Before the third session has closed nothing is overdue.
+    early = missing_instructions([goal], trades[:1], days[:MAX_FAILED_BUYS], ())
+    assert not early.overdue
+
+
+def test_only_a_purchase_of_the_same_decision_fulfils_a_target():
+    """One of another signal does not, and a later decision ends the waiting."""
+    sold = date(2026, 11, 25)
+    days = [s.day for s in exchange_sessions(sold, date(2026, 12, 3))]
+    goal = Unordered('decision', sold, QQQ, 50, selling=True, at_open=True)
+    second = replace(goal, batch='decision-2', target=49, check='decision')
+    sale = Execution(sold, 'decision', SPY, -10, 0, at_open=True, complete=True)
+    other = replace(sale, day=days[1], contract=QQQ, shares=50, batch='x')
+
+    found = missing_instructions([goal, second], [sale, other], days, ())
+
+    assert found.overdue == [Overdue(date(2026, 12, 1), 'decision', QQQ)]
+    fills = {'decision': sold, 'next': days[3]}
+    ended = missing_instructions([goal], [sale], days, (), decisions=fills)
+    assert not ended.overdue
+    assert [item.day for item in ended.model] == [days[1]]
+
+
+def test_an_approved_batch_brings_the_model_to_every_target():
+    """The account holds none, so there was no order; the model may hold some."""
+    goal = Unordered('decision', MONDAY, SPY, 0, selling=False, at_open=True)
+
+    found = missing_instructions([goal], [], [MONDAY], ())
+
+    assert [(item.day, item.target) for item in found.model] == [(MONDAY, 0)]
+    assert not found.overdue
 
 
 def test_cash_residual_excludes_fills_fees_interest_distributions_and_deposits(

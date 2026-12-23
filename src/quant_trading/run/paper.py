@@ -38,11 +38,20 @@ from quant_trading.ledger.income import (
     tax_rows,
 )
 from quant_trading.ledger.instructions import (
+    Overdue,
     kept_targets,
     missing_instructions,
+    rotation_evenings,
     unordered_targets,
+    weekly_fills,
+)
+from quant_trading.ledger.notes import (
+    FORMAL_RULE,
+    formal_text,
+    read_formal_text,
 )
 from quant_trading.ledger.performance import (
+    ASSUMED_COST,
     MissingEvidenceError,
     adjustment_flows,
     drawdown,
@@ -53,6 +62,7 @@ from quant_trading.ledger.performance import (
 from quant_trading.ledger.store import (
     SCHEMA_VERSION,
     BackfillError,
+    Confirmation,
     Ledger,
     LedgerError,
     PaperException,
@@ -82,12 +92,22 @@ REPLAY = 'paper-replay'
 READINESS = 'paper-readiness'
 CONFIRM = 'paper-confirm'
 CAP = 'paper-cap'
-COMMANDS = (BACKFILL, REPLAY, READINESS, CONFIRM, CAP)
+FORMAL = 'paper-formal'
+COMMANDS = (BACKFILL, REPLAY, READINESS, CONFIRM, CAP, FORMAL)
+FORMAL_WINDOW = 210
+"""The average of the rule that goes live (D14).
+
+Only a weekly configuration with this average can be registered as the formal
+one, so the settings of a drill cannot be, whatever they are called.
+"""
 MAX_LAG = 3
 UNKNOWN = '尚无数据'
 MIN_COUNT = 2
 ABSENT = '证据期内未发生'
 """A path the calendar or the market did not offer; nothing is asked of it."""
+FORMAL_PHASE = '正式阶段'
+DRILL_PHASE = '演练阶段'
+UNREGISTERED = '正式配置未登记'
 MIN_SESSIONS = 20
 MAX_GAP = Decimal('0.003')
 MAX_DRAWDOWN = Decimal('0.20')
@@ -102,8 +122,15 @@ def _closed(launch: date, now: datetime) -> list[Session]:
     return [session for session in sessions if session.closes <= now]
 
 
-def backup_path(config: Config, version: int) -> Path | None:
-    """Choose a private, exclusive destination before upgrading any legacy ledger."""
+def backup_path(config: Config, version: int, lock: RunLock) -> Path | None:
+    """Choose a private, exclusive destination before upgrading any legacy ledger.
+
+    Without it no write upgrades one. Whoever asks shows the account's run
+    lock, so that no other command has the ledger open meanwhile.
+    """
+    if lock.path != lock_path(config.paths.locks, config.account):
+        message = "the upgrade needs the account's run lock"
+        raise BackfillError(message)
     if version == SCHEMA_VERSION:
         return None
     path = config.paths.ledger
@@ -180,11 +207,11 @@ def _store(config: Config, since: date, days: list[DailyValue]) -> tuple[int, st
     config.paths.locks.mkdir(parents=True, exist_ok=True)
     path = config.paths.ledger
     with (
-        RunLock.acquire(lock_path(config.paths.locks, config.account)),
+        RunLock.acquire(lock_path(config.paths.locks, config.account)) as lock,
         closing(Ledger.open(path)) as ledger,
     ):
         version = ledger.version()
-        backup = backup_path(config, version)
+        backup = backup_path(config, version, lock)
         suffix = backup.name.removeprefix(path.name) if backup else ''
         added = ledger.backfill(
             config.account, since, days, capital=config.capital_cap, backup=backup
@@ -351,9 +378,16 @@ class Evidence:
     confirmations: tuple[PaperException, ...] = ()
     limit_history: tuple[str, ...] = ()
     adjustment_issue: str = ''
-    missing_actions: int = 0
+    overdue: tuple[Overdue, ...] = ()
+    """Targets of a rotation that were traded late or not at all."""
     own_ex_days: frozenset[date] = frozenset()
     """The strategy instrument's ex-dividend dates by IB's prices, held or not."""
+    own_checked: date | None = None
+    """The last day those prices cover."""
+    evenings: frozenset[date] = frozenset()
+    """The evenings between a rotation's sale and its buy; the run was due on each."""
+    formal: str = ''
+    """The trading hash registered for the formal phase; empty before it is."""
 
     def gap(self) -> str:
         """Describe the first reason the NAV history cannot be used."""
@@ -453,6 +487,18 @@ def _read(config: Config, now: datetime) -> Evidence:
         )
         goals = unordered_targets(ledger, account)
         kept = kept_targets(ledger, account)
+        fills = weekly_fills(ledger, account)
+        formal = _registered(ledger, account)
+        evenings = (
+            rotation_evenings(
+                ledger,
+                account,
+                [session.day for session in _closed(launch, now)],
+                config.limits.minimum_trade_value,
+            )
+            if launch
+            else frozenset[date]()
+        )
         differences = len(ledger.open_differences(account))
         decisions = _decisions(ledger, config)
         closed = [
@@ -474,6 +520,7 @@ def _read(config: Config, now: datetime) -> Evidence:
             confirmations=confirmations,
             limit_history=limit_history,
             adjustment_issue=adjustment_issue,
+            formal=formal,
         )
     sessions = _closed(launch, now)
     try:
@@ -483,7 +530,7 @@ def _read(config: Config, now: datetime) -> Evidence:
             )
             for instrument in config.instruments
         }
-        own_ex_days = _own_ex_days(config)
+        own_ex_days, own_checked = _own_ex_days(config)
     except SnapshotError, OSError:
         return Evidence(
             [],
@@ -496,12 +543,13 @@ def _read(config: Config, now: datetime) -> Evidence:
             confirmations=confirmations,
             limit_history=limit_history,
             adjustment_issue=adjustment_issue,
+            formal=formal,
         )
     total = len(sessions)
-    missing = missing_instructions(
-        goals, trades, [s.day for s in sessions], confirmations, kept
+    found = missing_instructions(
+        goals, trades, [s.day for s in sessions], confirmations, kept, fills
     )
-    trades = sorted([*trades, *missing], key=lambda t: t.day)
+    trades = sorted([*trades, *found.model], key=lambda t: t.day)
     sessions, note = _cutoff(sessions, values, prices)
     lag = total - len(sessions)
     if not sessions:
@@ -517,6 +565,7 @@ def _read(config: Config, now: datetime) -> Evidence:
             confirmations=confirmations,
             limit_history=limit_history,
             adjustment_issue=adjustment_issue,
+            formal=formal,
         )
     last = sessions[-1].day
     batches = [
@@ -546,24 +595,79 @@ def _read(config: Config, now: datetime) -> Evidence:
         confirmations,
         limit_history,
         adjustment_issue,
-        sum(t.day > now.date() - timedelta(weeks=4) for t in missing),
+        tuple(found.overdue),
         own_ex_days,
+        own_checked,
+        evenings,
+        formal,
     )
 
 
-def _own_ex_days(config: Config) -> frozenset[date]:
-    """Return the strategy instrument's ex dates from the latest pair of downloads."""
+def _registered(ledger: Ledger, account: str) -> str:
+    """Return the trading hash of the formal configuration registered last."""
+    found = [
+        read_formal_text(item.question)
+        for item in ledger.confirmations(account)
+        if item.rule == FORMAL_RULE and item.confirmed
+    ]
+    return found[-1] if found else ''
+
+
+def _register(ledger: Ledger, config: Config, reason: str, now: datetime) -> str:
+    """Record this configuration's trading settings as those of the formal phase.
+
+    What makes them formal is the rule they hold and not what they are called:
+    a shorter average or a daily check is refused.
+    """
+    strategy = config.strategy
+    if strategy.window != FORMAL_WINDOW or strategy.frequency is not Frequency.WEEKLY:
+        message = (
+            f'the formal rule has a weekly check and an average of {FORMAL_WINDOW} days; '
+            f'this configuration has {strategy.frequency} and {strategy.window}'
+        )
+        raise ConfigError(message)
+    settings = config.trading_hash
+    summary = f'window {strategy.window}, cap {config.capital_cap}'
+    if _registered(ledger, config.account) == settings:
+        return f'formal settings already registered: {summary}'
+    ledger.record_confirmation(
+        Confirmation(
+            config.account,
+            now,
+            FORMAL_RULE,
+            None,
+            None,
+            formal_text(settings, f'{summary}; {reason}'),
+            confirmed=True,
+        )
+    )
+    return f'formal settings registered: {summary}, {settings[:12]}'
+
+
+def _phase(evidence: Evidence, config: Config) -> str:
+    """Tell which phase of the trial the loaded configuration belongs to."""
+    if not evidence.formal:
+        return UNREGISTERED
+    return FORMAL_PHASE if evidence.formal == config.trading_hash else DRILL_PHASE
+
+
+def _own_ex_days(config: Config) -> tuple[frozenset[date], date | None]:
+    """Return the strategy instrument's ex dates by IB's prices, and how far they go.
+
+    Both come from the latest pair of downloads, made when a batch is prepared.
+    """
     folder, contract = config.paths.snapshots, config.strategy.contract_id
     if not folder.is_dir():
-        return frozenset()
+        return frozenset(), None
     pair = [
         snapshots(folder, contract, series)
         for series in (Series.TRADES, Series.ADJUSTED_LAST)
     ]
     if not all(pair):
-        return frozenset()
+        return frozenset(), None
     trades, adjusted = (read_snapshot(history[-1].path) for history in pair)
-    return dividend_days(Download(trades, adjusted), config.check_limits)
+    found = dividend_days(Download(trades, adjusted), config.check_limits)
+    return found, min(frame.get_column('day')[-1] for frame in (trades, adjusted))
 
 
 def _compare(evidence: Evidence, folder: Path) -> tuple[list[Comparison], str]:
@@ -608,12 +712,27 @@ def _comparison(
     lines.append(
         f'maximum absolute cumulative gap {abs(peak.cumulative):.4%} on {peak.day} ({peak.cumulative:+.4%})'
     )
-    lines.append(f'cumulative gap {rows[-1].cumulative:+.4%} (one-way cost 0.02%)')
+    lines.append(
+        f'cumulative gap {rows[-1].cumulative:+.4%} (both sides pay the commissions charged)'
+    )
     lines.append(
         'largest daily gaps: '
         + ', '.join(f'{row.day} {row.daily:+.4%}' for row in worst)
     )
     return '\n'.join(lines)
+
+
+def _commissions(evidence: Evidence) -> str:
+    """Compare what IB charged with the one-way cost the backtests assume."""
+    charged = -sum((row.commissions for row in evidence.values), Decimal(0))
+    traded = sum((trade.value for trade in evidence.trades), Decimal(0))
+    if not traded:
+        return f'commissions {charged:.2f} USD, nothing traded yet'
+    return (
+        f'commissions {charged:.2f} USD on {traded:.2f} USD traded, '
+        f'{charged / traded:.4%} one way; at the {ASSUMED_COST:.2%} of the backtests '
+        f'it would be {traded * ASSUMED_COST:.2f} USD'
+    )
 
 
 def _status(*, passed: bool | None) -> str:
@@ -760,7 +879,9 @@ def _handling(
         return _Handling()
     launch, last = evidence.sessions[0].day, evidence.sessions[-1].day
     done: dict[bool | None, list[date]] = {True: [], False: [], None: []}
-    windows = _windows(config, launch, last, every_run=retried)
+    windows = _windows(
+        config, launch, last, every_run=retried, evenings=evidence.evenings
+    )
     for day in sorted(days):
         verdicts: list[bool | None] = []
         for job, due, earliest, deadline in windows:
@@ -888,9 +1009,15 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
         and not evidence.gap()
         and all(row.ex_contracts is not None for row in evidence.values)
     )
+    unseen = _unseen(evidence, spy)
     passed: bool | None = not short and not any(item.failed for item in offered)
-    if not complete or (passed and any(item.open for item in offered)):
+    if not complete or (passed and (unseen or any(item.open for item in offered))):
         passed = None
+    texts = {name: item.text() for name, item in market.items()}
+    if unseen:
+        looked = f'尚未核对到 {unseen}'
+        seen = '' if texts['SPY ex'] == ABSENT else f'{texts["SPY ex"]}, '
+        texts['SPY ex'] = f'{seen}{looked}'
     parts = [
         *(
             f'{name} {sum(counts)} (rule {counts[0]}, manual {counts[1]})'
@@ -900,7 +1027,7 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
             f'rule rotation {len(rule)} (out of SPY {len(rule) - into}, into SPY {into}), '
             f'manual rotation {len(drills)}'
         ),
-        *(f'{name}: {item.text()}' for name, item in market.items()),
+        *(f'{name}: {text}' for name, text in texts.items()),
     ]
     if short:
         parts.append('still needed: ' + ', '.join(short))
@@ -917,13 +1044,39 @@ def _paths(evidence: Evidence, config: Config, symbol: str | None) -> str:
     return f'2. paths {_status(passed=passed)} | ' + ' | '.join(parts)
 
 
+def _unseen(evidence: Evidence, spy: int | None) -> date | None:
+    """Return the last session on which an ex date of SPY could have gone unnoticed.
+
+    A statement shows it when shares are held. Otherwise only the prices do,
+    and they are downloaded when a batch is prepared.
+    """
+    checked = evidence.own_checked
+    unseen = [
+        session.day
+        for session in evidence.sessions
+        if (checked is None or session.day > checked)
+        and not sum(
+            trade.shares
+            for trade in evidence.trades
+            if trade.contract == spy and trade.day < session.day
+        )
+    ]
+    return max(unseen, default=None)
+
+
 def _windows(
-    config: Config, first: date, last: date, *, every_run: bool = False
+    config: Config,
+    first: date,
+    last: date,
+    *,
+    every_run: bool = False,
+    evenings: frozenset[date] = frozenset(),
 ) -> list[tuple[Job, date, datetime, datetime]]:
     """Return when each session's jobs may run: its settling and the rule's evaluation.
 
-    Evaluations are due on the rule's evaluation days, or with `every_run`
-    after each session, as the schedule starts them for a reserve.
+    Evaluations are due on the rule's evaluation days and on the `evenings`
+    on which a rotation waits for its buy, or with `every_run` after each
+    session, as the schedule starts them for a reserve.
     """
     windows: list[tuple[Job, date, datetime, datetime]] = []
     sessions = exchange_sessions(first, last + timedelta(days=10))
@@ -931,23 +1084,36 @@ def _windows(
         opened, closed = current.opens + SETTLE_AFTER_OPEN, current.closes
         windows.append((Job.SETTLE, current.day, opened, closed))
         weekly = current.day.isocalendar()[:2] != following.day.isocalendar()[:2]
-        if every_run or config.strategy.frequency is Frequency.DAILY or weekly:
+        if (
+            every_run
+            or weekly
+            or config.strategy.frequency is Frequency.DAILY
+            or current.day in evenings
+        ):
             cutoff = following.opens - config.timing.cutoff_lead
             windows.append((Job.RUN, current.day, closed + RUN_AFTER_CLOSE, cutoff))
     return windows
 
 
 def _due(
-    config: Config, start: datetime, now: datetime
+    config: Config,
+    start: datetime,
+    now: datetime,
+    evenings: frozenset[date] = frozenset(),
 ) -> list[tuple[Job, date, datetime, datetime]]:
     """Return the jobs whose deadline has passed, a run's being its submission cutoff."""
     first, last = start.date() - timedelta(days=14), now.date() + timedelta(days=4)
-    return [due for due in _windows(config, first, last) if start < due[3] <= now]
+    windows = _windows(config, first, last, evenings=evenings)
+    return [due for due in windows if start < due[3] <= now]
 
 
 def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
+    """Report check 3 for the loaded settings; only the registered ones can pass it."""
     start = now - timedelta(weeks=4)
-    due = _due(config, start, now)
+    due = _due(config, start, now, evidence.evenings)
+    phase = _phase(evidence, config)
+    recent = [item for item in evidence.overdue if item.day > start.date()]
+    late = sum(item.bought is not None for item in recent)
     missed: list[str] = []
     absent: list[str] = []
     hashes = (config.trading_hash, config.file_hash)
@@ -965,7 +1131,8 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
         ):
             missed.append(f'{day} {job}')
     enough = (
-        evidence.sessions
+        phase == FORMAL_PHASE
+        and evidence.sessions
         and evidence.sessions[0].day <= start.date()
         and not absent
         and not evidence.pending_comparisons
@@ -975,20 +1142,16 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
         )
     )
     verdict = True if enough else None
-    if (
-        missed
-        or evidence.differences
-        or evidence.failed_orders
-        or evidence.missing_actions
-    ):
+    if missed or evidence.differences or evidence.failed_orders or recent:
         verdict = False
     if evidence.lag > MAX_LAG:
         verdict = None
     first = min(missed + absent, default='none')
     return (
-        f'3. four weeks {_status(passed=verdict)} | {start.date()}..{now.date()} ET, '
+        f'3. four weeks {_status(passed=verdict)} | {phase} (window {config.strategy.window}) | '
+        f'{start.date()}..{now.date()} ET, '
         f'{len(due)} due, {len(missed)} failed, {len(absent)} unknown, '
-        f'first gap {first}, incomplete orders {evidence.failed_orders}, missing targets {evidence.missing_actions}, '
+        f'first gap {first}, incomplete orders {evidence.failed_orders}, missing targets {len(recent) - late}, late purchases {late}, '
         f'unexplained differences {evidence.differences}, pending Flex {evidence.pending_comparisons}'
     )
 
@@ -996,9 +1159,14 @@ def _operations(evidence: Evidence, config: Config, now: datetime) -> str:
 def _confirmation_lines(evidence: Evidence) -> list[str]:
     lines = list(evidence.limit_history)
     lines.extend(
-        f'{trade.day} ET: missing order for approved target in {trade.batch}, contract {trade.contract}'
-        for trade in evidence.trades
-        if trade.missing_order
+        f'{item.deadline} ET: '
+        + (
+            f'late purchase for the rotation of {item.batch}, contract {item.contract}: '
+            f'due by {item.deadline}, bought on {item.bought}'
+            if item.bought
+            else f'missing order for approved target in {item.batch}, contract {item.contract}'
+        )
+        for item in evidence.overdue
     )
     for item in evidence.confirmations:
         if item.adjustment_id:
@@ -1034,7 +1202,10 @@ def _readiness(
     evidence: Evidence, config: Config, symbol: str | None, now: datetime
 ) -> str:
     cutoff = evidence.sessions[-1].day if evidence.sessions else None
-    header = f'cutoff {cutoff or "unavailable"} ET, lag {evidence.lag} sessions {evidence.coverage_note}'.rstrip()
+    header = (
+        f'{_phase(evidence, config)} | cutoff {cutoff or "unavailable"} ET, '
+        f'lag {evidence.lag} sessions {evidence.coverage_note}'
+    ).rstrip()
     operations = _operations(evidence, config, now)
     if evidence.lag > MAX_LAG:
         header += f', evidence exceeds {MAX_LAG}-session limit'
@@ -1070,6 +1241,7 @@ def _readiness(
     ):
         if count:
             lines[index] += f' | 含人工确认 {count} 项'
+    lines.append(_commissions(evidence))
     return '\n'.join([header, *lines, *_confirmation_lines(evidence)])
 
 
@@ -1177,10 +1349,12 @@ def _record(args: argparse.Namespace, config: Config, now: datetime) -> tuple[in
     exception = _exception(args, config, now) if args.command == CONFIRM else None
     config.paths.locks.mkdir(parents=True, exist_ok=True)
     with (
-        RunLock.acquire(lock_path(config.paths.locks, config.account)),
+        RunLock.acquire(lock_path(config.paths.locks, config.account)) as lock,
         closing(Ledger.open(config.paths.ledger)) as ledger,
     ):
-        backup = backup_path(config, ledger.version())
+        if args.command == FORMAL:
+            return 0, _register(ledger, config, args.reason, now)
+        backup = backup_path(config, ledger.version(), lock)
         if exception is None:
             ledger.set_paper_limit(
                 config.account,
@@ -1208,7 +1382,7 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
         if config.mode is not Mode.PAPER:
             return 2, 'usage: paper accounts only'
         now = datetime.now(REPORT_ZONE)
-        if arguments.command in (BACKFILL, CONFIRM, CAP):
+        if arguments.command in (BACKFILL, CONFIRM, CAP, FORMAL):
             return _record(arguments, config, now)
         evidence = _read(config, now)
         if arguments.command == READINESS:
@@ -1226,7 +1400,13 @@ def command(arguments: argparse.Namespace) -> tuple[int, str]:
         )
         return int(bool(issue)), '\n'.join(
             filter(
-                None, [summary, evidence.coverage_note, *_confirmation_lines(evidence)]
+                None,
+                [
+                    summary,
+                    evidence.coverage_note,
+                    _commissions(evidence),
+                    *_confirmation_lines(evidence),
+                ],
             )
         )
     except ConfigError as error:

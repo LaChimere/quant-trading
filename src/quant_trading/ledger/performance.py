@@ -18,7 +18,8 @@ from quant_trading.strategy.targets import net_targets
 lazy from quant_trading.common.records import DailyValue
 lazy from quant_trading.ledger.store import Ledger, OrderRecord, PaperException
 
-COST = Decimal('0.0002')
+ASSUMED_COST = Decimal('0.0002')
+"""What the backtests charge one way (design D7), for comparison with IB's commissions."""
 MARK_TOLERANCE = Decimal('0.0005')
 
 
@@ -39,7 +40,8 @@ class Execution:
     order: str = ''
     executions: tuple[str, ...] = ()
     signal_batch: str | None = None
-    missing_order: bool = False
+    value: Decimal = Decimal(0)
+    """What the shares cost or brought, without the commission."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +103,7 @@ def _execution(
         manual=manual,
         follows=note.finishes if note else None,
         signal_batch=note.signal if note else None,
+        value=sum((fill.quantity * fill.price for fill in fills), Decimal(0)),
         strategies=frozenset(
             t.strategy_id for t in approved if t.contract_id == contract
         ),
@@ -292,8 +295,7 @@ def _trade_cash(
     quantity = trade.shares if trade.manual else trade.target - model[contract]
     model[contract] += quantity
     opened, close = prices[contract][trade.day]
-    amount = quantity * (opened if trade.at_open else close)
-    return -amount - abs(amount) * COST
+    return -quantity * (opened if trade.at_open else close)
 
 
 def _position_changes(
@@ -314,7 +316,11 @@ def replay(
     prices: Prices | None = None,
     confirmations: tuple[PaperException, ...] = (),
 ) -> list[Comparison]:
-    """Mark two distinct portfolios, one at actual fills and one at rule targets."""
+    """Mark two distinct portfolios, one at actual fills and one at rule targets.
+
+    Both pay the commissions IB charged, so the gap holds none of the
+    difference between those and what a backtest assumes.
+    """
     if prices is None:
         prices = {
             contract: prices_for(folder, contract, values[0].day)
@@ -338,6 +344,7 @@ def replay(
             allocation.transfer
             + value.dividends
             + value.withholding
+            + value.commissions
             + value.dividend_change
             + allocation.interest
         )

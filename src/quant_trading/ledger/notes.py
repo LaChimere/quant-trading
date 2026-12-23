@@ -1,8 +1,9 @@
-"""What the first event of a rule batch says, written and read in one place.
+"""Texts the ledger keeps that the program reads back, written and read in one place.
 
-The run writes it when it prepares a batch of the rule with a reserve
-(design section 4.2). The paper checks read it back to tell which weekly
-decision a batch belongs to (section 7.1).
+The first event of a batch of the rule with a reserve says what it was
+decided with (design section 4.2); the paper checks tell from it which weekly
+decision a batch belongs to. The registration of the formal settings says
+which runs count for the four weeks (section 7.1).
 """
 
 import re
@@ -40,3 +41,21 @@ def read_rule_note(note: str) -> RuleNote | None:
     """Read a note back; None when it is not one of a rule with a reserve."""
     found = _NOTE.match(note)
     return RuleNote(**found.groupdict()) if found else None
+
+
+FORMAL_RULE = 'formal_settings'
+"""Under which rule the ledger's confirmations hold the registrations."""
+_FORMAL = re.compile(
+    r'formal trading settings (?P<settings>[0-9a-f]{64})(?:; .*)?', re.DOTALL
+)
+
+
+def formal_text(settings: str, reason: str) -> str:
+    """Return what a registration says: the trading hash of the formal configuration."""
+    return f'formal trading settings {settings}; {reason}'
+
+
+def read_formal_text(text: str) -> str:
+    """Return the trading hash a registration names, or an empty string."""
+    found = _FORMAL.fullmatch(text)
+    return found['settings'] if found else ''

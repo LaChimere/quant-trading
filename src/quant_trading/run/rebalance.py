@@ -8,7 +8,7 @@ and sends. It reaches the outside only through the ports it is handed.
 import re
 import subprocess
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC
 from decimal import Decimal
 from typing import Protocol
@@ -107,6 +107,8 @@ lazy from quant_trading.submit.port import Submitter
 
 MANUAL_STRATEGY = 'manual'
 """The strategy id of a target the owner set by hand (O7)."""
+BY_SCHEDULE = 'by the schedule, unattended, on the paper account'
+"""The note on a batch that a tick approved."""
 _ENDED = re.compile(r'rotation ended \((?P<why>[a-z]+)\): (?P<reason>.+)')
 """A note on a weekly check's batch: its rotation is over, whatever is left of it."""
 _LACKS = re.compile(r'report of batch (?P<batch>\S+) lacks: (?P<reason>.+)')
@@ -147,9 +149,17 @@ class Ending:
     line: str
     missing_dividends: frozenset[int] = frozenset()
     check_report: Path | None = None
-    late_bars: bool = False
+    late_data: bool = False
+    """A bar or an event of the evaluation day was seen to be missing on the way."""
     evaluated: bool = False
     """A rule evaluation completed, as distinct from a settle-only exit."""
+
+
+@dataclass(slots=True)
+class Observed:
+    """What a run has seen so far; it outlives a failure further on."""
+
+    late_data: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +172,7 @@ class Context:
     lock: RunLock
     console: Console
     attempt: Attempts | None = None
+    observed: Observed = field(default_factory=Observed)
 
     @property
     def unattended(self) -> bool:
@@ -693,12 +704,18 @@ def _dividends_used(config: Config, contract_id: int) -> bool:
 def _download_one(
     context: Context, contract_id: int, evaluation_day: date
 ) -> _Downloaded:
-    """Download both series of one instrument and check them."""
+    """Download both series of one instrument and check them.
+
+    A series that ends before the evaluation day is noted as soon as it is
+    seen, and so is a dividend that Yahoo does not know: the next request may fail.
+    """
     config, broker = context.config, context.ports.broker
-    bars = {
-        series: broker.daily_bars(contract_id, series, years=config.history_years)
-        for series in (Series.TRADES, Series.ADJUSTED_LAST)
-    }
+    bars: dict[Series, list[Bar]] = {}
+    for series in (Series.TRADES, Series.ADJUSTED_LAST):
+        received = broker.daily_bars(contract_id, series, years=config.history_years)
+        if received and received[-1].day < evaluation_day:
+            context.observed.late_data = True
+        bars[series] = received
     at = context.now()
     if not all(bars.values()):
         message = f'IB returned an empty series for instrument {contract_id}'
@@ -728,6 +745,10 @@ def _download_one(
         config.check_limits,
         dividends_used=_dividends_used(config, contract_id),
     )
+    if _dividends_used(config, contract_id) and _missing_dividends(
+        {contract_id: outcome}, evaluation_day
+    ):
+        context.observed.late_data = True
     return _Downloaded(contract_id, bars, new, at, outcome)
 
 
@@ -855,11 +876,6 @@ def _check_and_store(
             f'stopped: a data check failed; the findings are in {path}',
             missing,
             path,
-            late_bars=any(
-                bars[-1].day < evaluation_day
-                for item in downloads
-                for bars in item.bars.values()
-            ),
         )
     confirmed = _confirm(context, downloads)
     used = [
@@ -1367,7 +1383,7 @@ def _approve(context: Context, prepared: _Prepared) -> bool:
         if context.config.mode is not Mode.PAPER or prepared.manual:
             message = 'only a scheduled paper batch of the rule approves itself'
             raise RunStopError(message)
-        approved, note = True, 'by the schedule, unattended, on the paper account'
+        approved, note = True, BY_SCHEDULE
         console.say(f'approved {name} {note}')
     else:
         answer = console.ask(f'Type {name} to approve it; anything else rejects it: ')

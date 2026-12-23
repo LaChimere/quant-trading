@@ -223,8 +223,11 @@ the tests and the ticks share the paper account. Generate and load the file agai
 after moving the repository or `uv`. Generate it
 from the root of this repository, which it refuses otherwise, and keep the account
 id out of the configuration file's path: launchd shows both.
-The ticks record what they started in `<account>.scheduled.json` in the locks folder;
-delete it only if a tick says it cannot be read.
+The ticks record what they started in `<ledger>.<account>.scheduled.json` beside the
+ledger. Earlier versions kept `<account>.scheduled.json` in the locks folder; the next
+tick moves it. Move the file along when you move the ledger. If a tick says that it is
+missing or cannot be read, look at the log and at IB for open orders first. Then
+restore the file, or write `{}` into it to start afresh.
 
 ### Paper performance
 
@@ -318,12 +321,15 @@ gap determines the result. Check 4 uses the largest absolute cumulative gap
 over the whole period and reports its date. Checks 4 and 5 need 20 sessions,
 two fully filled rule orders, continuous history and verified income and fee
 details. Check 5 uses actual strategy NAV independently of the model mark.
-An approved target can be missing an order. In a rotation, the deferred buy
-has through the third session after the completed sale, as long as the rule tries
-it. If no linked
-instruction appears, check 3 reports a missed target and the model trades
-to the approved target at that deadline's auction. This produces a model
-entry only. Check 3 lists the miss for four weeks, check 4 keeps its cost for good.
+From Friday's run until Monday's settlement check 4 shows "尚无数据" with
+`unsettled rule order` whenever an order waits for the open. That is normal.
+
+In a rotation the buy is on time through the third session after the completed
+sale. The model buys on the first of them, so check 4 keeps the cost of every
+day lost. Check 3 also wants the run of each evening in between, and reports a
+buy after the third session as a late purchase and one that never came as a
+missing order. It drops both after four weeks. The model pays the commissions
+IB charged; the line `commissions` compares them with the 0.02% of the backtests.
 A successful command exit means the report was generated. Read each verdict.
 
 Readiness checks the strategy reserve, then configured SGOV, then the optional
@@ -335,9 +341,17 @@ caused it. It needs two buys, two sells, two ex dates of the Treasury ETF and tw
 rotations by the rule, at least one in each direction. An ex date of SPY, an early
 close and a run after late data are not needed. If one came, its scheduled jobs must
 have succeeded in time, or the check fails; if none came, the line says
-"证据期内未发生" (did not occur in the evidence period). `still needed` lists what is short.
+"证据期内未发生" (did not occur in the evidence period). For SPY it says "尚未核对到"
+(not checked up to) and a date while the stored prices end before that date and no
+shares are held; the check is undecided until the next batch downloads them.
+`still needed` lists what is short.
+
+A path that was not handled fails check 2 for good. Find and fix the cause, then
+start again with a new ledger file and a flat account.
+
 A rotation appears one session after its purchase, when that day's prices are stored.
-Only trading settings reset the four-week observation window. A legacy job
+Only trading settings reset the four-week observation window, and only the
+registered formal ones can pass check 3 (below). A legacy job
 with only the old full-file hash can be verified against the identical file.
 
 #### Drill first, then the formal rule
@@ -349,15 +363,29 @@ The 210-day rule rotates too rarely to be tested in four weeks. Start with
 The rule then holds SPY after a week whose last close is above the close before it.
 With `window = 1` it could never hold. Design section 7.1 has the reasons and the odds.
 
+Register the formal settings when the new ledger exists. Copy the configuration to a
+second private file in the same folder, set `window = 210` there, and run:
+
+```sh
+uv run --locked python -m quant_trading paper-formal --config config/paper-formal.toml --reason "rule for live trading"
+```
+
+Any other average is refused. The first line of `paper-readiness` then says "演练阶段"
+(drill phase) or "正式阶段" (formal phase) for the configuration it was started with.
+Check 3 cannot pass in the drill. Register again after changing any trading setting,
+the cap included.
+
 To switch to the formal rule:
 
 1. Wait until `paper-readiness` shows `rule rotation` with at least one out of SPY and
-   one into SPY.
+   one into SPY, or until the sixth weekly check. If a direction is missing then, note
+   which; check 2 stays short of it until the 210-day rule rotates that way.
 2. Run `status`. Go on only if no order is open and the last rotation has both legs.
    A change during a rotation ends it until the next weekly check.
 3. Between two scheduled jobs, set `window = 210` and raise `version` by 1. Change
    nothing else: `id` in `[strategy]` and `paths.ledger` tie the evidence together.
-4. Run `status` again. The timer needs no change, since the file's path is the same.
+4. Run `status` again, then `paper-readiness`: its first line must say "正式阶段".
+   The timer needs no change, since the file's path is the same.
 5. After the next weekly check, compare the batch with the 210-day signal. If other
    instruments are held, it sells, and a second batch buys after the next session.
 
