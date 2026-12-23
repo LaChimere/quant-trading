@@ -981,7 +981,8 @@ def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: s
     ('adjusted', 'theirs', 'expected'),
     [
         ('1', '1', '1'),
-        ('1.0005', '0.9995', '1'),
+        ('1.0005', '0.9996', '1'),
+        ('1.0009', '0.9991', '1.0009'),
         ('1.02', '1', '1.02'),
         ('1', '1.03', '1.03'),
         ('0.98', '1', '1'),
@@ -990,7 +991,7 @@ def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: s
 def test_a_contradicted_price_buys_at_the_highest(
     adjusted: str, theirs: str, expected: str, *, dividends_used: bool
 ):
-    """Within the tolerance they agree; beyond it the highest is the safe one to buy at."""
+    """The highest and the lowest agree or not; if not, the highest is safe to buy at."""
     market = Market()
     new = replace_close(market.download(), Series.ADJUSTED_LAST, -1, adjusted)
     last = market.raw(120)[-1]

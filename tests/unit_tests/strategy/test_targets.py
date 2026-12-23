@@ -16,6 +16,7 @@ from quant_trading.strategy.targets import (
     net_targets,
     sizing_capital,
     target_shares,
+    weekly_goal,
     within_room,
 )
 
@@ -341,8 +342,8 @@ def followed(
     invested: int = 9_900,
 ) -> dict[int, int]:
     """Return a follow-up's targets with a buffer of 0.5% and a minimum of 100."""
-    room = Room(Decimal(invested), RATE, Decimal(100))
-    goal = follow_up_goal(fresh, held, earlier, partly_bought=partly)
+    room = Room(Decimal(invested), FLAT, RATE, Decimal(100))
+    goal = follow_up_goal(fresh, fresh, held, earlier, partly_bought=partly)
     return net_targets(within_room(goal, held, room))
 
 
@@ -396,14 +397,14 @@ def test_an_excess_too_small_to_sell_stays_and_uses_the_room(
     minimum: Decimal, expected: dict[int, int]
 ):
     """Nine shares too many are worth 900; kept, they leave nine SPY fewer."""
-    room = Room(Decimal(9_900), RATE, minimum)
+    room = Room(Decimal(9_900), FLAT, RATE, minimum)
     goal = priced(90, 9)
     assert net_targets(within_room(goal, {QQQ: 18}, room)) == expected
 
 
 def test_a_last_share_is_sold_however_small():
     """What should be gone is never too small to be sent."""
-    room = Room(Decimal(9_900), RATE, Decimal(1_000))
+    room = Room(Decimal(9_900), FLAT, RATE, Decimal(1_000))
     assert net_targets(within_room(priced(0, 0), {SPY: 1}, room)) == {SPY: 0, QQQ: 0}
 
 
@@ -439,3 +440,53 @@ def test_a_difference_below_the_minimum_counts_as_reached_except_a_last_share():
     minimum = Decimal(200)
     assert is_reached(priced(0, 90), {QQQ: 89}, minimum_trade_value=minimum)
     assert not is_reached(priced(0, 90), {SPY: 1, QQQ: 90}, minimum_trade_value=minimum)
+
+
+# Two prices: what is held is worth the current one, and buys count at the higher.
+
+
+def at(price: int, spy: int, qqq: int) -> list[Target]:
+    """Return the two targets at a price."""
+    return [Target('ma', key, n, Decimal(price)) for key, n in ((SPY, spy), (QQQ, qqq))]
+
+
+@pytest.mark.parametrize(
+    ('held', 'expected', 'price'),
+    [(8, 9, 110), (9, 9, 100), (10, 10, 100), (11, 10, 100), (0, 9, 110)],
+)
+def test_a_price_in_doubt_limits_buys_and_sells_nothing(
+    held: int, expected: int, price: int
+):
+    """Ten shares by the current price, nine by the doubted one."""
+    goal = weekly_goal(at(100, 0, 10), at(110, 0, 9), {QQQ: held})
+
+    assert (goal[1].quantity, goal[1].price) == (expected, price)
+
+
+def test_a_follow_up_buys_at_the_higher_price_and_sells_at_the_current_one():
+    """The price goes with the target, so the pre-trade checks use the same."""
+    goal = follow_up_goal(
+        at(100, 5, 10),
+        at(110, 5, 9),
+        {SPY: 7, QQQ: 2},
+        {SPY: 6, QQQ: 10},
+        partly_bought=frozenset(),
+    )
+
+    assert [(item.quantity, item.price) for item in goal] == [(6, 100), (9, 110)]
+
+
+def test_what_is_held_uses_the_room_at_the_higher_price():
+    """Ten held at 110 instead of 100 leave two shares fewer to buy."""
+    goal = [
+        Target('ma', SPY, 90, Decimal(100)),
+        Target('ma', QQQ, 10, Decimal(100)),
+    ]
+    for doubted, bought in ((100, 88), (120, 86)):
+        room = Room(
+            Decimal(9_900), {SPY: Decimal(100), QQQ: Decimal(doubted)}, RATE, Decimal(0)
+        )
+        assert net_targets(within_room(goal, {QQQ: 10}, room)) == {
+            SPY: bought,
+            QQQ: 10,
+        }

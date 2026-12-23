@@ -6,12 +6,16 @@ in one batch. The week: evaluation on Friday 2026-12-04, fill on Monday
 The account is smaller than the capital cap, so its cash is what binds.
 """
 
+import contextlib
 import dataclasses
+import io
 import json
 import sqlite3
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
+lazy from collections.abc import Callable
 
 import pytest
 
@@ -20,6 +24,7 @@ from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.planning import Side
 from quant_trading.orders.states import BatchState
 from quant_trading.run.schedule import exchange_sessions
+from tests.e2e_tests import command
 from tests.e2e_tests.scenario import (
     ACCOUNT,
     FIRST_BAR,
@@ -33,6 +38,7 @@ from tests.e2e_tests.scenario import (
     rising,
 )
 from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
+lazy from tests.simulation.broker import SimulatedIb
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,6 +69,45 @@ yahoo_symbol = "SGOV"
 nautilus_instrument = "SGOV.ARCA"
 
 [strategy]"""
+
+
+def run_with(
+    scene: Scene,
+    happenings: dict[tuple[str, int], Callable[[], None]],
+    *arguments: str,
+    answers: str = '',
+    seen: Counter[str] | None = None,
+) -> Ran:
+    """Run a command in this process and let things happen before reads of IB.
+
+    `seen` counts the reads, by the name the simulated IB has for them.
+    """
+    reads: Counter[str] = Counter() if seen is None else seen
+    real = command.EndingBroker._state
+    shown = io.StringIO()
+
+    def state(broker: command.EndingBroker, read: str) -> SimulatedIb:
+        reads[read] += 1
+        happening = happenings.get((read, reads[read]))
+        if happening is not None:
+            happening()
+        return real(broker, read)
+
+    with (
+        contextlib.redirect_stdout(shown),
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        patch.setattr(command.EndingBroker, '_state', state)
+        patch.setattr('sys.stdin', io.StringIO(answers))
+        status = command.run(
+            [
+                str(scene.sim),
+                *(arguments or ('scheduled',)),
+                '--config',
+                str(scene.config),
+            ]
+        )
+    return Ran(status, shown.getvalue())
 
 
 class Rotation:
@@ -198,6 +243,20 @@ class Rotation:
         """Run one tick at a time of a day."""
         self.scene.set_clock(eastern(day, clock))
         return self.scene.run('scheduled')
+
+    def tick_with(
+        self,
+        day: date,
+        clock: str,
+        happenings: dict[tuple[str, int], Callable[[], None]],
+    ) -> Ran:
+        """Run one tick in this process; things happen right before reads of IB.
+
+        A happening is named after the read and how many of its kind the run
+        has made by then, that one included.
+        """
+        self.scene.set_clock(eastern(day, clock))
+        return run_with(self.scene, happenings)
 
     def fill(
         self,
@@ -1143,3 +1202,233 @@ def test_a_manual_target_leaves_the_other_holding_alone(
 
     assert ran.status == 0, ran.output
     assert rotation.sent() == orders
+
+
+# What happens while a run is under way.
+
+
+@pytest.mark.parametrize(
+    ('read', 'count'),
+    [('daily_bars', 1), ('daily_bars', 4), ('positions', 2), ('positions', 3)],
+)
+@pytest.mark.parametrize('shares', [10, -40])
+def test_a_trade_of_others_during_a_run_stops_it(
+    rotation: Rotation, read: str, count: int, shares: int
+):
+    """It is complete, so no order shows it; the ledger does not know the shares."""
+    rotation.own(spy=40, sgov=0, cash='50000')
+    rotation.market(FRIDAY, above=False)
+
+    def trade() -> None:
+        state = rotation.scene.ib
+        state.positions[SPY] += shares
+        rotation.scene.change_ib(state)
+
+    ran = rotation.tick_with(FRIDAY, '16:12', {(read, count): trade})
+
+    assert ran.status == 1
+    assert 'ledger' in ran.last_line
+    assert rotation.sent() == []
+
+
+# Prices that contradict each other.
+
+
+@pytest.mark.parametrize(
+    ('adjusted', 'theirs', 'shares'),
+    [('100.09', '99.91', 196), ('100.05', '100.00', 197), ('100.00', '100.09', 197)],
+)
+def test_the_whole_spread_of_the_prices_decides_whether_they_agree(
+    rotation: Rotation, adjusted: str, theirs: str, shares: int
+):
+    """Each is within 0.1% of TRADES, but the first two are 0.18% apart."""
+    rotation.own(spy=0, sgov=0, cash='20000')
+    rotation.market(FRIDAY, above=False)
+    rotation.reprice(SGOV, [FRIDAY], adjusted, Series.ADJUSTED_LAST)
+    rotation.answer('SGOV', FRIDAY, theirs)
+
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+
+    assert rotation.sent() == [(FIRST, 'buy', SGOV, shares)]
+
+
+def test_an_old_high_of_the_reserve_sells_nothing(rotation: Rotation):
+    """It only bounds buys: 86% and 14% are within the band at today's prices."""
+    rotation.own(spy=40, sgov=28, cash='10000')
+    rotation.market(FRIDAY, above=True, yahoo=(SPY,))
+    old = rotation.scene.ib.bars[SGOV, Series.TRADES][10].day
+    for kind in (Series.TRADES, Series.ADJUSTED_LAST):
+        rotation.reprice(SGOV, [old], '100.50', kind)
+
+    ran = rotation.tick(FRIDAY, '16:12')
+
+    assert ran.last_line.startswith('nothing to do'), ran.output
+    assert rotation.sent() == []
+
+
+def test_an_old_high_of_the_reserve_does_not_enlarge_a_sell(rotation: Rotation):
+    """Out of the band, SGOV is sold down to its weight at today's price."""
+    rotation.own(spy=30, sgov=70, cash='10000')
+    rotation.market(FRIDAY, above=True, yahoo=(SPY,))
+    old = rotation.scene.ib.bars[SGOV, Series.TRADES][10].day
+    for kind in (Series.TRADES, Series.ADJUSTED_LAST):
+        rotation.reprice(SGOV, [old], '110', kind)
+
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+
+    assert rotation.sent() == [(FIRST, 'sell', SGOV, 70 - 17)]
+
+
+# A rotation that has ended stays ended.
+
+
+@pytest.mark.parametrize('seen_by', ['run', 'settle', 'without the table'])
+def test_a_rotation_ended_by_a_changed_configuration_stays_ended(
+    rotation: Rotation, seen_by: str
+):
+    """The old file comes back; what the run said about the next weekly check holds."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    changed = {
+        'run': ('band = "0.05"', 'band = "0.02"'),
+        'settle': ('band = "0.05"', 'band = "0.02"'),
+        'without the table': (RESERVE, '[capital]'),
+    }[seen_by]
+    rotation.configure(*changed)
+    if seen_by == 'run':
+        assert 'the next weekly check' in rotation.tick(MONDAY, '16:12').last_line
+    else:
+        assert 'needs the owner' in rotation.scene.run('settle').output
+    rotation.configure(*reversed(changed))
+
+    for day, clock in ((MONDAY, '16:42'), (TUESDAY, '16:12'), (THURSDAY, '16:12')):
+        rotation.market(day, above=False)
+        ran = rotation.tick(day, clock)
+        assert ran.status == 1
+        assert f'after the close of {NEXT_FRIDAY}' in ran.last_line
+    assert len(rotation.sent()) == 1
+    assert rotation.scene.report(FIRST).count('## Needs the owner') == 1
+
+    rotation.market(NEXT_FRIDAY, above=False)
+    assert rotation.tick(NEXT_FRIDAY, '16:12').status == 0
+    assert len(rotation.sent()) == 2
+
+
+def test_a_missing_target_of_a_batch_in_between_stops_the_rotation(
+    rotation: Rotation,
+):
+    """SPY goes in three parts; the second batch has lost its target for SGOV."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY, fills={f'{FIRST}-1': 10})
+    rotation.market(MONDAY, above=False)
+    assert rotation.tick(MONDAY, '16:12').status == 0
+    rotation.fill(TUESDAY, fills={f'{SECOND}-1': 10})
+    rotation.market(TUESDAY, above=False)
+    assert rotation.tick(TUESDAY, '16:12').status == 0
+    rotation.fill(WEDNESDAY)
+    database = sqlite3.connect(rotation.scene.folder / 'state' / 'ledger.sqlite')
+    with database:
+        database.execute(
+            'DELETE FROM target WHERE batch_id = ? AND contract_id = ?', (SECOND, SGOV)
+        )
+    database.close()
+    rotation.market(WEDNESDAY, above=False)
+
+    ran = rotation.tick(WEDNESDAY, '16:12')
+
+    assert ran.status == 1
+    assert SECOND in ran.last_line
+    assert len(rotation.sent()) == 3
+
+
+@pytest.mark.parametrize(
+    'after', [date(2027, 1, 3), date(2027, 1, 4), date(2027, 6, 1)]
+)
+@pytest.mark.parametrize('table', [True, False])
+def test_the_third_failed_buy_is_reported_however_late_it_is_settled(
+    rotation: Rotation, after: date, *, table: bool
+):
+    """The batch itself says which week it belongs to, not the clock or the file."""
+    rotation.own(spy=0, sgov=0, cash='19000')
+    rotation.scene.control(answer='deny')
+    for day in (FRIDAY, MONDAY, TUESDAY):
+        rotation.market(day, above=False)
+        assert 'was denied' in rotation.tick(day, '16:12').output
+    rotation.scene.control()
+    if not table:
+        rotation.configure(RESERVE, '[capital]')
+        rotation.configure(INSTRUMENT, '[strategy]')
+    rotation.scene.set_clock(eastern(after, '10:00'))
+
+    outputs = [rotation.scene.run('settle').output for _ in range(3)]
+
+    assert ['needs the owner' in output for output in outputs] == [True, False, False]
+    assert rotation.scene.report(THIRD).count('## Needs the owner') == 1
+
+
+# What a stop tells the operator.
+
+
+def test_a_new_table_says_from_when_it_decides(rotation: Rotation):
+    """The old rule had finished, so nothing is wrong and nothing happens yet."""
+    rotation.configure(RESERVE, '[capital]')
+    rotation.own(spy=1, sgov=0, cash='50000')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.configure('[capital]', RESERVE)
+    rotation.market(MONDAY, above=False)
+
+    ran = rotation.tick(MONDAY, '16:12')
+
+    assert ran.status == 0
+    assert f'first decides after the close of {NEXT_FRIDAY}' in ran.last_line
+
+
+def test_an_order_of_others_says_what_the_operator_has_to_do(rotation: Rotation):
+    """Nothing resolves itself that evening, and the text must not suggest it."""
+    rotation.own(spy=0, sgov=0, cash='19000')
+    rotation.market(FRIDAY, above=False)
+    rotation.place(QQQ, Side.BUY, 1)
+
+    ran = rotation.tick(FRIDAY, '16:12')
+
+    ((path),) = (rotation.scene.folder / 'state' / 'reports').glob('run-*.md')
+    report = path.read_text(encoding='utf-8')
+    assert 'waits' not in ran.last_line + report
+    for word in ('at IB', '`settle`', '`adjust`', '`status`'):
+        assert word in report
+
+
+def test_a_denied_first_buy_leaves_its_outcome_and_the_way_out_in_the_report(
+    rotation: Rotation,
+):
+    """The second order was never sent, and it blocks the account until resolved."""
+    rotation.own(spy=0, sgov=0, cash='19000')
+    rotation.market(FRIDAY, above=True)
+    rotation.scene.control(answer='deny', on_call=1)
+
+    assert rotation.tick(FRIDAY, '16:12').status == 1
+
+    report = rotation.scene.report(FIRST).split('## Sending')[1]
+    assert '0 of 2 orders were acknowledged' in report
+    assert f'{FIRST}-1: denied' in report
+    assert f'{FIRST}-2: not sent' in report
+    assert 'status' in report
+    assert f'resolve --order {FIRST}-2' in report
+    # The way out works once the session is over.
+    rotation.scene.control()
+    rotation.scene.set_clock(eastern(TUESDAY, '10:00'))
+    assert rotation.scene.run('settle').status == 1
+    resolved = rotation.scene.run(
+        'resolve',
+        *('--order', f'{FIRST}-2', '--state', 'expired', '--filled', '0'),
+        *('--evidence', 'IB lists no such order'),
+        answers=f'{FIRST}-2\n',
+    )
+    assert resolved.status == 0, resolved.output

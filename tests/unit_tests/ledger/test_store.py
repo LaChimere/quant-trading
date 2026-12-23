@@ -1821,3 +1821,20 @@ def test_a_refused_adjustment_leaves_nothing_behind(
     assert ledger.adjustments(ACCOUNT) == []
     assert ledger.adjustments(OTHER_ACCOUNT) == []
     assert len(ledger.open_differences(ACCOUNT)) == 1
+
+
+def test_a_note_on_a_batch_is_an_event_that_changes_no_state(ledger: Ledger):
+    """A clock that went back does not put it before what it is about."""
+    ledger.create_batch(new_batch(), at=NOW)
+
+    ledger.note_on_batch('b1', 'something to remember', at=NOW - timedelta(days=1))
+
+    first, noted = ledger.batch_events('b1')
+    assert (noted.at, noted.state, noted.note) == (
+        first.at,
+        first.state,
+        'something to remember',
+    )
+    assert ledger.batch('b1').state is BatchState.PREPARED
+    with pytest.raises(LedgerError):
+        ledger.note_on_batch('unknown', 'x', at=NOW)

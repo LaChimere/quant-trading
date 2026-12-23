@@ -1,32 +1,43 @@
-"""Random weeks of the rule with a reserve, held to its invariants (design section 4.2).
+"""Random weeks of the rule, held to its invariants (design section 4.2).
 
 Each story starts from random holdings, cash and limits and runs through two
 to three weeks of sessions, over Thanksgiving, Christmas and New Year among
 others. On any day orders fill in full, in part or not at all, a submit is
 denied or loses its answer, someone else's order appears, fills or expires,
-the owner records what happened, prices move, the sources contradict each
-other or do not answer, and the configuration changes. After every tick:
+someone trades while a run is under way, the owner records what happened,
+prices move and gap at the open, the sources contradict each other or do not
+answer, the configuration changes and changes back, ticks are missed, and the
+last settling comes weeks later. After every tick:
 
-1. the rule's holdings and its buys are worth no more than the cap;
-2. nothing is sent beside an order or a position the program cannot explain;
-3. no two batches of one rotation were decided with different configurations;
-4. the buys cost no more than the cash, with the buffer;
+1. holdings and buys fit the signal's share of the cap, at the highest price;
+2. nothing is sent beside an order or a position that is not the program's;
+3. a follow-up has the configuration of its weekly check;
+4. the buys cost no more than the cash with the buffer, and leave no debit
+   after fees when SPY opens up to 1.5% higher;
 5. a batch never sells and buys, and never sells what is not held;
-6. a rotation whose buys failed on three sessions has told the owner.
+6. a rotation whose buys failed on three sessions tells the owner once;
+7. a rotation that has ended sends nothing before the next weekly check;
+8. orders follow the weekly check's signal;
+9. a sell goes down to the weight at the current price and no further.
 
-The stories are data and replay exactly. One that fails is cut down to the
-fewest events that still fail, and those are printed. `RESERVE_STORIES` in
-the environment asks for more of them than the suite runs, and
-`RESERVE_FIRST_SEED` for others.
+One story in six has no reserve. Its orders are compared with a second
+statement of the old rule, and its reads of IB with the counts of the commit
+before the reserve.
+
+What is true about the account, the week and the prices is kept here, from
+what the simulated IB did, and not read from the program's ledger. The
+stories are data and replay exactly. One that fails is cut down to the fewest
+events that still break the same rule, and those are printed.
+`RESERVE_STORIES` in the environment asks for more of them than the suite
+runs, and `RESERVE_FIRST_SEED` for others.
 """
 
-import contextlib
 import dataclasses
 import functools
-import io
 import json
 import os
 import random
+import re
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
@@ -38,26 +49,26 @@ from typing import Any
 import pytest
 
 from quant_trading.data.snapshots import Bar, Series
-from quant_trading.ledger.reconcile import ledger_positions
 from quant_trading.orders.planning import Side
 from quant_trading.run import config
-from quant_trading.run.schedule import (
-    Session,
-    exchange_sessions,
-    weekly_evaluation_day,
-)
-from tests.e2e_tests import command
-from tests.e2e_tests.scenario import ACCOUNT, SPY, WINDOW, Ran
+from quant_trading.run.schedule import Session, exchange_sessions
+from tests.e2e_tests.scenario import ACCOUNT, SPY, WINDOW, Ran, eastern
 from tests.e2e_tests.sim import YAHOO, run_auction, sent_orders
-from tests.e2e_tests.test_reserve import SGOV, Rotation
+from tests.e2e_tests.test_reserve import (
+    INSTRUMENT,
+    RESERVE,
+    SGOV,
+    Rotation,
+    run_with,
+)
+from tests.e2e_tests.test_scheduled import BASELINE_READS
 from tests.simulation.broker import HoursText
-lazy from quant_trading.ledger.store import Ledger
 
 STORIES = int(os.environ.get('RESERVE_STORIES', '240'))
 FIRST_SEED = int(os.environ.get('RESERVE_FIRST_SEED', '0'))
-SHARDS = 12
-ENOUGH = 20
-"""Stories per shard in which every kind of batch is sure to occur."""
+SHARDS = 8
+ENOUGH = 30
+"""Stories per shard in which every kind of happening is sure to occur."""
 STARTS = (
     date(2026, 11, 13),
     date(2026, 11, 20),
@@ -66,9 +77,15 @@ STARTS = (
     date(2026, 12, 24),
 )
 """Weekly evaluation days: a plain week, Thanksgiving, Christmas, New Year."""
-HISTORY = 30
+HISTORY = 50
 """Sessions of prices before the first one."""
 CENT = Decimal('0.01')
+BUFFER = Decimal('1.005')
+SGOV_WORTH = Decimal('100.40')
+AGREE = Decimal('0.001')
+"""The configured price tolerance."""
+SMALL_GAP = 15
+"""SPY's gap, in tenths of a percent, that the cash left out pays for with fees."""
 CHANGES: tuple[tuple[str, str], ...] = (
     ('hold_weight = "0.90"', 'hold_weight = "0.50"'),
     ('hold_reserve_weight = "0.09"', 'hold_reserve_weight = "0.05"'),
@@ -77,6 +94,11 @@ CHANGES: tuple[tuple[str, str], ...] = (
     (f'window = {WINDOW}', f'window = {WINDOW + 3}'),
     ('minimum_trade_value = "100"', 'minimum_trade_value = "900"'),
 )
+POINTS = {
+    'trade': (('daily_bars', 4), ('positions', 3)),
+    'order': (('daily_bars', 4), ('open_orders', 4)),
+}
+"""Reads of a run before which others may act and the program can still see it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,50 +124,130 @@ class Story:
     moves: tuple[int, ...]
     """SPY's daily moves in tenths of a percent, the history's included."""
     events: tuple[Event, ...]
+    reserve: bool = True
+    later: int = 0
+    """Days after the end until a last `settle`; 0 for none."""
+    peak: int = 0
+    """How high SGOV once closed, long ago, in tenths of a percent above its usual."""
+
+
+@dataclass(frozen=True, slots=True)
+class Quotes:
+    """What the sources say one evening, right or wrong."""
+
+    trades: dict[int, Decimal]
+    adjusted: dict[int, Decimal]
+    theirs: dict[int, Decimal]
+    """yfinance's closes; an instrument it does not answer for is left out."""
 
 
 def written(seed: int) -> Story:
     """Make up one story from its seed."""
     rng = random.Random(seed)  # noqa: S311 - a reproducible test, not cryptography
+    reserve = seed % 6 != 5
     sessions = rng.randint(8, 13)
-    cap = rng.choice((5_000, 20_000, 20_000, 50_000))
-    spy, sgov = rng.choice(((0, 0), (0, 9), (0, 10), (9, 1), (10, 0), (5, 5)))
-    worth = int(cap * rng.choice((0.3, 0.9, 1, 1, 1.2)))
+    cap = rng.choice((5_000, 20_000, 50_000, 200_000))
+    # In tenths of a percent; the last ones are just inside the band.
+    spy, sgov = rng.choice(
+        (
+            *((0, 0), (0, 900), (0, 990), (900, 90), (999, 0), (500, 500)),
+            *((861, 139), (861, 139), (861, 139)),
+        )
+    )
+    worth = int(cap * rng.choice((0.3, 0.9, 1, 1, 1, 1.2)))
     events: list[Event] = []
     for number in range(sessions):
         for kind, chance in (
-            ('fill', 0.35),
-            ('submit', 0.12),
-            ('foreign', 0.05),
+            ('fill', 0.3),
+            ('submit', 0.1),
+            ('foreign', 0.04),
             ('foreign ends', 0.5),
-            ('adjust', 0.6),
-            ('prices', 0.45),
+            ('during', 0.12),
+            ('adjust', 0.7),
+            ('prices', 0.55),
             ('dividend', 0.1),
-            ('config', 0.05),
+            ('config', 0.07),
             ('cap', 0.08),
-            ('sleep', 0.06),
+            ('late', 0.1),
+            ('away', 0.05),
             ('gap', 0.5),
         ):
             if rng.random() < chance:
                 events.append(Event(number, kind, _value(rng, kind)))
-    if rng.random() < 0.2:
-        # A spell in which nothing fills: without it three failures are rare.
-        spell = range(rng.randint(2, 5), sessions)[:5]
+    later = rng.choice((0, 1, 20, 31, 90))
+    if rng.random() < 0.35:
+        # A spell in which nothing fills and nobody interferes: without it three
+        # failures in a week are rare. At the end the last one settles late.
+        first = sessions - 4 if later and rng.random() < 0.6 else rng.randint(1, 5)
+        spell = range(first, first + 5)
         events = [
-            item for item in events if item.kind != 'fill' or item.session not in spell
+            item
+            for item in events
+            if item.session not in spell or item.kind in {'prices', 'gap', 'late'}
         ]
         events += [Event(number, 'fill', 0) for number in spell]
-    return Story(
+    moves = tuple(rng.randint(-30, 31) for _ in range(HISTORY + sessions))
+    price = walked(moves)[HISTORY]
+    story = Story(
         start=rng.choice(STARTS),
         sessions=sessions,
-        spy=worth * spy // (10 * 430),
-        sgov=worth * sgov // (10 * 100),
+        spy=int(worth * spy // (1000 * price)),
+        sgov=int(worth * sgov // (1000 * SGOV_WORTH)) if reserve else 0,
         cash=rng.choice((worth // 20, worth // 20, worth, 10 * cap)),
         cap=cap,
         minimum=rng.choice((100, 100, cap // 20, cap // 10)),
-        moves=tuple(rng.randint(-30, 31) for _ in range(HISTORY + sessions)),
+        moves=moves,
         events=tuple(events),
+        reserve=reserve,
+        later=later,
+        peak=rng.choice((0, 5, 30)),
     )
+    kind = rng.random()
+    if reserve and kind < 0.12:
+        return _failing_to_the_end(rng, story)
+    if reserve and kind < 0.2:
+        return _quiet_at_the_edge(rng, story)
+    return story
+
+
+def _failing_to_the_end(rng: random.Random, story: Story) -> Story:
+    """Buy from cash three times in vain, and settle the last one much later."""
+    return dataclasses.replace(
+        story,
+        sessions=3,
+        spy=0,
+        sgov=0,
+        cash=story.cap,
+        events=tuple(Event(number, 'fill', 0) for number in range(4)),
+        later=rng.choice((2, 27, 31, 60, 90)),
+    )
+
+
+def _quiet_at_the_edge(rng: random.Random, story: Story) -> Story:
+    """Hold SPY and SGOV just inside the band, with an old peak and no yfinance."""
+    moves = (*story.moves[: HISTORY - 9], *(10,) * 10, *story.moves[HISTORY + 1 :])
+    return dataclasses.replace(
+        story,
+        spy=int(story.cap * 861 // (1000 * walked(moves)[HISTORY])),
+        sgov=int(story.cap * 139 // (1000 * SGOV_WORTH)),
+        cash=story.cap,
+        moves=moves,
+        events=(
+            Event(0, 'prices', ('right', 'absent', 0, 0, False, (0, 0))),
+            *(event for event in story.events if event.session),
+        ),
+        peak=rng.choice((10, 30)),
+    )
+
+
+def walked(moves: tuple[int, ...]) -> list[Decimal]:
+    """Return SPY's closes after the moves."""
+    closes: list[Decimal] = []
+    price = Decimal(430)
+    for move in moves:
+        price = (price * (1000 + move) / 1000).quantize(CENT)
+        closes.append(price)
+    return closes
 
 
 def _value(rng: random.Random, kind: str) -> Any:
@@ -161,20 +263,30 @@ def _value(rng: random.Random, kind: str) -> Any:
                 rng.choice((Side.BUY, Side.SELL)).value,
                 rng.randint(1, 40),
             )
+        case 'during':
+            what = rng.choice(('trade', 'trade', 'order'))
+            read, most = rng.choice(POINTS[what])
+            return (
+                what,
+                (read, rng.randint(1, most)),
+                rng.choice((SPY, SGOV)),
+                rng.choice((-1, 1)) * rng.randint(1, 40),
+            )
         case 'prices':
             return (
-                rng.choice(('low', 'low', 'right')),
+                rng.choice(('low', 'spread', 'right')),
                 rng.choice(('absent', 'absent', 'absent', 'gap', 'old', 'whole')),
                 rng.randint(10, 45),
                 rng.randint(1, 45),
                 rng.random() < 0.5,
+                (rng.randint(0, 9), rng.choice((-9, -9, -5, 0, 9))),
             )
         case 'config':
-            return rng.randrange(len(CHANGES))
+            return rng.randrange(len(CHANGES)), rng.random() < 0.5
         case 'cap':
             return rng.choice((3_000, 10_000, 30_000))
         case 'gap':
-            return (rng.randint(-20, 5), rng.randint(-2, 2))
+            return (rng.randint(-60, 60), rng.randint(-2, 2))
         case _:
             return None
 
@@ -190,10 +302,21 @@ class World:
     spy: list[Decimal]
     sgov: list[Decimal]
     ex_days: set[date]
+    explained: dict[int, int]
+    """The shares the program and the owner's records account for."""
     counts: Counter[str] = field(default_factory=Counter[str])
     decisions: dict[date, str] = field(default_factory=dict[date, str])
-    """The configuration, without cap and version, that each weekly check was sent with."""
-    foreign: int = 0
+    """The configuration, without cap and version, of each weekly check."""
+    over: set[date] = field(default_factory=set[date])
+    """The weekly checks whose rotation a command has seen ended."""
+    marks: dict[tuple[date, int], int] = field(
+        default_factory=dict[tuple[date, int], int]
+    )
+    """What a rotation's first sell of an instrument was to leave of it."""
+    quotes: Quotes | None = None
+    names: int = 0
+    acted: bool = False
+    """Somebody has acted during the present tick."""
 
     def session(self, number: int) -> Session:
         """Return one of the story's sessions."""
@@ -211,17 +334,52 @@ class World:
                 return event.value if event.value is not None else True
         return None
 
+    def week_of(self, at: datetime) -> date:
+        """Return the last weekly evaluation day that had closed by a moment."""
+        ends: dict[tuple[int, int], Session] = {}
+        for session in self.days:
+            ends[session.day.isocalendar()[:2]] = session
+        return max(session.day for session in ends.values() if session.closes <= at)
+
+    def text(self) -> str:
+        """Return the configuration without its version and its cap."""
+        text = self.rotation.scene.config.read_text(encoding='utf-8')
+        return '\n'.join(
+            line
+            for line in text.splitlines()
+            if not line.startswith(('version', 'cap ='))
+        )
+
+    def setting(self, key: str) -> Decimal:
+        """Return one number of the configuration as it is now."""
+        text = self.rotation.scene.config.read_text(encoding='utf-8')
+        found = re.search(rf'^{key} = "?([0-9.]+)"?$', text, re.MULTILINE)
+        assert found, key
+        return Decimal(found[1])
+
+    def above(self, week: date) -> bool:
+        """Return the signal of a weekly check, from the true closes."""
+        window = int(self.setting('window'))
+        end = [session.day for session in self.days].index(week) + 1
+        closes = self.spy[end - window : end]
+        return closes[-1] * window > sum(closes)
+
+    def weights(self, week: date) -> dict[int, Decimal]:
+        """Return the weights of a weekly check's signal."""
+        if not self.story.reserve:
+            return {SPY: Decimal(int(self.above(week)))}
+        if self.above(week):
+            keys = {SPY: 'hold_weight', SGOV: 'hold_reserve_weight'}
+            return {contract: self.setting(key) for contract, key in keys.items()}
+        return {SPY: Decimal(0), SGOV: self.setting('out_reserve_weight')}
+
 
 def opened(story: Story, folder: Path) -> World:
     """Lay out the account, the prices and the calendar of a story."""
-    first = exchange_sessions(story.start - timedelta(days=70), story.start)
+    first = exchange_sessions(story.start - timedelta(days=100), story.start)
     ahead = exchange_sessions(story.start, story.start + timedelta(days=40))
     days = [*first[-HISTORY - 1 :], *ahead[1:]]
-    spy: list[Decimal] = []
-    price = Decimal(430)
-    for move in story.moves:
-        price = (price * (1000 + move) / 1000).quantize(CENT)
-        spy.append(price)
+    spy = walked(story.moves)
     ex_days = {
         days[HISTORY + event.session].day
         for event in story.events
@@ -229,17 +387,18 @@ def opened(story: Story, folder: Path) -> World:
     }
     # The fund earns a cent or two a day and pays it out; it never passes 100.40.
     sgov: list[Decimal] = []
-    worth = Decimal('100.40')
+    worth = SGOV_WORTH
     for session in days[: len(spy)]:
-        worth = min(worth + CENT, Decimal('100.40'))
+        worth = min(worth + CENT, SGOV_WORTH)
         if session.day in ex_days:
             worth = Decimal('100.05')
         sgov.append(worth)
+    sgov[5] = (sgov[5] * (1000 + story.peak) / 1000).quantize(CENT)
 
     rotation = Rotation(folder)
     scene = rotation.scene
     # The command runs in this process: a story has two dozen ticks.
-    scene.run = functools.partial(_in_process, rotation)
+    scene.run = functools.partial(_in_process, rotation, {})
     for old, new in (
         ('cap = "20000"', f'cap = "{story.cap}"'),
         ('minimum_trade_value = "100"', f'minimum_trade_value = "{story.minimum}"'),
@@ -248,14 +407,17 @@ def opened(story: Story, folder: Path) -> World:
         ('manual_buy_cap = "2000"', 'manual_buy_cap = "800000"'),
     ):
         rotation.configure(old, new)
+    if not story.reserve:
+        rotation.configure(RESERVE.removesuffix('[capital]'), '')
+        rotation.configure(INSTRUMENT.removesuffix('[strategy]'), '')
     state = scene.ib
-    hours = _hours([*days, *ahead])
-    state.hours = dict.fromkeys(state.hours, hours)
+    state.hours = dict.fromkeys(state.hours, _hours(days))
     scene.change_ib(state)
-    world = World(story, rotation, days, spy, sgov, ex_days)
+    held = {SPY: story.spy, SGOV: story.sgov}
+    world = World(story, rotation, days, spy, sgov, ex_days, held)
     scene.set_clock(world.session(0).opens)
     assert scene.run('settle').status == 0
-    for contract_id, shares in ((SPY, story.spy), (SGOV, story.sgov)):
+    for contract_id, shares in held.items():
         if shares:
             scene.hold(contract_id, shares, world.session(0).opens)
     state = scene.ib
@@ -264,23 +426,23 @@ def opened(story: Story, folder: Path) -> World:
     return world
 
 
-def _in_process(rotation: Rotation, *arguments: str, answers: str = '') -> Ran:
+def _in_process(
+    rotation: Rotation,
+    happenings: dict[tuple[str, int], Any],
+    *arguments: str,
+    answers: str = '',
+    seen: Counter[str] | None = None,
+) -> Ran:
     """Run the command in this process, with the scene's own folder and answers.
 
     Asking git whether the scene's folder could be committed takes longer than
     all the rest, and other tests cover it.
     """
-    scene, shown = rotation.scene, io.StringIO()
-    with (
-        contextlib.redirect_stdout(shown),
-        pytest.MonkeyPatch.context() as patch,
-    ):
-        patch.setattr('sys.stdin', io.StringIO(answers))
+    with pytest.MonkeyPatch.context() as patch:
         patch.setattr(config, 'unignored_inside_a_working_copy', _private)
-        status = command.run(
-            [str(scene.sim), *arguments, '--config', str(scene.config)]
+        return run_with(
+            rotation.scene, happenings, *arguments, answers=answers, seen=seen
         )
-    return Ran(status, shown.getvalue())
 
 
 def _private(_path: Path) -> bool:
@@ -292,7 +454,7 @@ def _hours(sessions: list[Session]) -> HoursText:
     text = ';'.join(
         f'{session.day:%Y%m%d}:0930-{session.day:%Y%m%d}:'
         f'{"1300" if session.closes.hour < 20 else "1600"}'
-        for session in {session.day: session for session in sessions}.values()
+        for session in sessions
     )
     return HoursText('US/Eastern', text, text)
 
@@ -301,50 +463,70 @@ def quote(world: World, number: int) -> None:
     """Give both sources their closes up to a session, wrong where the story says so."""
     at = HISTORY + number
     days = [session.day for session in world.days[: at + 1]]
-    trades = {SPY: world.spy[: at + 1], SGOV: world.sgov[: at + 1]}
+    true = {SPY: world.spy[: at + 1], SGOV: world.sgov[: at + 1]}
     wrong = world.on(number, 'prices')
-    seen = {key: list(prices) for key, prices in trades.items()}
-    if wrong and wrong[0] == 'low':
-        for back in range(1, min(wrong[3], at) + 1):
-            low = seen[SGOV][-back] * (1000 - wrong[2]) / 1000
-            seen[SGOV][-back] = low.quantize(CENT)
-    state = world.rotation.scene.ib
-    for contract_id, prices in seen.items():
-        state.bars[contract_id, Series.TRADES] = [
-            Bar(day, close, close, close, close)
-            for day, close in zip(days, prices, strict=True)
-        ]
-    adjusted = _adjusted(world, days)
-    if wrong and wrong[4]:
-        # As IB does it: the series ends at the last TRADES close, right or wrong.
-        scale = seen[SGOV][-1] / trades[SGOV][-1]
-        adjusted = [(close * scale).quantize(Decimal('0.000001')) for close in adjusted]
-    state.bars[SPY, Series.ADJUSTED_LAST] = state.bars[SPY, Series.TRADES]
-    state.bars[SGOV, Series.ADJUSTED_LAST] = [
-        Bar(day, close, close, close, close)
-        for day, close in zip(days, adjusted, strict=True)
-    ]
-    worth = state.summary.total_cash + sum(
-        shares * trades[key][-1]
-        for key, shares in state.positions.items()
-        if key in trades
+    mode, feed, low, lasts, anchored, spread = wrong or (
+        *('right', 'whole', 0, 0, False),
+        (0, 0),
     )
-    state.summary = dataclasses.replace(state.summary, net_liquidation=worth)
+    trades = {key: list(prices) for key, prices in true.items()}
+    if mode == 'low':
+        for back in range(1, min(lasts, at) + 1):
+            less = trades[SGOV][-back] * (1000 - low) / 1000
+            trades[SGOV][-back] = less.quantize(CENT)
+    adjusted = {SPY: trades[SPY], SGOV: _adjusted(world, days)}
+    if mode == 'low' and anchored:
+        # As IB does it: the series ends at the last TRADES close, right or wrong.
+        scale = trades[SGOV][-1] / true[SGOV][-1]
+        adjusted[SGOV] = [
+            (close * scale).quantize(Decimal('0.000001')) for close in adjusted[SGOV]
+        ]
+    theirs = {key: list(prices) for key, prices in true.items()}
+    if mode == 'spread':
+        world.counts['prices around the tolerance'] += 1
+        feed = 'whole'
+        adjusted[SGOV][-1] = _off(true[SGOV][-1], spread[0])
+        theirs[SGOV][-1] = _off(true[SGOV][-1], spread[1])
+    state = world.rotation.scene.ib
+    for kind, series in ((Series.TRADES, trades), (Series.ADJUSTED_LAST, adjusted)):
+        for contract_id, prices in series.items():
+            state.bars[contract_id, kind] = [
+                Bar(day, close, close, close, close)
+                for day, close in zip(days, prices, strict=True)
+            ]
+    state.summary = dataclasses.replace(
+        state.summary,
+        net_liquidation=state.summary.total_cash
+        + sum(shares * true[key][-1] for key, shares in state.positions.items()),
+    )
     world.rotation.scene.change_ib(state)
 
+    world.quotes = Quotes(
+        {key: prices[-1] for key, prices in trades.items()},
+        {key: prices[-1] for key, prices in adjusted.items()},
+        _answer(world, days, theirs, feed),
+    )
+
+
+def _answer(
+    world: World, days: list[date], theirs: dict[int, list[Decimal]], feed: str
+) -> dict[int, Decimal]:
+    """Write yfinance's answer, and return the closes it has for the last day."""
     answer: dict[str, Any] = {}
+    seen: dict[int, Decimal] = {}
     for symbol, contract_id in (('SPY', SPY), ('SGOV', SGOV)):
-        if contract_id == SGOV and wrong and wrong[1] == 'absent':
-            continue
+        lacking: list[date] = []
+        if contract_id == SGOV:
+            if feed == 'absent':
+                continue
+            lacking = {'gap': days[-6:-1], 'old': days[-1:]}.get(feed, [])
         closes = {
             str(day): str(close)
-            for day, close in zip(days, trades[contract_id], strict=True)
+            for day, close in zip(days, theirs[contract_id], strict=True)
+            if day not in lacking
         }
-        if contract_id == SGOV and wrong and wrong[1] == 'gap':
-            for day in days[-6:-1]:
-                del closes[str(day)]
-        if contract_id == SGOV and wrong and wrong[1] == 'old':
-            del closes[str(days[-1])]
+        if str(days[-1]) in closes:
+            seen[contract_id] = theirs[contract_id][-1]
         paid = [str(day) for day in days if day in world.ex_days and day != days[-1]]
         answer[symbol] = {
             'closes': closes,
@@ -352,6 +534,12 @@ def quote(world: World, number: int) -> None:
             'split_factors': {},
         }
     (world.rotation.scene.sim / YAHOO).write_text(json.dumps(answer))
+    return seen
+
+
+def _off(price: Decimal, by: int) -> Decimal:
+    """Return a price that is off by hundredths of a percent."""
+    return (price * (10_000 + by) / 10_000).quantize(Decimal('0.000001'))
 
 
 def _adjusted(world: World, days: list[date]) -> list[Decimal]:
@@ -365,6 +553,23 @@ def _adjusted(world: World, days: list[date]) -> list[Decimal]:
     return result[::-1]
 
 
+def buying_price(world: World, number: int, contract: int) -> Decimal:
+    """Return the least that a share to buy may be counted at that evening."""
+    quotes = world.quotes
+    assert quotes is not None
+    said = [quotes.trades[contract], quotes.adjusted[contract]]
+    if contract in quotes.theirs:
+        said.append(quotes.theirs[contract])
+    agree = max(said) - min(said) <= AGREE * min(said)
+    if agree and contract in quotes.theirs:
+        return quotes.trades[contract]
+    return max(*said, world.true_prices(number)[contract])
+
+
+def _is_other(order: Any) -> bool:
+    return order.order_ref.startswith('other')
+
+
 def open_market(world: World, number: int) -> None:
     """Fill what the program sent, and whatever of the others' orders ends today."""
     scene = world.rotation.scene
@@ -372,236 +577,418 @@ def open_market(world: World, number: int) -> None:
     share = world.on(number, 'fill')
     ends = world.on(number, 'foreign ends')
     gap = world.on(number, 'gap') or (0, 0)
-    before = world.true_prices(number - 1) if number else world.true_prices(0)
+    before = world.true_prices(max(number - 1, 0))
     prices = {
         SPY: (before[SPY] * (1000 + gap[0]) / 1000).quantize(CENT),
         SGOV: before[SGOV] + gap[1] * CENT,
     }
     waiting = [
-        order
-        for order in state.open_orders
-        if order.order_ref.startswith('other') and ends is None
+        order for order in state.open_orders if _is_other(order) and ends is None
     ]
     state.open_orders = [order for order in state.open_orders if order not in waiting]
     fills: dict[str, int] = {}
+    fees = 0
     for order in state.open_orders:
-        part = ends if order.order_ref.startswith('other') else share
-        part = 1 if part is None or part is True else part
-        fills[order.order_ref] = int(order.quantity * part)
-        if order.order_ref.startswith('other') and order.side is Side.SELL:
-            held = state.positions.get(order.contract_id, 0)
-            fills[order.order_ref] = min(fills[order.order_ref], held)
+        part = ends if _is_other(order) else share
+        filled = int(order.quantity * (1 if part is None or part is True else part))
+        if order.side is Side.SELL:
+            filled = min(filled, state.positions.get(order.contract_id, 0))
+        fills[order.order_ref] = filled
+        fees += bool(filled)
+        if not _is_other(order):
+            signed = filled if order.side is Side.BUY else -filled
+            held = world.explained.get(order.contract_id, 0)
+            world.explained[order.contract_id] = held + signed
+    others = any(_is_other(order) for order in state.open_orders)
+    solvent = state.summary.total_cash >= 0
     scene.change_ib(state)
     run_auction(scene.sim, at=world.session(number).opens, price=prices, fills=fills)
     state = scene.ib
     state.open_orders = waiting
+    cash = state.summary.total_cash - fees
+    state.summary = dataclasses.replace(state.summary, total_cash=cash)
     scene.change_ib(state)
-
-
-def unexplained(world: World) -> bool:
-    """Tell whether IB shows an order or a position that is not the program's."""
-    state = world.rotation.scene.ib
-    if any(order.order_ref.startswith('other') for order in state.open_orders):
-        return True
-    ledger = world.rotation.scene.ledger()
-    try:
-        orders = ledger.account_orders(ACCOUNT)
-        held = ledger_positions(
-            [record for record in orders if record.state is not None],
-            ledger.adjustments(ACCOUNT),
+    if cash >= 0 or not solvent or not fees:
+        return
+    world.counts['debits after a large gap'] += 1
+    if world.story.reserve and not others:
+        assert gap[0] > SMALL_GAP, (
+            f'4: {cash} in cash after a gap of {gap[0] / 10}% and {fees} in fees'
         )
-    except ValueError:
-        # An order is not final yet; the tick is held to the rest.
-        return False
-    finally:
-        ledger.close()
-    return held != {key: shares for key, shares in state.positions.items() if shares}
 
 
-def tick(world: World, number: int, at: datetime) -> None:
+def undisturbed(world: World) -> bool:
+    """Tell whether the account holds only what is explained, and no debit."""
+    state = world.rotation.scene.ib
+    contracts = state.positions.keys() | world.explained.keys()
+    return (
+        not any(_is_other(order) for order in state.open_orders)
+        and state.summary.total_cash >= 0
+        and all(
+            state.positions.get(key, 0) == world.explained.get(key, 0)
+            for key in contracts
+        )
+    )
+
+
+def during(world: World, number: int) -> dict[tuple[str, int], Any]:
+    """Return what others do while the day's first evening tick is under way."""
+    event = world.on(number, 'during')
+    if not event or not world.story.reserve:
+        return {}
+    what, point, contract, shares = event
+
+    def act() -> None:
+        state = world.rotation.scene.ib
+        held = state.positions.get(contract, 0)
+        change = max(shares, -held)
+        if not change:
+            return
+        world.acted = True
+        world.counts[
+            f'an {what} during a run' if what == 'order' else 'a trade during a run'
+        ] += 1
+        if what == 'order':
+            _place(world, contract, change)
+            return
+        state.positions[contract] = held + change
+        paid = change * world.true_prices(number)[contract]
+        state.summary = dataclasses.replace(
+            state.summary, total_cash=state.summary.total_cash - paid
+        )
+        world.rotation.scene.change_ib(state)
+
+    return {point: act}
+
+
+def tick(
+    world: World, number: int, at: datetime, happenings: dict[Any, Any] | None = None
+) -> None:
     """Run one tick and hold what it sent to the invariants."""
     scene = world.rotation.scene
     scene.set_clock(at)
-    foreign = unexplained(world)
+    calm = undisturbed(world)
     state = scene.ib
+    busy = any(not _is_other(order) for order in state.open_orders)
     held, cash = dict(state.positions), state.summary.total_cash
     before = len(sent_orders(scene.sim))
-    ran = scene.run('scheduled')
+    world.acted = False
+    seen: Counter[str] = Counter()
+    ran = _in_process(world.rotation, happenings or {}, 'scheduled', seen=seen)
     sent = sent_orders(scene.sim)[before:]
-    for line in ran.output.splitlines():
-        for word in ('needs the owner', 'configuration has changed', 'did not send'):
-            world.counts[word] += word in line
-    _check_notice(world, ran)
-    _note_decision(world, number)
+    note_ends(world, at, ran)
+    check_notices(world)
+    text = f'{world.session(number).day}: {ran.output}{sent}'
+    assert not sent or not busy, f'2: sent beside an order of its own; {text}'
+    if not world.story.reserve:
+        if at > world.session(number).closes:
+            check_old_rule(world, number, sent, text, at=at, seen=seen)
+        return
+    if not calm or world.acted:
+        world.counts['ticks beside activity of others'] += 1
+        assert not sent, f'2: sent beside outside activity; {text}'
+    _note_decision(world, number, ran)
     if not sent:
         return
-    text = f'{world.session(number).day}: {ran.output}{sent}'
-    assert not foreign, f'2: sent beside outside activity; {text}'
     sides = {order['side'] for order in sent}
     assert len(sides) == 1, f'5: sold and bought in one batch; {text}'
-    world.counts[f'batches that {sides.pop()}'] += 1
+    world.counts[f'batches that {min(sides)}'] += 1
+    week = world.week_of(at)
+    follows = week != world.session(number).day
+    if follows:
+        world.counts['follow-up batches'] += 1
+        assert week in world.decisions, f'3: no weekly check before it; {text}'
+        assert world.decisions[week] == world.text(), f'3: changed since; {text}'
+        assert week not in world.over, f'7: the rotation had ended; {text}'
+    if sides == {'sell'}:
+        check_sells(world, sent, held, cash, week, text, follows=follows)
+    else:
+        check_buys(world, number, sent, held, cash, week, text)
+
+
+def check_buys(
+    world: World,
+    number: int,
+    sent: list[dict[str, Any]],
+    held: dict[int, int],
+    cash: Decimal,
+    week: date,
+    text: str,
+) -> None:
+    """Hold buys to the signal, the weights, the capital and the cash."""
+    weights, cap = world.weights(week), world.setting('cap')
+    prices = {key: buying_price(world, number, key) for key in weights}
+    cost = Decimal(0)
     for order in sent:
-        if order['side'] == 'sell':
-            assert order['quantity'] <= held.get(order['contract'], 0), f'5: {text}'
-    _check_decision(world, number, text)
-    prices = world.true_prices(number)
-    cost = sum(
-        order['quantity'] * prices[order['contract']]
-        for order in sent
-        if order['side'] == 'buy'
-    )
-    if cost:
-        worth = sum(shares * prices[key] for key, shares in held.items())
-        cap = _cap(world)
-        assert worth + cost <= cap, (
-            f'1: {worth} held and {cost} bought of {cap}; {text}'
+        key, shares = order['contract'], order['quantity']
+        assert weights[key], f'8: bought against the signal; {text}'
+        most = cap * weights[key] // (prices[key] * BUFFER)
+        assert held.get(key, 0) + shares <= most, (
+            f'1: {held.get(key, 0)} and {shares} of {key}, {most} at most; {text}'
         )
-        dear = cost * Decimal('1.005')
-        assert dear <= cash, f'4: {dear} to pay with {cash}; {text}'
+        cost += shares * prices[key] * BUFFER
+    stays = sum(shares * prices[key] for key, shares in held.items() if shares)
+    share = cap * sum(weights.values())
+    assert stays + cost <= share, f'1: {stays} held, {cost} bought of {share}; {text}'
+    assert cost <= cash, f'4: {cost} to pay with {cash}; {text}'
 
 
-def _cap(world: World) -> Decimal:
-    """Return the cap the configuration holds now."""
-    text = world.rotation.scene.config.read_text(encoding='utf-8')
-    return Decimal(text.split('cap = "')[1].split('"')[0])
+def check_sells(
+    world: World,
+    sent: list[dict[str, Any]],
+    held: dict[int, int],
+    cash: Decimal,
+    week: date,
+    text: str,
+    *,
+    follows: bool,
+) -> None:
+    """Hold sells to what is held, and to the weight at the current price."""
+    quotes, net_value = world.quotes, world.rotation.scene.ib.summary.net_liquidation
+    assert quotes is not None
+    worth = {key: held.get(key, 0) * price for key, price in quotes.trades.items()}
+    net = min(net_value, cash + sum(worth.values()))
+    capital = min(world.setting('cap'), net)
+    weights = world.weights(week)
+    for order in sent:
+        key, shares = order['contract'], order['quantity']
+        left = held.get(key, 0) - shares
+        assert left >= 0, f'5: sold more than is held; {text}'
+        # A sell that was denied is unknown here; the next one then sets the mark.
+        mark = world.marks.setdefault((week, key), left)
+        if follows:
+            assert left == mark, f'9: {mark} should be left; {text}'
+        else:
+            aim = capital * weights[key] // (quotes.trades[key] * BUFFER)
+            assert left == aim, f'9: {aim} should be left; {text}'
+    if not follows:
+        band = world.setting('band') * capital
+        wrong = any(bool(held.get(key, 0)) != bool(weights[key]) for key in weights)
+        off = max(abs(worth[key] - weights[key] * capital) for key in weights)
+        assert wrong or off > band, f'9: sold within the band; {text}'
 
 
-def _decision(world: World) -> str:
-    """Return the configuration without its version and its cap."""
-    text = world.rotation.scene.config.read_text(encoding='utf-8')
-    return '\n'.join(
-        line for line in text.splitlines() if not line.startswith(('version', 'cap ='))
-    )
+def check_old_rule(
+    world: World,
+    number: int,
+    sent: list[dict[str, Any]],
+    text: str,
+    *,
+    at: datetime,
+    seen: Counter[str],
+) -> None:
+    """Hold the rule without a reserve to a second statement of what it did before.
+
+    It is stated for the state after the tick has settled, which sends at most
+    once an evaluation day: an order that was refused is not made up for.
+    """
+    day = world.session(number).day
+    if day in world.decisions:
+        assert not sent, f'old rule: sent twice for one day; {text}'
+        return
+    expected = _old_orders(world, at)
+    if expected is None:
+        assert not sent, f'old rule: nothing was to be sent; {text}'
+        return
+    world.decisions[day] = world.text()
+    if world.on(number, 'submit') == 'deny':
+        assert not sent, f'old rule: a denied order was sent; {text}'
+        return
+    found = [(order['side'], order['quantity']) for order in sent]
+    assert found == expected, f'old rule: {expected} expected; {text}'
+    if sent:
+        world.counts['batches of the old rule'] += 1
+        assert seen == BASELINE_READS, f'old rule: IB was read {dict(seen)}; {text}'
 
 
-def _note_decision(world: World, number: int) -> None:
+def _old_orders(world: World, at: datetime) -> list[tuple[str, int]] | None:
+    """Return what the old rule sends now, or None when it prepares nothing."""
+    state, day = world.rotation.scene.ib, at.date()
+    quotes, week = world.quotes, world.week_of(at)
+    explained = {key: shares for key, shares in world.explained.items() if shares}
+    found = {key: shares for key, shares in state.positions.items() if shares}
+    if week != day or found != explained or state.summary.total_cash < 0:
+        return None
+    assert quotes is not None
+    price, minimum = quotes.trades[SPY], world.setting('minimum_trade_value')
+    working = {
+        side: sum(
+            order.quantity
+            for order in state.open_orders
+            if _is_other(order) and (order.contract_id, order.side) == (SPY, side)
+        )
+        for side in Side
+    }
+    capital = min(world.setting('cap'), state.summary.net_liquidation)
+    aim = int(capital * world.weights(week)[SPY] // (price * BUFFER))
+    held = found.get(SPY, 0)
+    wanted = aim - (held + working[Side.BUY] - working[Side.SELL])
+    value = abs(wanted) * price
+    if wanted < 0:
+        fits = -wanted + working[Side.SELL] <= held
+        return [('sell', -wanted)] if fits and (not aim or value >= minimum) else []
+    paid = (wanted + working[Side.BUY]) * price * BUFFER
+    if wanted and value >= minimum and paid <= state.summary.total_cash:
+        return [('buy', wanted)]
+    return []
+
+
+def _note_decision(world: World, number: int, ran: Ran) -> None:
     """Remember what a weekly check was decided with, once it has a batch."""
     day = world.session(number).day
-    if weekly_evaluation_day(day) != day or day in world.decisions:
+    if day in world.decisions or world.week_of(world.session(number).closes) != day:
         return
+    if re.search(
+        r'^(sent: batch|nothing to do: batch|stopped: order) ', ran.output, re.M
+    ):
+        world.decisions[day] = world.text()
+
+
+def note_ends(world: World, at: datetime, ran: Ran) -> None:
+    """Remember a rotation that a command has seen under another configuration."""
+    week = world.week_of(at)
+    decided = world.decisions.get(week)
+    if ran.output and decided is not None and decided != world.text():
+        if week not in world.over:
+            world.counts['rotations ended by a change'] += 1
+        world.over.add(week)
+
+
+def check_notices(world: World) -> None:
+    """Three settled failures tell the owner once; nothing else says so."""
+    failed: Counter[date] = Counter()
     ledger = world.rotation.scene.ledger()
     try:
-        states = {str(batch.state) for batch in ledger.batches_on(ACCOUNT, day)}
+        for session in world.days[HISTORY:]:
+            for batch in ledger.batches_on(ACCOUNT, session.day):
+                buys = [
+                    order
+                    for order in ledger.orders(batch.batch_id)
+                    if order.order.side is Side.BUY
+                ]
+                if batch.state == 'closed' and any(
+                    order.filled_quantity < order.order.quantity for order in buys
+                ):
+                    failed[world.week_of(session.closes)] += 1
     finally:
         ledger.close()
-    if states & {'sent', 'closed', 'no_orders'}:
-        world.decisions[day] = _decision(world)
-
-
-def _check_decision(world: World, number: int, text: str) -> None:
-    """Hold a follow-up batch to the configuration of its weekly check."""
-    day = world.session(number).day
-    week = weekly_evaluation_day(day)
-    if week == day:
-        return
-    world.counts['follow-up batches'] += 1
-    assert week in world.decisions, f'3: a follow-up without a weekly check; {text}'
-    assert world.decisions[week] == _decision(world), (
-        f'3: decided with another configuration; {text}'
-    )
-
-
-def _check_notice(world: World, ran: Ran) -> None:
-    """Look for the word to the owner once a third failed buy is settled."""
-    ledger = world.rotation.scene.ledger()
-    try:
-        if ledger.blocks(ACCOUNT) or 'stopped:' in ran.output:
-            return
-        failed = _failed_buys(ledger, world)
-    finally:
-        ledger.close()
-    for batches in failed.values():
-        if len(batches) >= 3:
-            report = world.rotation.scene.report(batches[2])
-            assert '## Needs the owner' in report, f'6: {batches} told nobody'
-            world.counts['exhausted rotations'] += 1
-
-
-def _failed_buys(ledger: Ledger, world: World) -> dict[date, list[str]]:
-    """Return per week the closed batches whose buys did not fill in full."""
-    failed: dict[date, list[str]] = {}
-    for session in world.days[HISTORY:]:
-        for batch in ledger.batches_on(ACCOUNT, session.day):
-            if batch.state == 'closed' and any(
-                order.order.side is Side.BUY
-                and order.filled_quantity < order.order.quantity
-                for order in ledger.orders(batch.batch_id)
-            ):
-                week = weekly_evaluation_day(session.day)
-                failed.setdefault(week, []).append(batch.batch_id)
-    return failed
+    if not world.story.reserve:
+        failed.clear()
+    reports = world.rotation.scene.folder / 'state' / 'reports'
+    texts = [path.read_text(encoding='utf-8') for path in reports.glob('qt-*.md')]
+    for week in world.decisions.keys() | failed.keys():
+        line = f'The buys of the weekly batch qt-paper-{week:%Y%m%d}-'
+        told_owner = sum(text.count(line) for text in texts)
+        assert told_owner == (failed[week] >= 3), (
+            f'6: {failed[week]} failures of the week of {week}, told {told_owner} times'
+        )
+        if told_owner and week not in world.over:
+            world.counts['rotations whose buys failed three times'] += 1
+            world.over.add(week)
 
 
 def owner_explains(world: World, at: datetime) -> None:
     """Record with `adjust` what others traded, once it is over, as the owner would."""
     scene = world.rotation.scene
+    state = scene.ib
+    if undisturbed(world) or state.open_orders:
+        return
+    if state.summary.total_cash < 0:
+        state.summary = dataclasses.replace(state.summary, total_cash=Decimal(1000))
+        scene.change_ib(state)
+    scene.set_clock(at)
+    note_ends(world, at, scene.run('settle'))
+    check_notices(world)
     ledger = scene.ledger()
     try:
         numbers = [item.difference_id for item in ledger.open_differences(ACCOUNT)]
-        if not numbers or ledger.unfinished_orders(ACCOUNT):
-            return
-        held = ledger_positions(
-            ledger.account_orders(ACCOUNT), ledger.adjustments(ACCOUNT)
-        )
     finally:
         ledger.close()
-    state = scene.ib
+    if not numbers:
+        return
     changes = [
-        f'{key}={state.positions.get(key, 0) - held.get(key, 0):+d}'
+        f'{key}={state.positions.get(key, 0) - world.explained.get(key, 0):+d}'
         for key in (SPY, SGOV)
-        if state.positions.get(key, 0) != held.get(key, 0)
+        if state.positions.get(key, 0) != world.explained.get(key, 0)
     ]
-    scene.set_clock(at)
     ran = scene.run(
         'adjust',
-        *('--kind', 'a trade by hand', '--evidence', 'invented'),
+        *('--kind', 'what others did', '--evidence', 'invented'),
         *(part for change in changes for part in ('--change', change)),
         *(part for item in numbers for part in ('--closes', str(item))),
         answers='adjust\n',
     )
-    world.counts['adjustments'] += ran.status == 0
+    assert ran.status == 0, f'the owner could not explain it; {ran.output}'
+    world.explained = dict(state.positions)
+    world.counts['records of the owner'] += 1
+
+
+def change_things(world: World, number: int) -> tuple[int, bool] | None:
+    """Let others place an order and the owner edit the file; return which edit."""
+    placed = world.on(number, 'foreign')
+    if placed:
+        contract, side, shares = placed
+        _place(world, contract, shares if side == 'buy' else -shares)
+    changed: tuple[int, bool] | None = world.on(number, 'config')
+    if changed is not None:
+        old, new = CHANGES[changed[0]]
+        _configure(world, old, new)
+    cap = world.on(number, 'cap')
+    if cap:
+        world.rotation.configure(f'cap = "{world.setting("cap")}"', f'cap = "{cap}"')
+    return changed
 
 
 def live_through(world: World) -> None:
-    """Run a story from its first session to its last."""
-    rotation = world.rotation
-    for number in range(world.story.sessions):
+    """Run a story from its first session to its last, and settle once more later."""
+    rotation, story = world.rotation, world.story
+    for number in range(story.sessions):
         session = world.session(number)
+        away = world.on(number, 'away')
         open_market(world, number)
-        if number:
+        if number and not away and not world.on(number, 'late'):
             tick(world, number, session.opens + timedelta(minutes=11))
         if world.on(number, 'adjust'):
             owner_explains(world, session.opens + timedelta(hours=1))
-        placed = world.on(number, 'foreign')
-        if placed:
-            world.foreign += 1
-            _place(world, *placed)
-            world.counts['foreign orders'] += 1
-        changed = world.on(number, 'config')
-        if changed is not None:
-            _configure(world, *CHANGES[0 if changed is True else changed])
-        cap = world.on(number, 'cap')
-        if cap:
-            rotation.configure(f'cap = "{_cap(world)}"', f'cap = "{cap}"')
+        changed = change_things(world, number)
         quote(world, number)
         answer = world.on(number, 'submit')
         rotation.scene.control(**({'answer': answer} if answer else {}))
-        if not world.on(number, 'sleep'):
-            tick(world, number, session.closes + timedelta(minutes=12))
+        if not away:
+            tick(
+                world,
+                number,
+                session.closes + timedelta(minutes=12),
+                during(world, number),
+            )
             rotation.scene.control()
+            if changed is not None and changed[1]:
+                old, new = CHANGES[changed[0]]
+                _configure(world, old, new)
+                world.counts['changes taken back the same evening'] += 1
             tick(world, number, session.closes + timedelta(minutes=45))
         rotation.scene.control()
+    if story.later:
+        open_market(world, story.sessions)
+        last = world.session(story.sessions).day + timedelta(days=story.later)
+        for clock in ('10:00', '10:05'):
+            rotation.scene.set_clock(eastern(last, clock))
+            rotation.scene.run('settle')
+            check_notices(world)
 
 
-def _place(world: World, contract_id: int, side: str, shares: int) -> None:
+def _place(world: World, contract_id: int, shares: int) -> None:
     """List an order of somebody else, never one that would sell short."""
     held = world.rotation.scene.ib.positions.get(contract_id, 0)
-    if side == 'sell':
-        shares = min(shares, held)
+    if not world.story.reserve:
+        contract_id = SPY
+    shares = max(shares, -held)
     if shares:
-        world.rotation.place(
-            contract_id, Side(side), shares, name=f'other-{world.foreign}'
-        )
+        world.names += 1
+        side = Side.BUY if shares > 0 else Side.SELL
+        name = f'other-{world.names}'
+        world.rotation.place(contract_id, side, abs(shares), name=name)
+        world.counts['orders of others'] += 1
 
 
 def _configure(world: World, old: str, new: str) -> None:
@@ -626,7 +1013,7 @@ def told(story: Story) -> tuple[str, Counter[str]]:
 
 def smallest(story: Story, broken: str) -> tuple[Story, str]:
     """Leave out events, and sessions at the end, while the same rule still breaks."""
-    rule = broken[:2]
+    rule = broken.partition(':')[0]
     shorter = True
     while shorter:
         shorter = False
@@ -640,17 +1027,31 @@ def smallest(story: Story, broken: str) -> tuple[Story, str]:
             fewer.insert(0, dataclasses.replace(story, sessions=story.sessions - 1))
         for candidate in fewer:
             result, _ = told(candidate)
-            if result.startswith(rule):
+            if result.partition(':')[0] == rule:
                 story, broken, shorter = candidate, result, True
                 break
     return story, broken
+
+
+REQUIRED = (
+    'batches that buy',
+    'batches that sell',
+    'follow-up batches',
+    'ticks beside activity of others',
+    'a trade during a run',
+    'prices around the tolerance',
+    'rotations ended by a change',
+    'rotations whose buys failed three times',
+    'batches of the old rule',
+)
 
 
 @pytest.mark.parametrize('shard', range(SHARDS))
 def test_random_stories_keep_the_invariants(shard: int):
     """See the module's text for the invariants and for what the stories hold."""
     counts: Counter[str] = Counter()
-    for seed in range(FIRST_SEED + shard, FIRST_SEED + STORIES, SHARDS):
+    first, end = (STORIES * part // SHARDS for part in (shard, shard + 1))
+    for seed in range(FIRST_SEED + first, FIRST_SEED + end):
         broken, happened = told(written(seed))
         counts += happened
         if broken:
@@ -662,5 +1063,5 @@ def test_random_stories_keep_the_invariants(shard: int):
     if STORIES // SHARDS < ENOUGH:
         return
     # Stories in which nothing happens would keep any rule.
-    for kind in ('batches that buy', 'batches that sell', 'follow-up batches'):
-        assert counts[kind], f'no {kind} in this shard'
+    for kind in REQUIRED:
+        assert counts[kind], f'nothing of this in the shard: {kind}'

@@ -11,6 +11,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+from collections import Counter
 from datetime import UTC, date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -38,10 +39,22 @@ from tests.e2e_tests.scenario import (
 )
 from tests.e2e_tests.sim import CRASH_STATUS, YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
+from tests.e2e_tests.test_reserve import run_with
 
 FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
 BATCH = 'qt-paper-20261204-1'
 ORDER = f'{BATCH}-1'
+BASELINE_READS = {
+    'connect': 1,
+    'account_summary': 4,
+    'open_orders': 3,
+    'completed_orders': 1,
+    'executions': 1,
+    'positions': 3,
+    'daily_bars': 2,
+    'trading_hours': 1,
+}
+"""What a tick that sends reads from IB, at commit 51b51b8."""
 
 
 @pytest.fixture
@@ -784,3 +797,27 @@ def test_an_instrument_that_was_taken_out_is_still_waited_for(tmp_path: Path):
     assert ran.status == 1
     assert 'a data check failed' in ran.last_line
     assert sent_orders(scene.sim) == []
+
+
+def test_the_rule_without_a_reserve_reads_ib_no_more_often_than_it_did(scene: Scene):
+    """A read more is a read that can fail; the counts are those of 2026-12-22."""
+    seen: Counter[str] = Counter()
+
+    ran = run_with(scene, {}, seen=seen)
+
+    assert ran.last_line == f'sent: batch {BATCH}, 1 orders acknowledged'
+    assert seen == BASELINE_READS
+
+
+def test_settling_without_a_reserve_asks_nothing_of_the_calendar(scene: Scene):
+    """A lead no run could use never kept `settle` from working, and still does not."""
+    assert scene.run('scheduled').status == 0
+    text = scene.config.read_text(encoding='utf-8')
+    scene.config.write_text(
+        text.replace('cutoff_lead_seconds = 120', 'cutoff_lead_seconds = 86400'),
+        encoding='utf-8',
+    )
+    run_auction(scene.sim, at=eastern(MONDAY, '09:30'), price=OPEN)
+    scene.set_clock(eastern(MONDAY, '09:41'))
+
+    assert scene.run('settle').last_line == 'settled: nothing is left open'

@@ -223,6 +223,16 @@ def weekly_evaluation_day(day: date) -> date:
     )
 
 
+def next_weekly_evaluation_day(day: date) -> date:
+    """Return the first weekly evaluation day after a session's day."""
+    sessions = exchange_sessions(day, day + _LOOK_AHEAD + _LOOK_AHEAD)
+    return min(
+        session.day
+        for session, following in itertools.pairwise(sessions)
+        if session.day > day and _week(following.day) != _week(session.day)
+    )
+
+
 def sessions_near(now: datetime) -> list[Session]:
     """Return the exchange's sessions from three weeks before `now` to two weeks after.
 

@@ -543,8 +543,8 @@ def price_to_buy_at(
 ) -> Decimal:
     """Return the price that shares to buy are counted at.
 
-    It is the latest `TRADES` close while every price of that day agrees
-    with it. While one contradicts it, it is the highest of them, so that a
+    It is the latest `TRADES` close while the highest and the lowest price
+    of that day agree. Otherwise it is the highest of them, so that a
     price that is too low cannot buy too much. An instrument whose
     dividends are not used can carry a step nobody confirmed, which may be
     such a price however long ago it began. Unless yfinance has the day's
@@ -552,14 +552,15 @@ def price_to_buy_at(
     """
     trades = [row[0] for row in new.trades.select('close').rows()]
     last: Decimal = trades[-1]
-    others: list[Decimal] = [new.adjusted.select('close').rows()[-1][0]]
-    if outcome.yahoo_close is not None:
-        others.append(outcome.yahoo_close)
-    agree = all(_same(float(price), float(last), float(tolerance)) for price in others)
-    if agree and (dividends_used or outcome.yahoo_close is not None):
+    day = [last, new.adjusted.select('close').rows()[-1][0]]
+    theirs = outcome.yahoo_close
+    if theirs is not None and theirs.is_finite() and theirs > 0:
+        day.append(theirs)
+    with decimal.localcontext(EXACT):
+        agree = max(day) - min(day) <= tolerance * min(day)
+    if agree and (dividends_used or theirs is not None):
         return last
-    known = [last, *others] if dividends_used else [*trades, *others]
-    return max(price for price in known if price.is_finite())
+    return max(day) if dividends_used else max(*trades, *day)
 
 
 def _is_about_dividends(finding: Finding) -> bool:

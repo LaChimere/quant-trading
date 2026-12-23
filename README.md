@@ -108,10 +108,11 @@ band = "0.05"                 # the weekly check leaves smaller differences alon
 
 The ETF is first bought at the next weekly check. A batch then sells or buys, never both.
 When something is left to do, the next run after a session's close prepares it. The rule
-sends nothing while IB lists an order the program did not send. A change of any value but
-`version` and `capital.cap` ends what is unfinished until the next weekly check. Look for
-`needs the owner` in the log and in the reports: buys failed on three sessions, or a
-rotation was not continued. Without the table the rule holds SPY with the whole capital, or
+sends nothing while IB lists an order the program did not send, or shares the ledger cannot
+explain; the run's report says what to do. A change of any value but `version` and
+`capital.cap` ends what is unfinished until the next weekly check, also when it is taken
+back. Look for `needs the owner` in the log and in the reports: buys failed on three
+sessions, or a rotation was not continued. Without the table the rule holds SPY with the whole capital, or
 cash.
 
 To take the ETF out again, in this order:

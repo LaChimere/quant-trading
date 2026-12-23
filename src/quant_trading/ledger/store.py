@@ -930,6 +930,22 @@ class Ledger:
             for row in rows
         ]
 
+    def note_on_batch(self, batch_id: str, note: str, *, at: datetime) -> None:
+        """Add a note to a batch's events; its state stays as it is.
+
+        The time may be before the last event's when the clock went back; the
+        note is then stored with that event's time, so the order holds.
+        """
+        _moment('at', at)
+        note = _text('note', note)
+        with self._transaction():
+            batch = self.batch(batch_id)
+            last = self.batch_events(batch_id)[-1].at
+            self._db.execute(
+                'INSERT INTO batch_event VALUES (?, ?, ?, ?)',
+                (batch_id, _moment('at', max(at, last)), batch.state, note),
+            )
+
     def _set_batch_state(
         self, batch: BatchRecord, new: BatchState, at: str, note: str
     ) -> None:
