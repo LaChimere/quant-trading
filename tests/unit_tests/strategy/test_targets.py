@@ -8,8 +8,10 @@ import pytest
 
 from quant_trading.common.records import Target
 from quant_trading.strategy.targets import (
+    Room,
     Weight,
     follow_up_targets,
+    is_reached,
     needs_rebalance,
     net_targets,
     sizing_capital,
@@ -321,12 +323,97 @@ def test_holdings_are_rebalanced_beyond_the_band_or_when_the_wrong_ones_are_held
     )
 
 
-def test_a_follow_up_only_finishes_the_sell_and_buys_the_rest():
-    """Sold: the earlier target stands. Bought: today's, but never fewer than held."""
-    fresh = [Target('ma', SPY, 30, Decimal(100)), Target('ma', QQQ, 5, Decimal(100))]
+def priced(spy: int, qqq: int) -> list[Target]:
+    """Return the two targets at a price of 100."""
+    return [
+        Target('ma', SPY, spy, Decimal(100)),
+        Target('ma', QQQ, qqq, Decimal(100)),
+    ]
 
-    done = follow_up_targets(fresh, {SPY: 41, QQQ: 7}, {SPY: 41})
-    assert net_targets(done) == {SPY: 41, QQQ: 7}
 
-    partly = follow_up_targets(fresh, {SPY: 44, QQQ: 2}, {SPY: 41})
-    assert net_targets(partly) == {SPY: 41, QQQ: 5}
+def followed(
+    fresh: list[Target],
+    held: dict[int, int],
+    earlier: dict[int, int],
+    *,
+    partly: frozenset[int] = frozenset(),
+    invested: int = 9_900,
+) -> dict[int, int]:
+    """Return a follow-up's targets with a buffer of 0.5% and a minimum of 100."""
+    room = Room(Decimal(invested), RATE, Decimal(100))
+    return net_targets(
+        follow_up_targets(fresh, held, earlier, partly_bought=partly, room=room)
+    )
+
+
+def test_a_follow_up_sells_only_what_is_left_and_leaves_a_reached_target_alone():
+    """Fresh targets that moved with the price sell nothing and buy nothing back."""
+    earlier = {SPY: 41, QQQ: 7}
+    assert followed(priced(30, 5), {SPY: 44, QQQ: 7}, earlier) == earlier
+    assert followed(priced(30, 5), {SPY: 41, QQQ: 7}, earlier) == earlier
+    assert followed(priced(60, 9), {SPY: 41, QQQ: 7}, earlier) == earlier
+
+
+def test_a_follow_up_buys_up_to_the_fresh_target():
+    """Today's price sizes a buy that has not happened, more or fewer than before."""
+    assert followed(priced(0, 98), {QQQ: 9}, {SPY: 0, QQQ: 90}) == {SPY: 0, QQQ: 98}
+    assert followed(priced(0, 85), {QQQ: 9}, {SPY: 0, QQQ: 90}) == {SPY: 0, QQQ: 85}
+    assert followed(priced(0, 98), {QQQ: 9}, {SPY: 0}) == {SPY: 0, QQQ: 98}
+
+
+def test_a_follow_up_of_a_partial_buy_stops_at_the_earlier_target():
+    """The rest is what is bought; fewer when the price has risen."""
+    partly = frozenset({QQQ})
+    earlier = {SPY: 0, QQQ: 90}
+    assert followed(priced(0, 98), {QQQ: 60}, earlier, partly=partly)[QQQ] == 90
+    assert followed(priced(0, 85), {QQQ: 60}, earlier, partly=partly)[QQQ] == 85
+    assert followed(priced(0, 50), {QQQ: 60}, earlier, partly=partly)[QQQ] == 60
+
+
+@pytest.mark.parametrize(
+    ('invested', 'bought'),
+    [(9_905, 9), (9_900, 8), (9_605, 6), (9_102, 1), (9_100, 0), (8_000, 0)],
+)
+def test_a_follow_up_buys_only_what_the_other_holding_leaves(
+    invested: int, bought: int
+):
+    """90 shares at 100 are held; each share more needs 100.50 of what is left."""
+    held = {SPY: 90}
+    assert followed(priced(90, 9), held, {SPY: 90, QQQ: 9}, invested=invested) == {
+        SPY: 90,
+        QQQ: bought,
+    }
+
+
+def test_two_buys_share_what_is_left():
+    """The second gets what the first leaves."""
+    assert followed(priced(90, 9), {}, {SPY: 90, QQQ: 9}, invested=9_400) == {
+        SPY: 90,
+        QQQ: 3,
+    }
+
+
+@pytest.mark.parametrize(
+    ('held', 'reached'),
+    [
+        ({SPY: 0, QQQ: 90}, True),
+        ({QQQ: 90}, True),
+        ({QQQ: 89}, False),
+        ({QQQ: 91}, False),
+        ({SPY: 1, QQQ: 90}, False),
+        ({}, False),
+    ],
+)
+def test_targets_are_reached_when_nothing_worth_trading_is_left(
+    held: dict[int, int], *, reached: bool
+):
+    """One share is worth trading at a minimum of 100."""
+    targets = priced(0, 90)
+    assert is_reached(targets, held, minimum_trade_value=Decimal(100)) is reached
+
+
+def test_a_difference_below_the_minimum_counts_as_reached_except_a_last_share():
+    """It could not be traded, but what should be gone always can."""
+    minimum = Decimal(200)
+    assert is_reached(priced(0, 90), {QQQ: 89}, minimum_trade_value=minimum)
+    assert not is_reached(priced(0, 90), {SPY: 1, QQQ: 90}, minimum_trade_value=minimum)

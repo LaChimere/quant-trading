@@ -13,7 +13,7 @@ import decimal
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
-lazy from collections.abc import Iterable, Mapping
+lazy from collections.abc import Iterable, Mapping, Set
 
 from quant_trading.common.checks import (
     EXACT,
@@ -135,24 +135,77 @@ def needs_rebalance(
     return False
 
 
-def follow_up_targets(
-    fresh: Iterable[Target], held: Mapping[int, int], sold: Mapping[int, int]
-) -> list[Target]:
-    """Return the targets that finish what a batch of sells began.
+@dataclass(frozen=True, slots=True)
+class Room:
+    """What limits the buys of a follow-up batch."""
 
-    `fresh` are the weights' targets at today's prices and `sold` the
-    targets of the instruments that batch sold. Those keep their target, so
-    that only what did not fill is sold again. The others are bought up to
-    their fresh target and never sold: a price that moved overnight would
-    otherwise start another sell, and the buys would wait once more.
+    invested: Decimal
+    """The most that the holdings may be worth after the batch."""
+    cash_buffer_rate: Decimal
+    minimum_trade_value: Decimal
+
+
+def is_reached(
+    targets: Iterable[Target], held: Mapping[int, int], *, minimum_trade_value: Decimal
+) -> bool:
+    """Tell whether the holdings are a batch's targets, or too near them to trade.
+
+    A last share of what should be gone is never too near.
     """
-    return [
-        dataclasses.replace(
-            target,
-            quantity=sold[target.contract_id]
-            if target.contract_id in sold
-            else max(target.quantity, held.get(target.contract_id, 0)),
+    with decimal.localcontext(EXACT):
+        for target in targets:
+            off = abs(target.quantity - held.get(target.contract_id, 0))
+            exits = target.quantity == 0
+            if off and (exits or off * target.price >= minimum_trade_value):
+                return False
+    return True
+
+
+def follow_up_targets(
+    fresh: Iterable[Target],
+    held: Mapping[int, int],
+    earlier: Mapping[int, int],
+    *,
+    partly_bought: Set[int],
+    room: Room,
+) -> list[Target]:
+    """Return the targets that finish what an earlier batch began.
+
+    `fresh` are the weights' targets at today's prices, and `earlier` the
+    targets of that batch. An instrument held beyond its earlier target is
+    sold down to it, and one that has reached it is left alone: a price that
+    moved since starts no trade. One held below it is bought up to its fresh
+    target, or to its earlier one when part of it has been bought already.
+    An instrument the earlier batch had no target for is bought as well.
+
+    Buys only use what the other holdings leave of `room`, at today's prices
+    with the buffer. A buy too small to trade is left out.
+    """
+    fresh = list(fresh)
+    shares: dict[int, int] = {}
+    wanted: list[Target] = []
+    for target in fresh:
+        key, now = target.contract_id, held.get(target.contract_id, 0)
+        before = earlier.get(key)
+        shares[key] = now if before is None else min(now, before)
+        if before is None or now < before:
+            limit = target.quantity
+            if before is not None and key in partly_bought:
+                limit = min(limit, before)
+            wanted.append(dataclasses.replace(target, quantity=limit))
+    with decimal.localcontext(EXACT):
+        worth = sum(
+            (shares[item.contract_id] * item.price for item in fresh), Decimal(0)
         )
+        for target in wanted:
+            left = max(Decimal(0), room.invested - worth)
+            fits = int(left // (target.price * (_ONE + room.cash_buffer_rate)))
+            count = min(fits, target.quantity - shares[target.contract_id])
+            if count > 0 and count * target.price >= room.minimum_trade_value:
+                shares[target.contract_id] += count
+                worth += count * target.price
+    return [
+        dataclasses.replace(target, quantity=shares[target.contract_id])
         for target in fresh
     ]
 

@@ -95,7 +95,7 @@ def test_a_buy_can_be_blocked_when_the_net_value_was_taken_at_a_higher_price():
 
 
 def test_the_buy_after_a_switch_is_always_covered():
-    """The weights of one signal add up to the whole capital and still fit the cash.
+    """The weights of one signal add up to nearly the whole capital and fit the cash.
 
     Each round sells what the new signal does not want, at the prices it was
     sized at and with a commission, lets SPY move by up to 5%, and sizes the
@@ -147,8 +147,8 @@ def test_the_buy_after_a_switch_is_always_covered():
         }
         value = Decimal(rng.randint(15_000, 300_000))
         hold = rng.random() < 0.5
-        before = {SPY: '0', reserve: '0.99'} if hold else {SPY: '0.9', reserve: '0.1'}
-        after = {SPY: '0.9', reserve: '0.1'} if hold else {SPY: '0', reserve: '0.99'}
+        before = {SPY: '0', reserve: '0.99'} if hold else {SPY: '0.9', reserve: '0.09'}
+        after = {SPY: '0.9', reserve: '0.09'} if hold else {SPY: '0', reserve: '0.99'}
         held, _ = planned(before, {SPY: 0, reserve: 0}, value, prices)
         cash = value - sum(held[key] * prices[key] for key in held)
 
@@ -175,3 +175,38 @@ def test_the_buy_after_a_switch_is_always_covered():
         )
         assert second.blocked == (), (hold, value, prices)
         assert [order.order.side for order in second.orders] == [Side.BUY]
+
+
+def test_the_cash_left_out_pays_for_an_opening_gap_and_the_fees():
+    """90% and 9% bought from cash alone: SPY may open 1.5% higher, and fees fit.
+
+    With 10% of the reserve the same account would borrow (project lead,
+    2026-12-24). A larger gap still can (D16).
+    """
+    reserve = 2
+    rng = random.Random(20261224)  # noqa: S311 - a reproducible test, not cryptography
+
+    def left(share: str, cash: Decimal, prices: dict[int, Decimal]) -> Decimal:
+        weights = [
+            Weight('ma', SPY, Decimal('0.9')),
+            Weight('ma', reserve, Decimal(share)),
+        ]
+        bought = target_shares(weights, prices, capital=cash, cash_buffer_rate=RATE)
+        paid = sum(
+            target.quantity
+            * target.price
+            * (Decimal('1.015') if target.contract_id == SPY else 1)
+            for target in bought
+        )
+        return cash - paid - 2
+
+    borrowed = 0
+    for _ in range(2000):
+        prices = {
+            SPY: Decimal(rng.randint(30000, 90000)) / 100,
+            reserve: Decimal(rng.randint(10020, 10070)) / 100,
+        }
+        cash = Decimal(rng.randint(15_000, 300_000))
+        assert left('0.09', cash, prices) >= 0, (cash, prices)
+        borrowed += left('0.10', cash, prices) < 0
+    assert borrowed

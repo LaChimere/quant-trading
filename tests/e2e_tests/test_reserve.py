@@ -1,6 +1,6 @@
 """The rule with a reserve instrument, tick by tick (design section 4.2).
 
-The rule holds 90% SPY and 10% SGOV, or 99% SGOV, and never sells and buys
+The rule holds 90% SPY and 9% SGOV, or 99% SGOV, and never sells and buys
 in one batch. The week: evaluation on Friday 2026-12-04, fill on Monday
 2026-12-07, and a follow-up batch evaluated on Monday that fills on Tuesday.
 The account is smaller than the capital cap, so its cash is what binds.
@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from quant_trading.broker.port import BrokerOrder
 from quant_trading.data.snapshots import Bar, Series
+from quant_trading.orders.planning import Side
 from quant_trading.run.schedule import exchange_sessions
 from tests.e2e_tests.scenario import (
     ACCOUNT,
@@ -22,6 +24,7 @@ from tests.e2e_tests.scenario import (
     HOURS,
     QQQ,
     SPY,
+    WINDOW,
     Ran,
     Scene,
     eastern,
@@ -48,7 +51,7 @@ RESERVE = f"""\
 [strategy.reserve]
 contract_id = {SGOV}
 hold_weight = "0.90"
-hold_reserve_weight = "0.10"
+hold_reserve_weight = "0.09"
 out_reserve_weight = "0.99"
 band = "0.05"
 
@@ -141,6 +144,34 @@ class Rotation:
         self.scene.change_ib(state)
         (self.scene.sim / YAHOO).write_text(json.dumps(answer))
 
+    def configure(self, old: str, new: str) -> None:
+        """Change the configuration file between two runs."""
+        path = self.scene.config
+        text = path.read_text(encoding='utf-8')
+        assert text.count(old) == 1, old
+        path.write_text(text.replace(old, new), encoding='utf-8')
+
+    def reprice(
+        self, contract_id: int, days: list[date], price: str, series: Series
+    ) -> None:
+        """Change what IB says one series closed at on some days."""
+        state, value = self.scene.ib, Decimal(price)
+        state.bars[contract_id, series] = [
+            Bar(bar.day, value, value, value, value) if bar.day in days else bar
+            for bar in state.bars[contract_id, series]
+        ]
+        self.scene.change_ib(state)
+
+    def answer(self, symbol: str, day: date, close: str | None) -> None:
+        """Change one close of yfinance's answer, or take it out."""
+        path = self.scene.sim / YAHOO
+        answer = json.loads(path.read_text())
+        if close is None:
+            del answer[symbol]['closes'][str(day)]
+        else:
+            answer[symbol]['closes'][str(day)] = close
+        path.write_text(json.dumps(answer))
+
     def tick(self, day: date, clock: str) -> Ran:
         """Run one tick at a time of a day."""
         self.scene.set_clock(eastern(day, clock))
@@ -193,14 +224,14 @@ def rotation(tmp_path: Path) -> Rotation:
 
 
 def test_from_cash_both_are_bought_in_one_batch(rotation: Rotation):
-    """Nothing is to be sold, so nothing waits; the weights add up to the whole capital."""
+    """Nothing is to be sold, so nothing waits; the dividends still owed are not spent."""
     rotation.own(spy=0, sgov=0, cash='19000')
     rotation.market(FRIDAY, above=True, accrued='60')
 
     ran = rotation.tick(FRIDAY, '16:12')
 
     assert ran.status == 0, ran.output
-    assert rotation.sent() == [(FIRST, 'buy', SPY, 39), (FIRST, 'buy', SGOV, 18)]
+    assert rotation.sent() == [(FIRST, 'buy', SPY, 39), (FIRST, 'buy', SGOV, 17)]
     rotation.fill(MONDAY)
     rotation.market(MONDAY, above=True)
     idle = rotation.tick(MONDAY, '16:12')
@@ -224,7 +255,10 @@ def test_from_holding_to_out_sells_first_and_buys_the_next_day(rotation: Rotatio
     ran = rotation.tick(MONDAY, '16:12')
     assert ran.status == 0, ran.output
     assert rotation.sent()[1:] == [(SECOND, 'buy', SGOV, 170)]
-    assert f'Follows batch {FIRST}, which sold first' in rotation.scene.report(SECOND)
+    assert (
+        f'Finishes batch {FIRST}, with the signal of batch {FIRST}'
+        in rotation.scene.report(SECOND)
+    )
 
     rotation.fill(TUESDAY)
     rotation.market(TUESDAY, above=False)
@@ -239,7 +273,7 @@ def test_from_out_to_holding_buys_with_what_the_sell_brought(rotation: Rotation)
     rotation.market(FRIDAY, above=True)
 
     assert rotation.tick(FRIDAY, '16:12').status == 0
-    assert rotation.sent() == [(FIRST, 'sell', SGOV, 169)]
+    assert rotation.sent() == [(FIRST, 'sell', SGOV, 171)]
 
     rotation.fill(MONDAY)
     dearer = PRICES | {SPY: Decimal('440.00')}
@@ -249,7 +283,7 @@ def test_from_out_to_holding_buys_with_what_the_sell_brought(rotation: Rotation)
     assert rotation.sent()[1:] == [(SECOND, 'buy', SPY, 38)]
 
     rotation.fill(TUESDAY, prices=dearer)
-    assert rotation.held() == {SPY: 38, SGOV: 18}
+    assert rotation.held() == {SPY: 38, SGOV: 16}
     rotation.scene.check_rules()
 
 
@@ -317,20 +351,358 @@ def test_weights_within_the_band_are_left_alone(rotation: Rotation):
 
 
 def test_weights_beyond_the_band_are_brought_back_in_two_batches(rotation: Rotation):
-    """SPY at 95.5% is sold down to 90%, and a price move does not sell it again."""
+    """SPY at 95.5% is sold down to 90%, and SGOV is bought up to 9%."""
     rotation.own(spy=44, sgov=5, cash='389')
     rotation.market(FRIDAY, above=True)
     assert rotation.tick(FRIDAY, '16:12').status == 0
     assert rotation.sent() == [(FIRST, 'sell', SPY, 3)]
     rotation.fill(MONDAY)
 
+    rotation.market(MONDAY, above=True)
+    assert rotation.tick(MONDAY, '16:12').status == 0
+    assert rotation.sent()[1:] == [(SECOND, 'buy', SGOV, 12)]
+    rotation.fill(TUESDAY)
+    assert rotation.held() == {SPY: 41, SGOV: 17}
+    rotation.scene.check_rules()
+
+
+# The capital still holds when the follow-up buys.
+
+
+def test_a_price_move_before_the_follow_up_does_not_exceed_the_capital(
+    rotation: Rotation,
+):
+    """SPY alone is worth 19,270 of 20,000 by then, so SGOV gets nothing."""
+    rotation.own(spy=44, sgov=5, cash='389')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
     dearer = PRICES | {SPY: Decimal('470.00')}
     rotation.market(MONDAY, above=True, prices=dearer)
+
+    ran = rotation.tick(MONDAY, '16:12')
+
+    assert ran.last_line.startswith(f'nothing to do: batch {SECOND}'), ran.output
+    assert len(rotation.sent()) == 1
+    rotation.market(TUESDAY, above=True, prices=dearer)
+    assert 'no batch is prepared' in rotation.tick(TUESDAY, '16:12').last_line
+
+
+def test_a_cap_lowered_before_the_follow_up_binds_its_buys(rotation: Rotation):
+    """1,600 of SGOV stays, so 3,350 of the 4,950 to invest is left for SPY."""
+    rotation.own(spy=0, sgov=187, cash='200')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.configure('cap = "20000"', 'cap = "5000"')
+    rotation.market(MONDAY, above=True)
+
     assert rotation.tick(MONDAY, '16:12').status == 0
-    assert rotation.sent()[1:] == [(SECOND, 'buy', SGOV, 14)]
-    rotation.fill(TUESDAY)
-    assert rotation.held() == {SPY: 41, SGOV: 19}
-    rotation.scene.check_rules()
+
+    assert rotation.sent()[1:] == [(SECOND, 'buy', SPY, 7)]
+
+
+def test_a_partial_sell_of_the_old_rule_is_not_followed_up(rotation: Rotation):
+    """It kept the whole capital in SPY; the next weekly check makes room for SGOV."""
+    rotation.configure(RESERVE, '[capital]')
+    rotation.own(spy=47, sgov=0, cash='50000')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    assert rotation.sent() == [(FIRST, 'sell', SPY, 1)]
+    rotation.fill(MONDAY)
+    rotation.configure('[capital]', RESERVE)
+    rotation.market(MONDAY, above=True)
+
+    assert 'no batch is prepared' in rotation.tick(MONDAY, '16:12').last_line
+
+    rotation.market(NEXT_FRIDAY, above=True)
+    for kind in (Series.TRADES, Series.ADJUSTED_LAST):
+        rotation.reprice(SPY, [NEXT_FRIDAY], '431', kind)
+    rotation.answer('SPY', NEXT_FRIDAY, '431')
+    assert rotation.tick(NEXT_FRIDAY, '16:12').status == 0
+    assert rotation.sent()[1:] == [('qt-paper-20261211-1', 'sell', SPY, 5)]
+
+
+# The follow-up keeps the decision of the weekly check.
+
+
+def test_a_revised_weekly_close_does_not_change_the_rotation(rotation: Rotation):
+    """Friday's close is corrected to the other side of its average after the sell."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    for kind in (Series.TRADES, Series.ADJUSTED_LAST):
+        rotation.reprice(SPY, [FRIDAY], '432', kind)
+    rotation.answer('SPY', FRIDAY, '432')
+
+    assert rotation.tick(MONDAY, '16:12').status == 0
+
+    assert rotation.sent()[1:] == [(SECOND, 'buy', SGOV, 170)]
+    assert f'Close of {FRIDAY}: 430.000000' in rotation.scene.report(SECOND)
+
+
+@pytest.mark.parametrize('conflict', ['snapshot', 'window'])
+def test_a_weekly_decision_that_cannot_be_read_back_stops_the_follow_up(
+    rotation: Rotation, conflict: str
+):
+    """The snapshot is gone, or another window says something else than the batch did."""
+    rotation.own(spy=0, sgov=187, cash='200')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    if conflict == 'snapshot':
+        for path in (rotation.scene.folder / 'state' / 'snapshots').iterdir():
+            path.unlink()
+    else:
+        rotation.configure(f'window = {WINDOW}', 'window = 1')
+    rotation.market(MONDAY, above=True)
+
+    ran = rotation.tick(MONDAY, '16:12')
+
+    assert ran.status == 1
+    assert FIRST in ran.last_line
+    assert len(rotation.sent()) == 1
+
+
+def test_a_new_weekly_check_replaces_an_unfinished_rotation(rotation: Rotation):
+    """Half of SPY was sold when the days after were missed; now the signal is hold."""
+    rotation.own(spy=40, sgov=17, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY, fills={f'{FIRST}-1': 15})
+    rotation.market(NEXT_FRIDAY, above=False, prices=PRICES | {SPY: Decimal(450)})
+    for day in (MONDAY, TUESDAY, WEDNESDAY, THURSDAY):
+        rotation.answer('SPY', day, '440')
+    for kind in (Series.TRADES, Series.ADJUSTED_LAST):
+        rotation.reprice(SPY, [MONDAY, TUESDAY, WEDNESDAY, THURSDAY], '440', kind)
+
+    ran = rotation.tick(NEXT_FRIDAY, '16:12')
+
+    assert ran.status == 0, ran.output
+    batch = 'qt-paper-20261211-1'
+    assert rotation.sent()[1:] == [(batch, 'buy', SPY, 13)]
+
+
+# Orders and trades from outside the rotation.
+
+
+def test_an_order_of_another_origin_holds_the_follow_up_back(rotation: Rotation):
+    """A separate sell of the rest is working; SGOV must not be bought to offset it."""
+    rotation.own(spy=0, sgov=197, cash='50000')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    assert rotation.sent() == [(FIRST, 'sell', SGOV, 180)]
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=True)
+    state = rotation.scene.ib
+    state.open_orders.append(
+        BrokerOrder(
+            'other', 1234, 77, 5, SGOV, Side.SELL, 17, 'LMT', 'DAY', 'Submitted', 0
+        )
+    )
+    rotation.scene.change_ib(state)
+
+    ran = rotation.tick(MONDAY, '16:12')
+
+    assert ran.status == 1
+    assert 'did not send' in ran.last_line
+    assert len(rotation.sent()) == 1
+
+    run_auction(
+        rotation.scene.sim,
+        at=eastern(TUESDAY, '09:30'),
+        price=PRICES,
+        fills={'other': 0},
+    )
+    rotation.market(TUESDAY, above=True)
+    assert rotation.tick(TUESDAY, '16:12').status == 0
+    assert rotation.sent()[1:] == [(THIRD, 'buy', SPY, 41)]
+
+
+def test_a_trade_recorded_by_the_owner_ends_the_follow_up(rotation: Rotation):
+    """The rest of SGOV was sold by hand; it is not bought back."""
+    rotation.own(spy=0, sgov=187, cash='200')
+    rotation.market(FRIDAY, above=True)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=True)
+    rotation.scene.set_clock(eastern(MONDAY, '16:00'))
+    state = rotation.scene.ib
+    state.positions[SGOV] = 0
+    state.summary = dataclasses.replace(
+        state.summary, total_cash=state.summary.total_cash + 1600
+    )
+    rotation.scene.change_ib(state)
+    adjusted = rotation.scene.run(
+        'adjust',
+        *('--kind', 'sold by hand', '--evidence', 'invented'),
+        *('--change', f'{SGOV}=-16'),
+        answers='adjust\n',
+    )
+    assert adjusted.status == 0, adjusted.output
+
+    assert 'no batch is prepared' in rotation.tick(MONDAY, '16:12').last_line
+    assert len(rotation.sent()) == 1
+
+
+# Buys that did not fill.
+
+
+@pytest.mark.parametrize('how', ['denied', 'expired'])
+def test_a_buy_that_did_not_happen_is_prepared_again_the_next_day(
+    rotation: Rotation, how: str
+):
+    """Nothing was bought and IB or the node said so, so nothing can be bought twice."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    rotation.scene.control(**({'answer': 'deny'} if how == 'denied' else {}))
+    rotation.tick(MONDAY, '16:12')
+    rotation.scene.control()
+    rotation.fill(TUESDAY, fills={f'{SECOND}-1': 0})
+    rotation.market(TUESDAY, above=False)
+
+    assert rotation.tick(TUESDAY, '16:12').status == 0
+
+    assert rotation.sent()[-1] == (THIRD, 'buy', SGOV, 170)
+
+
+def test_a_buy_that_filled_in_part_is_continued_with_the_rest(rotation: Rotation):
+    """100 of 170 arrived; the other 70 follow, not what a new price would give."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    assert rotation.tick(MONDAY, '16:12').status == 0
+    rotation.fill(TUESDAY, fills={f'{SECOND}-1': 100})
+    cheaper = PRICES | {SGOV: Decimal('99.00')}
+    rotation.market(TUESDAY, above=False, prices=cheaper)
+
+    assert rotation.tick(TUESDAY, '16:12').status == 0
+
+    assert rotation.sent()[2:] == [(THIRD, 'buy', SGOV, 70)]
+
+
+def test_buys_that_fail_on_three_sessions_are_left_to_the_owner(rotation: Rotation):
+    """Tuesday, Wednesday and Thursday buy nothing; Thursday's run asks for help."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    for day, following in (
+        (MONDAY, TUESDAY),
+        (TUESDAY, WEDNESDAY),
+        (WEDNESDAY, THURSDAY),
+    ):
+        rotation.market(day, above=False)
+        assert rotation.tick(day, '16:12').status == 0
+        rotation.fill(following, fills={f'qt-paper-{day:%Y%m%d}-1-1': 0})
+    assert len(rotation.sent()) == 4
+    rotation.market(THURSDAY, above=False)
+
+    for clock in ('16:12', '16:42'):
+        ran = rotation.tick(THURSDAY, clock)
+        assert ran.status == 1
+        assert 'needs the owner' in ran.last_line
+
+    assert len(rotation.sent()) == 4
+    report = rotation.scene.report('qt-paper-20261209-1')
+    assert report.count('## Needs the owner') == 1
+
+    rotation.market(NEXT_FRIDAY, above=False)
+    assert rotation.tick(NEXT_FRIDAY, '16:12').status == 0
+    assert rotation.sent()[4:] == [('qt-paper-20261211-1', 'buy', SGOV, 170)]
+
+
+def test_a_buy_whose_fate_is_unknown_is_never_sent_again(rotation: Rotation):
+    """No answer and nothing at IB: the account stays blocked for the owner."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(MONDAY, above=False)
+    rotation.scene.control(answer='no_answer_lost')
+    assert rotation.tick(MONDAY, '16:12').status == 1
+    rotation.scene.control()
+    rotation.market(TUESDAY, above=False)
+
+    ran = rotation.tick(TUESDAY, '16:12')
+
+    assert ran.status == 1
+    assert 'stopped' in ran.last_line
+    assert rotation.states(TUESDAY) == []
+    assert len(rotation.sent()) == 1
+
+
+# A price of the reserve that nobody confirms.
+
+
+@pytest.mark.parametrize('answered', [True, False])
+def test_a_reserve_price_that_fell_unconfirmed_buys_no_more_shares(
+    rotation: Rotation, *, answered: bool
+):
+    """TRADES shows 97 for two days; yfinance has 100 for the second, or no answer."""
+    rotation.own(spy=40, sgov=18, cash='100')
+    rotation.market(FRIDAY, above=False)
+    assert rotation.tick(FRIDAY, '16:12').status == 0
+    rotation.fill(MONDAY)
+    rotation.market(TUESDAY, above=False, yahoo=(SPY, SGOV) if answered else (SPY,))
+    rotation.reprice(SGOV, [MONDAY, TUESDAY], '97', Series.TRADES)
+    if answered:
+        rotation.answer('SGOV', MONDAY, None)
+
+    ran = rotation.tick(TUESDAY, '16:12')
+
+    if answered:
+        assert ran.status == 1
+        assert 'a data check failed' in ran.last_line
+        assert len(rotation.sent()) == 1
+        return
+    assert ran.status == 0, ran.output
+    ((_, side, contract, shares),) = rotation.sent()[1:]
+    assert (side, contract) == ('buy', SGOV)
+    assert shares <= 170
+
+
+# Taking the reserve out again.
+
+
+def test_the_reserve_is_taken_out_once_nothing_of_it_is_held(rotation: Rotation):
+    """Sold by a manual batch and settled; then both entries go, and SPY's rule is back."""
+    rotation.own(spy=40, sgov=18, cash='2000')
+    rotation.market(FRIDAY, above=False)
+    rotation.scene.set_clock(eastern(FRIDAY, '16:12'))
+    sold = rotation.scene.approve(FIRST, 'run', '--manual-target', f'{SGOV}=0')
+    assert sold.status == 0, sold.output
+    rotation.fill(MONDAY)
+    assert rotation.held() == {SPY: 40}
+    rotation.configure(RESERVE, '[capital]')
+    rotation.configure(INSTRUMENT, '[strategy]')
+    # Its data is not asked for any more, so a missing answer cannot matter.
+    rotation.market(NEXT_FRIDAY, above=False, dividend=SGOV, yahoo=(SPY,))
+
+    ran = rotation.tick(NEXT_FRIDAY, '16:12')
+
+    assert ran.status == 0, ran.output
+    assert rotation.sent()[1:] == [('qt-paper-20261211-1', 'sell', SPY, 40)]
+
+
+def test_removing_only_the_table_lets_the_reserve_hold_spy_up(rotation: Rotation):
+    """Why the order matters: a listed instrument is checked in full, held or not."""
+    rotation.own(spy=40, sgov=0, cash='2000')
+    rotation.market(FRIDAY, above=False, dividend=SGOV)
+    rotation.configure(RESERVE, '[capital]')
+
+    assert 'a data check failed' in rotation.tick(FRIDAY, '16:12').output
+
+    rotation.configure(INSTRUMENT, '[strategy]')
+    assert rotation.tick(FRIDAY, '16:42').status == 0
+    assert rotation.sent() == [(FIRST, 'sell', SPY, 40)]
 
 
 @pytest.mark.parametrize('yahoo', [(SPY, SGOV), (SPY,)])
@@ -373,7 +745,7 @@ def test_a_late_dividend_of_spy_still_waits_for_its_confirmation(rotation: Rotat
 
     assert 'attempt 3 of 3' in ran.output
     assert ran.status == 0, ran.output
-    assert rotation.sent() == [(FIRST, 'sell', SGOV, 169)]
+    assert rotation.sent() == [(FIRST, 'sell', SGOV, 171)]
 
 
 def test_a_wrong_price_of_the_reserve_still_stops_the_run(rotation: Rotation):
@@ -436,8 +808,9 @@ def test_a_follow_up_that_failed_is_tried_on_the_next_day(rotation: Rotation):
     assert rotation.sent()[1:] == [(THIRD, 'buy', SGOV, 170)]
 
 
-def test_a_manual_batch_ends_the_follow_up(rotation: Rotation):
-    """Also when that batch sold: the rule waits for its next weekly check."""
+@pytest.mark.parametrize('filled', [8, 0])
+def test_a_manual_batch_ends_the_follow_up(rotation: Rotation, filled: int):
+    """Filled or not: the rule neither goes on nor repeats what the owner ordered."""
     rotation.own(spy=40, sgov=18, cash='100')
     rotation.market(FRIDAY, above=False)
     assert rotation.tick(FRIDAY, '16:12').status == 0
@@ -446,7 +819,7 @@ def test_a_manual_batch_ends_the_follow_up(rotation: Rotation):
     rotation.scene.set_clock(eastern(MONDAY, '16:12'))
     manual = rotation.scene.approve(SECOND, 'run', '--manual-target', f'{SGOV}=10')
     assert manual.status == 0, manual.output
-    rotation.fill(TUESDAY)
+    rotation.fill(TUESDAY, fills={f'{SECOND}-1': filled})
     rotation.market(TUESDAY, above=False)
 
     ran = rotation.tick(TUESDAY, '16:12')
@@ -459,7 +832,7 @@ def test_a_manual_batch_ends_the_follow_up(rotation: Rotation):
     ('above', 'first', 'second'),
     [
         (False, (FIRST, 'sell', SPY, 1), (SECOND, 'buy', SGOV, 197)),
-        (True, (FIRST, 'buy', SPY, 40), (FIRST, 'buy', SGOV, 19)),
+        (True, (FIRST, 'buy', SPY, 40), (FIRST, 'buy', SGOV, 17)),
     ],
 )
 def test_the_switch_from_the_present_paper_account(

@@ -225,7 +225,7 @@ RESERVE = """\
 [strategy.reserve]
 contract_id = 2
 hold_weight = "0.90"
-hold_reserve_weight = "0.10"
+hold_reserve_weight = "0.09"
 out_reserve_weight = "0.99"
 band = "0.05"
 
@@ -244,7 +244,7 @@ def test_the_reserve_is_read_and_may_be_left_out(tmp_path: Path):
     reserve = load_config(write(tmp_path, WITH_RESERVE)).strategy.reserve
 
     assert reserve == Reserve(
-        2, Decimal('0.90'), Decimal('0.10'), Decimal('0.99'), Decimal('0.05')
+        2, Decimal('0.90'), Decimal('0.09'), Decimal('0.99'), Decimal('0.05')
     )
 
 
@@ -254,7 +254,7 @@ def test_the_reserve_is_read_and_may_be_left_out(tmp_path: Path):
         ('band = "0.05"\n', '', 'strategy.reserve.band is missing'),
         ('band = "0.05"', 'band = "0"', 'band must be more than zero'),
         ('band = "0.05"', 'band = "1"', 'the band must be below 1'),
-        ('hold_weight = "0.90"', 'hold_weight = "0.91"', 'add up to 1 at most'),
+        ('hold_weight = "0.90"', 'hold_weight = "0.92"', 'add up to 1 at most'),
         ('= "0.99"', '= "1.01"', 'add up to 1 at most'),
         ('band = "0.05"', 'band = "0.05"\nx = 1', 'unknown keys: x'),
         ('reserve]\ncontract_id = 2', 'reserve]\ncontract_id = 3', 'not one of the'),

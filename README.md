@@ -94,19 +94,37 @@ that git could commit. The keys of the file are listed in design section 4.7, an
 `tests/e2e_tests/scenario.py` holds a complete file with invented values.
 
 To hold a Treasury bill ETF instead of idle cash, list it under `[[instruments]]` and
-add this table, with the ETF's IB contract id (design section 4.2):
+add this table (design section 4.2). Every value is required; the ones shown are those
+to use, with the ETF's IB contract id in place of the 0:
 
 ```toml
 [strategy.reserve]
 contract_id = 0               # the ETF's contract id, as IB gives it
 hold_weight = "0.90"          # strategy.contract_id while the signal says hold
-hold_reserve_weight = "0.10"  # the ETF while the signal says hold
+hold_reserve_weight = "0.09"  # the ETF while the signal says hold; 1% stays cash
 out_reserve_weight = "0.99"   # the ETF while the signal says to be out
 band = "0.05"                 # the weekly check leaves smaller differences alone
 ```
 
-A batch then sells or buys, never both. When it sold, the next run after a session's
-close prepares the buys. Without the table the rule holds SPY with the whole capital, or cash.
+A batch then sells or buys, never both. When something is left to do, the next run after
+a session's close prepares it. Buys that fail on three sessions stop the run with
+`needs the owner`, and the last batch's report says so. Without the table the rule holds
+SPY with the whole capital, or cash.
+
+To take the ETF out again, in this order:
+
+1. Stop the scheduled agent, if there is one (`launchctl bootout`, below).
+2. Run `settle`, then `status`: no unfinished order and no open difference. Check at IB
+   that no order in the ETF is working.
+3. After a close, with the table still in place, sell all of it:
+   `run --manual-target <the ETF's contract id>=0`. If its data checks fail, the account's
+   owner sells it at IB instead; record that with `adjust`.
+4. After the fill, run `settle` and `status` again, and check that IB shows no share of it.
+5. Remove both the table and the ETF's `[[instruments]]` entry in one edit, raise
+   `version`, and start the agent again.
+
+Do not remove only the table: the ETF would still be checked, now with its dividends, and
+could stop SPY's rebalance. Do not remove both while some is held: every run would stop.
 
 The kill switch has three commands with the same configuration file (design section
 4.4):

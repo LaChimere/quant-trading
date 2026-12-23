@@ -139,6 +139,9 @@ class CheckOutcome:
     yahoo_dividend: bool | None = None
     """Whether Yahoo reports a dividend on the evaluation day, or None for an unusable answer."""
 
+    close_confirmed: bool = False
+    """Yahoo has a close for the evaluation day; one that differs is a failure."""
+
     @property
     def verdict(self) -> Verdict:
         """Return the one thing the run does next."""
@@ -404,14 +407,10 @@ def _yahoo_usable(
     return yahoo
 
 
-def _against_yahoo(
-    found: _Findings,
-    new: Download,
-    steps: Sequence[DividendStep],
-    yahoo: Yahoo,
-    limit: float,
+def _closes_against_yahoo(
+    found: _Findings, new: Download, yahoo: Yahoo, limit: float
 ) -> None:
-    """Rule 5: yfinance's closes and dividend dates agree with the download."""
+    """Rule 5: yfinance's closes agree with the download on the days both have."""
     closes = dict(_closes(new.trades).rows())
     common = sorted(day for day in closes if day in yahoo.closes)
     shown = 0
@@ -431,6 +430,14 @@ def _against_yahoo(
         found.fail(
             Rule.YFINANCE, Series.TRADES, None, f'{shown - _SHOWN} more closes differ'
         )
+
+
+def _dividends_against_yahoo(
+    found: _Findings, new: Download, steps: Sequence[DividendStep], yahoo: Yahoo
+) -> None:
+    """Rule 5: yfinance's dividend dates agree with the download's steps."""
+    closes = dict(_closes(new.trades).rows())
+    common = sorted(day for day in closes if day in yahoo.closes)
     if not common:
         return
     # A step shows against the close before it. So the first common day
@@ -591,8 +598,13 @@ def check_download(
         ]
 
     usable = _yahoo_usable(found, evidence.yahoo, sorted(required))
+    # Without its dividends an instrument needs no complete answer, so what
+    # an incomplete one says of the closes still counts.
+    prices = usable if dividends_used else evidence.yahoo
+    if prices is not None:
+        _closes_against_yahoo(found, new, prices, float(limits.price_tolerance))
     if usable is not None:
-        _against_yahoo(found, new, steps, usable, float(limits.price_tolerance))
+        _dividends_against_yahoo(found, new, steps, usable)
     rescale = None
     if trades is not None and adjusted is not None:
         rescale = _split(found, trades, usable, evidence, tolerance)
@@ -616,6 +628,7 @@ def check_download(
         yahoo_dividend=evaluation_day in usable.dividend_days
         if usable is not None
         else None,
+        close_confirmed=prices is not None and evaluation_day in prices.closes,
         failures=tuple(found.failures),
         warnings=tuple(found.warnings),
         dividend_steps=tuple(steps),

@@ -20,13 +20,13 @@
 
     <rect x="30" y="240" width="430" height="86" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="245" y="262" font-weight="600">Follow-up, after that session's close</text>
-    <text x="245" y="280">only once every sell is final and the ledger agrees with IB</text>
-    <text x="245" y="298">same signal, today's prices and cash</text>
+    <text x="245" y="280">only once every order is final and the ledger agrees with IB</text>
+    <text x="245" y="298">the recorded signal, today's prices, cash and cap</text>
     <text x="245" y="316">a sell not filled in full: sell the rest, look again after the next close</text>
 
     <rect x="30" y="368" width="430" height="50" rx="6" fill="#eef4fb" stroke="#444"/>
     <text x="245" y="390" font-weight="600">Buy, filled at the next open</text>
-    <text x="245" y="408">nothing more until the next weekly check</text>
+    <text x="245" y="408">not filled in full: again after the next close, three times at most</text>
 
     <rect x="560" y="24" width="170" height="60" rx="6" fill="#fdf3e7" stroke="#444"/>
     <text x="645" y="50" font-weight="600">No order</text>

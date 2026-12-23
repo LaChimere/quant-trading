@@ -935,3 +935,38 @@ def test_an_implausible_step_stops_the_run_whether_or_not_dividends_are_used():
     outcome = without_dividends(new, market, previous=None, yahoo=None)
 
     assert outcome.verdict is Verdict.STOP
+
+
+@pytest.mark.parametrize('factor', ['1', '0.97'])
+def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: str):
+    """An answer lacks a day in between, so its dividends do not count; its prices do.
+
+    A `TRADES` close 3% too low otherwise looks like a dividend nobody confirmed.
+    """
+    market = Market()
+    previous = market.download(118)
+    new = market.download()
+    for n in (-2, -1):
+        new = replace_close(new, Series.TRADES, n, factor)
+    whole = market.yahoo()
+    partial = market.yahoo(
+        closes={day: c for day, c in whole.closes.items() if day != market.days[-2]}
+    )
+    limits = dataclasses.replace(LIMITS, largest_dividend_yield=Decimal('0.05'))
+
+    outcome = check_download(
+        Evidence(new, previous, partial, market.days, market.days[-1]),
+        limits,
+        dividends_used=False,
+    )
+
+    assert outcome.close_confirmed
+    assert outcome.verdict is (Verdict.PROCEED if factor == '1' else Verdict.STOP)
+
+    unanswered = check_download(
+        Evidence(new, previous, None, market.days, market.days[-1]),
+        limits,
+        dividends_used=False,
+    )
+    assert unanswered.verdict is Verdict.PROCEED
+    assert not unanswered.close_confirmed
