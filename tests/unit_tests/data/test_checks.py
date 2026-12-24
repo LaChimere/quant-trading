@@ -19,6 +19,7 @@ from quant_trading.data.checks import (
     Verdict,
     Yahoo,
     check_download,
+    price_to_buy_at,
 )
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.data.snapshots import frame as snapshot_frame
@@ -867,3 +868,184 @@ def test_a_jump_is_reported_under_a_callers_exact_context():
         failure.rule is Rule.JUMP and 'from 3.000000 to 4.000000' in failure.message
         for failure in outcome.failures
     )
+
+
+# An instrument whose dividends nothing uses.
+
+
+def without_dividends(
+    new: Download, market: Market, *, previous: Download | None, yahoo: Yahoo | None
+) -> CheckOutcome:
+    """Run the checks for an instrument that gives no signal."""
+    return check_download(
+        Evidence(new, previous, yahoo, market.days, market.days[-1]),
+        LIMITS,
+        dividends_used=False,
+    )
+
+
+@pytest.mark.parametrize('answered', [True, False])
+def test_a_dividend_yfinance_lacks_only_warns_when_dividends_are_not_used(
+    answered: bool,  # noqa: FBT001 - a parameter of the test
+):
+    """The same evidence stops an instrument that gives the signal, or asks the owner."""
+    market = Market()
+    market.dividends = {market.days[-1]: Decimal('0.004')}
+    new, previous = market.download(), market.download(119)
+    yahoo = market.yahoo(dividend_days=frozenset()) if answered else None
+
+    strict = check(new, market, previous=previous, yahoo=yahoo)
+    assert strict.verdict is (Verdict.STOP if answered else Verdict.ASK_OWNER)
+
+    outcome = without_dividends(new, market, previous=previous, yahoo=yahoo)
+    assert outcome.verdict is Verdict.PROCEED
+    assert any('dividend' in warning.message for warning in outcome.warnings)
+
+
+def test_a_dividend_ib_applies_late_only_warns_when_dividends_are_not_used():
+    """The step shows up on a day the last snapshot already had, without one."""
+    market = Market()
+    previous = market.download(118)
+    market.dividends = {market.days[115]: Decimal('0.004')}
+    new = market.download()
+
+    strict = check(new, market, previous=previous, yahoo=market.yahoo())
+    assert strict.verdict is Verdict.STOP
+
+    outcome = without_dividends(new, market, previous=previous, yahoo=market.yahoo())
+    assert outcome.verdict is Verdict.PROCEED
+
+
+@pytest.mark.parametrize('series', [Series.TRADES, Series.ADJUSTED_LAST])
+def test_a_wrong_close_stops_the_run_whether_or_not_dividends_are_used(series: Series):
+    """A close too high makes the ratio fall, or differs from yfinance's."""
+    market = Market()
+    factor = '1.01' if series is Series.TRADES else '0.99'
+    new = replace_close(market.download(), series, -1, factor)
+
+    outcome = without_dividends(new, market, previous=None, yahoo=market.yahoo())
+
+    assert outcome.verdict is Verdict.STOP
+
+
+def test_an_implausible_step_stops_the_run_whether_or_not_dividends_are_used():
+    """A TRADES close far too low looks like a large dividend."""
+    market = Market()
+    new = replace_close(market.download(), Series.TRADES, -1, '0.9')
+
+    outcome = without_dividends(new, market, previous=None, yahoo=None)
+
+    assert outcome.verdict is Verdict.STOP
+
+
+@pytest.mark.parametrize('factor', ['1', '0.97'])
+def test_an_incomplete_answer_still_confirms_or_refutes_the_last_close(factor: str):
+    """An answer lacks a day in between, so its dividends do not count; its prices do.
+
+    A `TRADES` close 3% too low otherwise looks like a dividend nobody confirmed.
+    """
+    market = Market()
+    previous = market.download(118)
+    new = market.download()
+    for n in (-2, -1):
+        new = replace_close(new, Series.TRADES, n, factor)
+    whole = market.yahoo()
+    partial = market.yahoo(
+        closes={day: c for day, c in whole.closes.items() if day != market.days[-2]}
+    )
+    limits = dataclasses.replace(LIMITS, largest_dividend_yield=Decimal('0.05'))
+
+    outcome = check_download(
+        Evidence(new, previous, partial, market.days, market.days[-1]),
+        limits,
+        dividends_used=False,
+    )
+
+    assert outcome.yahoo_close == whole.closes[market.days[-1]]
+    assert outcome.verdict is (Verdict.PROCEED if factor == '1' else Verdict.STOP)
+
+    unanswered = check_download(
+        Evidence(new, previous, None, market.days, market.days[-1]),
+        limits,
+        dividends_used=False,
+    )
+    assert unanswered.verdict is Verdict.PROCEED
+    assert unanswered.yahoo_close is None
+    price = price_to_buy_at(new, unanswered, Decimal('0.001'), dividends_used=False)
+    assert price == max(row[0] for row in new.trades.select('close').rows())
+    assert price >= market.raw(118)[-1]
+
+
+@pytest.mark.parametrize('dividends_used', [True, False])
+@pytest.mark.parametrize(
+    ('adjusted', 'theirs', 'expected'),
+    [
+        ('1', '1', '1'),
+        ('1.0005', '0.9996', '1'),
+        ('1.0009', '0.9991', '1.0009'),
+        ('1.02', '1', '1.02'),
+        ('1', '1.03', '1.03'),
+        ('0.98', '1', '1'),
+    ],
+)
+def test_a_contradicted_price_buys_at_the_highest(
+    adjusted: str, theirs: str, expected: str, *, dividends_used: bool
+):
+    """The highest and the lowest agree or not; if not, the highest is safe to buy at."""
+    market = Market()
+    new = replace_close(market.download(), Series.ADJUSTED_LAST, -1, adjusted)
+    last = market.raw(120)[-1]
+    outcome = dataclasses.replace(
+        check(market.download(), market), yahoo_close=last * Decimal(theirs)
+    )
+
+    price = price_to_buy_at(
+        new, outcome, Decimal('0.001'), dividends_used=dividends_used
+    )
+
+    # The series rises to its end but for a wobble of a few dollars.
+    highest = max(market.raw(120))
+    if expected != '1' and not dividends_used:
+        assert price == max(highest, last * Decimal(expected))
+    elif adjusted == '0.98' and not dividends_used:
+        assert price == highest
+    else:
+        assert price == last * Decimal(expected)
+
+
+@pytest.mark.parametrize('dividends_used', [True, False])
+def test_a_long_price_is_rounded_up_to_the_places_the_program_has(
+    *, dividends_used: bool
+):
+    """Rounded down it would be below what the source said, and buy too much."""
+    market = Market()
+    new = market.download()
+    theirs = Decimal('600.12345678901234')
+    outcome = dataclasses.replace(check(new, market), yahoo_close=theirs)
+
+    price = price_to_buy_at(
+        new, outcome, Decimal('0.001'), dividends_used=dividends_used
+    )
+
+    assert price == Decimal('600.123456789013')
+    assert price > theirs
+
+
+@pytest.mark.parametrize('theirs', ['0', '-1', 'NaN', 'Infinity'])
+def test_an_unusable_price_is_told_from_a_different_one(theirs: str):
+    """Both stop the run; one asks to look at the feed, the other at the price."""
+    market = Market()
+    closes = dict(market.yahoo().closes)
+    day = market.days[-1]
+
+    for bad, unusable in ((Decimal(theirs), True), (Decimal(1), False)):
+        outcome = without_dividends(
+            market.download(),
+            market,
+            previous=None,
+            yahoo=market.yahoo(closes=closes | {day: bad}),
+        )
+        assert outcome.verdict is Verdict.STOP
+        (message,) = messages(outcome)
+        assert ('no usable price' in message) is unusable
+        assert ('the tolerance is' in message) is not unusable

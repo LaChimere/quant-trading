@@ -317,6 +317,17 @@ def config(tmp_path: Path) -> Iterator[Path]:
     os.umask(before)
 
 
+def soon(config: Path) -> None:
+    """Let `kill` give up on a broker that never answers after seconds, not 40.
+
+    How long it waits by default has a test of its own.
+    """
+    text = config.read_text()
+    old = 'acknowledgment_timeout_seconds = 10'
+    assert text.count(old) == 1
+    config.write_text(text.replace(old, 'acknowledgment_timeout_seconds = 1'))
+
+
 def simulated(config: Config, command: str) -> Ports:
     """Hand over ports that fail as soon as they are used."""
     del command
@@ -544,6 +555,7 @@ def test_kill_acts_before_git_is_asked_and_only_warns_when_git_is_missing(
     path.parent.mkdir()
     Ledger.create(path).close()
     monkeypatch.setenv('PATH', str(config.parent / 'empty'))
+    soon(config)
     screen = Screen()
     screen.command = ('kill',)
 
@@ -595,6 +607,7 @@ def test_a_screen_that_is_gone_does_not_raise(config: Path):
     path = config.parent / 'state' / 'ledger.sqlite'
     path.parent.mkdir()
     Ledger.create(path).close()
+    soon(config)
     screen = Screen()
     screen.command = ('kill',)
     screen.stdout.close()

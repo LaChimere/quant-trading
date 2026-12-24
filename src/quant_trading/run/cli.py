@@ -15,17 +15,18 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, override
 lazy from collections.abc import Sequence
 lazy from datetime import datetime
 lazy from typing import TextIO
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import MAX_SHARES
-from quant_trading.ledger.store import Ledger
-from quant_trading.orders.states import OrderState
-from quant_trading.run import kill_cli, scheduled, status
+from quant_trading.ledger.store import Ledger, PaperJob
+from quant_trading.orders.states import BatchState, OrderState
+from quant_trading.run import kill_cli, paper, scheduled, status
 from quant_trading.run.adjust import Request, adjust
 from quant_trading.run.config import (
     ConfigError,
@@ -39,10 +40,16 @@ from quant_trading.run.lock import (
     RunLockLostError,
     lock_path,
 )
-from quant_trading.run.rebalance import Context, Ending, rebalance, settle_only
+from quant_trading.run.rebalance import (
+    BY_SCHEDULE,
+    Context,
+    Ending,
+    rebalance,
+    settle_only,
+)
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
-from quant_trading.run.schedule import sessions_near
+from quant_trading.run.schedule import Frequency, sessions_near
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
@@ -144,9 +151,87 @@ def _reason(text: str) -> str:
     return text
 
 
+class _Once(argparse.Action):
+    """Reject ambiguous single-event arguments before opening the ledger."""
+
+    @override
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f'{option_string} may be supplied only once')
+        setattr(namespace, self.dest, values)
+
+
+def _paper_arguments(command: argparse.ArgumentParser, name: str) -> None:
+    if name == paper.BACKFILL:
+        command.add_argument(
+            '--since', type=date.fromisoformat, required=True, help='launch session'
+        )
+        command.add_argument(
+            '--flex',
+            type=Path,
+            nargs='+',
+            help='local XML files or directories instead of the configured Activity query',
+        )
+    if name == paper.CAP:
+        command.add_argument(
+            '--effective', type=date.fromisoformat, required=True, action=_Once
+        )
+        command.add_argument(
+            '--replace', type=date.fromisoformat, action=_Once, metavar='OLD-DATE'
+        )
+        command.add_argument('--reason', type=_reason, action=_Once)
+    if name == paper.FORMAL:
+        command.add_argument('--reason', type=_reason, required=True, action=_Once)
+    if name == paper.CONFIRM:
+        command.add_argument(
+            '--day', type=date.fromisoformat, required=True, action=_Once
+        )
+        command.add_argument('--reason', type=_reason, required=True, action=_Once)
+        command.add_argument(
+            '--replace', type=_difference, action=_Once, metavar='CONFIRMATION-ID'
+        )
+        kind = command.add_mutually_exclusive_group(required=True)
+        kind.add_argument('--adjustment', type=_difference, action=_Once)
+        kind.add_argument('--statement', type=Path, action=_Once)
+        kind.add_argument('--refund', type=_difference, action=_Once, metavar='NUMBER')
+        command.add_argument('--withholding', action=_Once, metavar='YYYY-MM-DD/NUMBER')
+        command.add_argument(
+            '--cash-change',
+            action=_Once,
+            help='signed USD impact of an adjustment (default 0)',
+        )
+    if name == paper.READINESS:
+        command.add_argument(
+            '--treasury', help='configured symbol of the short Treasury ETF'
+        )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m quant_trading')
     commands = parser.add_subparsers(dest='command', required=True)
+    for name, description in (
+        (paper.BACKFILL, 'import Activity Flex reports from the service or local XML'),
+        (paper.CONFIRM, 'confirm one paper position adjustment or revised statement'),
+        (paper.CAP, 'date a change of the configured paper capital limit'),
+        (
+            paper.FORMAL,
+            'register this configuration as the formal one the four weeks count for',
+        ),
+        (paper.REPLAY, 'compare actual and model NAV since paper launch'),
+        (
+            paper.READINESS,
+            'show evidence for the five paper checks before live trading',
+        ),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument('--config', type=Path, required=True)
+        _paper_arguments(command, name)
     for name, summary in (
         (RUN, 'settle what earlier runs left, then prepare and send a rebalance'),
         (SETTLE, 'only settle what earlier runs left'),
@@ -224,6 +309,12 @@ def _resolve_arguments(command: argparse.ArgumentParser) -> None:
 
 def _adjust_arguments(command: argparse.ArgumentParser) -> None:
     """Add what the owner says happened: its kind, evidence, changes and differences."""
+    command.add_argument(
+        '--day',
+        type=date.fromisoformat,
+        action=_Once,
+        help='event session in Eastern time',
+    )
     command.add_argument(
         '--kind',
         required=True,
@@ -341,7 +432,10 @@ def _under_lock(
     *,
     attempt: scheduled.Attempts | None = None,
 ) -> Ending:
-    """Open the ledger and run the command; the caller holds the run lock."""
+    """Open the ledger and run the command; the caller holds the run lock.
+
+    Data seen to be late stays on the ending, whatever failed after it.
+    """
     try:
         ledger = _open_ledger(config.paths.ledger)
     except (ValueError, OSError, sqlite3.Error) as error:
@@ -350,6 +444,15 @@ def _under_lock(
         return Ending(1, f'stopped: the ledger cannot be opened: {kind}')
     try:
         context = Context(config, ports, ledger, lock, console, attempt)
+        ending = _run_command(context, arguments)
+        return replace(ending, late_data=context.observed.late_data)
+    finally:
+        ledger.close()
+
+
+def _run_command(context: Context, arguments: argparse.Namespace) -> Ending:
+    """Run one command that needs the ledger and turn a failure into its ending."""
+    try:
         if arguments.command == SETTLE:
             return settle_only(context)
         if arguments.command == RESOLVE:
@@ -370,6 +473,7 @@ def _under_lock(
                     arguments.evidence,
                     tuple(arguments.change),
                     tuple(arguments.closes),
+                    arguments.day,
                 ),
             )
         return rebalance(context, _manual(arguments.manual_target))
@@ -377,8 +481,6 @@ def _under_lock(
         return Ending(USAGE, f'usage: {error}')
     except _FAILURES as error:
         return Ending(1, f'stopped: {_failure(error)}')
-    finally:
-        ledger.close()
 
 
 def _command(
@@ -388,6 +490,8 @@ def _command(
     console: StreamConsole,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
+    if arguments.command in paper.COMMANDS:
+        return Ending(*paper.command(arguments))
     if arguments.command == status.STATUS:
         # It reads the ledger and asks who holds the lock; it needs no port.
         return Ending(*status.command(arguments, console))
@@ -475,13 +579,67 @@ def _scheduled(
 
 
 def _due(config: Config, now: datetime) -> scheduled.Due | None:
-    """Return the job due at `now` for this configuration."""
+    """Return the job due at `now` for this configuration.
+
+    With a reserve instrument `run` is due after every session: the ledger
+    says whether a follow-up batch is, and only the run opens it.
+    """
+    strategy = config.strategy
     return scheduled.due_job(
         now,
         sessions_near(now),
-        frequency=config.strategy.frequency,
+        frequency=Frequency.DAILY if strategy.reserve else strategy.frequency,
         cutoff_lead=config.timing.cutoff_lead,
     )
+
+
+def _attempts(config: Config, path: Path) -> dict[scheduled.Job, scheduled.Attempts]:
+    """Read what was started before.
+
+    An earlier version kept the file with the locks; that one is moved here.
+    When neither is there although the schedule has worked with this ledger,
+    a folder was changed and the file left behind. Starting afresh would
+    forget a retry that waits for a dividend, so the tick stops.
+    """
+    former = scheduled.former_attempts_path(config.paths.locks, config.account)
+    if path.is_symlink() or path.exists():
+        return scheduled.read_attempts(path)
+    if former.is_symlink() or former.exists():
+        attempts = scheduled.read_attempts(former)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scheduled.write_attempts(path, attempts)
+        former.unlink()
+        return attempts
+    if _was_scheduled(config):
+        message = (
+            'the state of the schedule is not beside the ledger, although the '
+            'schedule has worked with it; paths.locks or paths.ledger was changed. '
+            'Move <account>.scheduled.json from the former locks folder to the present '
+            'one, or <ledger>.<account>.scheduled.json to beside the ledger. If it is '
+            'lost, see that no order is open and write {} into a new one beside the ledger'
+        )
+        raise scheduled.AttemptsFileError(message)
+    return {}
+
+
+def _was_scheduled(config: Config) -> bool:
+    """Tell whether a tick has started a job with this ledger."""
+    if not config.paths.ledger.exists():
+        return False
+    try:
+        with (
+            contextlib.closing(Ledger.open_read_only(config.paths.ledger)) as ledger,
+            ledger.snapshot(),
+        ):
+            return bool(ledger.paper_jobs(config.account)) or any(
+                BY_SCHEDULE in event.note
+                for state in BatchState
+                for batch in ledger.batches(config.account, state)
+                for event in ledger.batch_events(batch.batch_id)
+            )
+    except ValueError, sqlite3.Error:
+        # The job itself says what is wrong with the ledger.
+        return False
 
 
 def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
@@ -490,20 +648,21 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     The attempt is recorded before the job starts, so a tick that crashes
     counts as one, and again with its end time once it ends.
     """
-    path = scheduled.attempts_path(config.paths.locks, config.account)
+    path = scheduled.attempts_path(config.paths.ledger, config.account)
     now = ports.clock.now()
     try:
         # Asked again under the lock: the moment may have moved on.
         due = _due(config, now)
         if due is None:
             return Ending(0, '')
-        attempts = scheduled.read_attempts(path)
+        attempts = _attempts(config, path)
         if not scheduled.should_start(
             attempts, due, now, send_margin=config.timing.send_margin
         ):
             return Ending(0, '')
         attempt = scheduled.next_attempt(attempts.get(due.job), due, now)
         attempts[due.job] = attempt.start_record()
+        path.parent.mkdir(parents=True, exist_ok=True)
         scheduled.write_attempts(path, attempts)
     except (scheduled.AttemptsFileError, OSError) as error:
         return Ending(1, f'stopped: {eastern(now)}: {_failure(error)}')
@@ -534,11 +693,57 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
             f'{ending.line}; stopped: the attempts file was not updated, so a '
             f'later tick may start {due.job} again: {_failure(error)}',
         )
+    evidence = PaperJob(
+        due.job,
+        due.day,
+        now,
+        ended.last,
+        ended.done and (due.job is scheduled.Job.SETTLE or ending.evaluated),
+        ending.late_data,
+        config.trading_hash,
+    )
+    _record_evidence(config, ports, console, evidence)
     if note:
         console.say(note)
         if ending.check_report:
             append_section(ending.check_report, 'Scheduled run', [note])
     return ending
+
+
+def _record_evidence(
+    config: Config, ports: Ports, console: StreamConsole, evidence: PaperJob
+) -> None:
+    """Persist the job before any fallible or interruptible download.
+
+    An old ledger is upgraded only by the holder of the account's run lock.
+    The outcome of a tick that another command kept from the account is still
+    recorded in a ledger that needs no upgrade.
+    """
+    try:
+        lock = RunLock.acquire(lock_path(config.paths.locks, config.account))
+    except RunLockHeldError, OSError:
+        lock = None
+    try:
+        with contextlib.closing(Ledger.open(config.paths.ledger)) as ledger:
+            backup = (
+                paper.backup_path(config, ledger.version(), lock)
+                if lock is not None and config.activity_query_id is not None
+                else None
+            )
+            ledger.record_paper_job(config.account, evidence, backup=backup)
+            if backup:
+                console.say(
+                    f'paper evidence: backup suffix {backup.name.removeprefix(config.paths.ledger.name)}'
+                )
+    except OSError, ValueError, sqlite3.Error:
+        console.say('paper evidence: job outcome unavailable')
+    finally:
+        if lock is not None:
+            lock.release()
+    if evidence.job == scheduled.Job.SETTLE and evidence.succeeded:
+        paper.daily_prices(config, ports, console, evidence.day)
+        if config.activity_query_id is not None:
+            console.say(paper.after_settlement(config, evidence.finished))
 
 
 def _finish_attempt(

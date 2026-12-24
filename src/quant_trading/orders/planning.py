@@ -23,6 +23,13 @@ from quant_trading.common.checks import (
     show,
 )
 
+MAX_FAILED_BUYS = 3
+"""Sessions on which the buys after a sale are tried, one batch for each.
+
+The rule gives up after so many failures (design section 4.2). The paper checks
+call a buy late or missing after as many sessions, tried or not (section 7.1).
+"""
+
 
 class PlanningStopError(ValueError):
     """The account is not in a state the program plans on; the run stops.
@@ -394,6 +401,27 @@ def _apply_cash_check(
         candidate.reasons.append(reason)
 
 
+def _hold_buys_for_sells(candidates: list[_Candidate], minimum: Decimal) -> None:
+    """Block every buy while something is still to be sold (design section 4.2).
+
+    A sell that a check blocked holds the buys back too, since its proceeds
+    have not arrived either. One that is only too small to trade does not:
+    it would hold them back for good.
+    """
+    selling = any(
+        planned.full_exit or planned.value >= minimum
+        for planned in (candidate.planned for candidate in candidates)
+        if planned.order.side == Side.SELL
+    )
+    if not selling:
+        return
+    for candidate in candidates:
+        if candidate.planned.order.side == Side.BUY:
+            candidate.reasons.append(
+                'waits for a later batch, once what is to be sold has been sold'
+            )
+
+
 def _apply_order_count_cap(candidates: list[_Candidate], max_orders: int) -> None:
     """Block every order when the batch would send more than the cap allows."""
     passing = _passing(candidates)
@@ -416,6 +444,7 @@ def plan_orders(
     cash: Decimal,
     limits: Limits,
     manual: bool = False,
+    sells_first: bool = False,
 ) -> OrderPlan:
     """Compute a batch's orders and apply the pre-trade checks.
 
@@ -424,7 +453,8 @@ def plan_orders(
     orders working at IB, each zero or more. `prices` are the prices used for
     share counts. `cash` is IB's cash balance in account currency, never
     buying power or available funds. `manual` says the owner set the targets
-    by hand.
+    by hand. `sells_first` keeps buys out of a batch that has something to
+    sell, so that no buy can fill without the sell that pays for it.
 
     The order for an instrument is its target minus its position and its
     working buys, plus its working sells. A sell whose target is zero is a
@@ -445,6 +475,7 @@ def plan_orders(
     its own error.
     """
     require_flag('manual', manual)
+    require_flag('sells_first', sells_first)
     if type(limits) is not Limits:
         message = f'limits must be a Limits, got {show(limits)}'
         raise TypeError(message)
@@ -463,6 +494,8 @@ def plan_orders(
         _check_account(account)
         working = account.working_buy_value()
         candidates = _candidates(account, limits, manual=manual)
+        if sells_first:
+            _hold_buys_for_sells(candidates, limits.minimum_trade_value)
         _apply_cash_check(candidates, account.cash, working, rate)
         _apply_order_count_cap(candidates, limits.max_orders)
 

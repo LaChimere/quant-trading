@@ -18,11 +18,18 @@ lazy from datetime import date
 
 lazy import polars as pl
 
-from quant_trading.common.checks import EXACT, require_amount, require_shares
+from quant_trading.common.checks import (
+    EXACT,
+    MAX_DECIMAL_PLACES,
+    require_amount,
+    require_shares,
+)
 from quant_trading.data.snapshots import Series
 
 _SHOWN = 5
 _ONE = Decimal(1)
+_UP = decimal.Context(prec=EXACT.prec)
+"""Precise enough for any price, and rounding is allowed in it."""
 
 
 class Rule(StrEnum):
@@ -138,6 +145,9 @@ class CheckOutcome:
 
     yahoo_dividend: bool | None = None
     """Whether Yahoo reports a dividend on the evaluation day, or None for an unusable answer."""
+
+    yahoo_close: Decimal | None = None
+    """Yahoo's close for the evaluation day, also from an answer that is not usable."""
 
     @property
     def verdict(self) -> Verdict:
@@ -297,6 +307,11 @@ def _steps(found: _Findings, new: Download, limits: CheckLimits) -> list[Dividen
     return steps
 
 
+def dividend_days(download: Download, limits: CheckLimits) -> frozenset[date]:
+    """Return the ex-dividend dates that a checked download shows (rule 4)."""
+    return frozenset(step.day for step in _steps(_Findings(), download, limits))
+
+
 @dataclass(frozen=True, slots=True)
 class _Compared:
     """The ratio of new to old closes of one series over the common days."""
@@ -404,20 +419,26 @@ def _yahoo_usable(
     return yahoo
 
 
-def _against_yahoo(
-    found: _Findings,
-    new: Download,
-    steps: Sequence[DividendStep],
-    yahoo: Yahoo,
-    limit: float,
+def _closes_against_yahoo(
+    found: _Findings, new: Download, yahoo: Yahoo, limit: float
 ) -> None:
-    """Rule 5: yfinance's closes and dividend dates agree with the download."""
+    """Rule 5: yfinance's closes agree with the download on the days both have."""
     closes = dict(_closes(new.trades).rows())
     common = sorted(day for day in closes if day in yahoo.closes)
     shown = 0
     for day in common:
         theirs = float(yahoo.closes[day])
-        if not _same(theirs, closes[day], limit):
+        if not (math.isfinite(theirs) and theirs > 0):
+            shown += 1
+            if shown <= _SHOWN:
+                found.fail(
+                    Rule.YFINANCE,
+                    Series.TRADES,
+                    day,
+                    f'yfinance has {yahoo.closes[day]}, which is no usable price; that '
+                    'is a fault of the answer and not a different price',
+                )
+        elif not _same(theirs, closes[day], limit):
             shown += 1
             if shown <= _SHOWN:
                 found.fail(
@@ -431,6 +452,14 @@ def _against_yahoo(
         found.fail(
             Rule.YFINANCE, Series.TRADES, None, f'{shown - _SHOWN} more closes differ'
         )
+
+
+def _dividends_against_yahoo(
+    found: _Findings, new: Download, steps: Sequence[DividendStep], yahoo: Yahoo
+) -> None:
+    """Rule 5: yfinance's dividend dates agree with the download's steps."""
+    closes = dict(_closes(new.trades).rows())
+    common = sorted(day for day in closes if day in yahoo.closes)
     if not common:
         return
     # A step shows against the close before it. So the first common day
@@ -531,11 +560,66 @@ def _adjusted_explained(
         )
 
 
-def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
+def price_to_buy_at(
+    new: Download, outcome: CheckOutcome, tolerance: Decimal, *, dividends_used: bool
+) -> Decimal:
+    """Return the price that shares to buy are counted at.
+
+    It is the latest `TRADES` close while the highest and the lowest price
+    of that day agree. Otherwise it is the highest of them, so that a
+    price that is too low cannot buy too much. An instrument whose
+    dividends are not used can carry a step nobody confirmed, which may be
+    such a price however long ago it began. Unless yfinance has the day's
+    close, its highest close in the whole download counts as well.
+
+    yfinance hands over floats, whose decimals can be longer than the program
+    counts with. The price is rounded up to the places it has, so that it
+    stays the higher bound.
+    """
+    trades = [row[0] for row in new.trades.select('close').rows()]
+    last: Decimal = trades[-1]
+    day = [last, new.adjusted.select('close').rows()[-1][0]]
+    theirs = outcome.yahoo_close
+    if theirs is not None and theirs.is_finite() and theirs > 0:
+        day.append(theirs)
+    with decimal.localcontext(EXACT):
+        agree = max(day) - min(day) <= tolerance * min(day)
+    if agree and (dividends_used or theirs is not None):
+        return last
+    highest = max(day) if dividends_used else max(*trades, *day)
+    places = Decimal(1).scaleb(-MAX_DECIMAL_PLACES)
+    return highest.quantize(places, rounding=decimal.ROUND_CEILING, context=_UP)
+
+
+def _is_about_dividends(finding: Finding) -> bool:
+    """Tell whether a finding says only that sources disagree about dividends.
+
+    An implausible step or a fall of the ratio is not one: a wrong `TRADES`
+    close looks like that, and share counts use it.
+    """
+    return (finding.rule is Rule.YFINANCE and finding.series is None) or (
+        finding.rule is Rule.LAST_SNAPSHOT and finding.series is Series.ADJUSTED_LAST
+    )
+
+
+def _set_dividends_aside(found: _Findings) -> None:
+    """Turn what is only about dividends into warnings."""
+    about = [item for item in found.failures if _is_about_dividends(item)]
+    asked = [item for item in found.needs_owner if item.rule is Rule.DIVIDEND_STEP]
+    found.failures = [item for item in found.failures if item not in about]
+    found.needs_owner = [item for item in found.needs_owner if item not in asked]
+    found.warnings += [*about, *asked]
+
+
+def check_download(
+    evidence: Evidence, limits: CheckLimits, *, dividends_used: bool = True
+) -> CheckOutcome:
     """Apply rules 1 to 5 to a download and return everything they found.
 
     The checks do not stop at the first failure, so the report can show all
-    of them. The run stops if the outcome has any failure.
+    of them. The run stops if the outcome has any failure. An instrument
+    that gives no signal has no use for its dividends: with `dividends_used`
+    false, sources that disagree about them only warn (section 4.6).
     """
     _check_limits(limits)
     found = _Findings()
@@ -567,8 +651,13 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
         ]
 
     usable = _yahoo_usable(found, evidence.yahoo, sorted(required))
+    # Without its dividends an instrument needs no complete answer, so what
+    # an incomplete one says of the closes still counts.
+    prices = usable if dividends_used else evidence.yahoo
+    if prices is not None:
+        _closes_against_yahoo(found, new, prices, float(limits.price_tolerance))
     if usable is not None:
-        _against_yahoo(found, new, steps, usable, float(limits.price_tolerance))
+        _dividends_against_yahoo(found, new, steps, usable)
     rescale = None
     if trades is not None and adjusted is not None:
         rescale = _split(found, trades, usable, evidence, tolerance)
@@ -586,9 +675,14 @@ def check_download(evidence: Evidence, limits: CheckLimits) -> CheckOutcome:
                 f'a new dividend step of {step.implied_yield:.4%} on {step.day}, '
                 'which yfinance does not confirm',
             )
+    if not dividends_used:
+        _set_dividends_aside(found)
     return CheckOutcome(
         yahoo_dividend=evaluation_day in usable.dividend_days
         if usable is not None
+        else None,
+        yahoo_close=evidence.yahoo.closes.get(evaluation_day)
+        if evidence.yahoo is not None
         else None,
         failures=tuple(found.failures),
         warnings=tuple(found.warnings),
