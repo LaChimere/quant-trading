@@ -25,7 +25,7 @@ from quant_trading.broker.flex import FlexError
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.ledger.store import ORIGINAL_SCHEMA, Ledger
 from quant_trading.orders.planning import Side
-from quant_trading.run import paper
+from quant_trading.run import config, paper
 from quant_trading.run.cli import main
 from quant_trading.run.schedule import Session, exchange_sessions
 from tests.e2e_tests.scenario import ACCOUNT, FIRST_BAR, SPY, WINDOW, Ran
@@ -143,9 +143,18 @@ class Months:
         return held.get(SPY, 0) * self.spy[day] + held.get(SGOV, 0) * self.sgov[day]
 
     def tick(self, at: datetime) -> Ran:
-        """Run one tick; nothing in it may reach for the network."""
+        """Run one tick; nothing in it may reach for the network.
+
+        Asking git whether the scene's folder could be committed takes longer
+        than all the rest, and other tests cover it.
+        """
         self.rotation.scene.set_clock(at)
-        with patch.object(paper, 'activity_source', side_effect=FlexError('offline')):
+        private = 'unignored_inside_a_working_copy'
+        with (
+            patch.object(config, private, return_value=False),
+            patch.object(paper, private, return_value=False),
+            patch.object(paper, 'activity_source', side_effect=FlexError('offline')),
+        ):
             return run_with(self.rotation.scene, {})
 
     def live(

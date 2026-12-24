@@ -252,9 +252,11 @@ class Rotation:
         self.scene.change_ib(state)
 
     def tick(self, day: date, clock: str) -> Ran:
-        """Run one tick at a time of a day."""
-        self.scene.set_clock(eastern(day, clock))
-        return self.scene.run('scheduled')
+        """Run one tick at a time of a day, in this process.
+
+        `test_scheduled.py` and `test_schedule_state.py` start ticks as launchd does.
+        """
+        return self.tick_with(day, clock, {})
 
     def tick_with(
         self,
