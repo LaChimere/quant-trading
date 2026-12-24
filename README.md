@@ -188,6 +188,28 @@ The tick works out the
 times from the exchange calendar, so the Mac's time zone does not matter. A scheduled
 run approves the rule's batch itself. A tick with nothing to start prints nothing.
 
+**When IB Gateway is not logged in.** Its port is then closed. Before each attempt the
+tick looks at the port. While it refuses the connection or does not answer, the job waits:
+no attempt is used, the account's lock is not taken, and every tick looks again. Log in
+at any time before the job's last moment and it runs within five minutes, with all its
+attempts, and counts as on time.
+
+| Job | Starts | Last moment |
+|---|---|---|
+| `settle` | 09:41 ET on a session | the close, 16:00 or 13:00 ET |
+| `run` | 16:12 ET, or 13:12 after an early close | its cutoff before the next open, 09:28 ET with `cutoff_lead_seconds = 120` |
+| the last retry for a late dividend | 08:00 ET on the day of the next open | the same cutoff, less the send margin |
+
+The log says once that a job waits, when the port is open again, and what was missed.
+`status` shows a wait that is under way. `paper-readiness` shows how many waits there
+were, how long they took in all and which was the longest. A wait changes no check; a
+missed job is a failed one for check 3. The waits are in `<ledger>.<account>.waits.json`
+beside the ledger. Move that file along with the ledger.
+
+Only a closed port waits. When the Gateway is logged in but has lost its connection to
+IB, or its port answers and the API does not, the attempt fails and counts: three
+attempts, 30 minutes apart, and then nothing more for that job.
+
 Manual targets use interactive `run`. Once the owner logs in to the paper
 Gateway, the agent can verify the account, review the report and approve the
 batch by entering its id. The owner handles all logins and all live trading.
@@ -204,7 +226,7 @@ The agent's name ends with the configuration file's name, which must not hold th
 account id. It starts a tick every five minutes while you are logged in to the Mac,
 none while the Mac sleeps, and the next within five minutes of waking: keep the Mac
 awake around the open and the close. IB Gateway must be logged in to the paper
-account, as for any run. The agent runs whatever code is checked out in the
+account, as for any run (below). The agent runs whatever code is checked out in the
 repository's folder at that moment, so keep that folder on an up-to-date `main`.
 A question of the data checks, or a batch you rejected for the same day, stops a
 scheduled run for you to run it by hand. The lines of
@@ -229,11 +251,30 @@ tick moves it. Move the file along when you move the ledger. If a tick says that
 missing or cannot be read, look at the log and at IB for open orders first. Then
 restore the file, or write `{}` into it to start afresh.
 
+#### Keeping IB Gateway logged in
+
+Only the owner logs in. Three things make the Gateway ask for it:
+
+- **Its daily restart.** The Gateway restarts once a day at the time set under
+  Configure → Settings → Lock and Exit, and logs in again with credentials it kept. IB
+  can refuse them; the Gateway then stops at the login window with its port closed. In
+  six restarts seen in December 2026 that happened four times, for reasons not known.
+  Put the restart outside the times of the table above. In that trial it was 22:45 ET.
+- **The week.** IB lets the credentials expire [every Sunday at 01:00
+  ET](https://www.ibkrguides.com/traderworkstation/auto-restart-considerations.htm).
+  The first login after that must be by hand. Do it before Monday 09:28 ET: that is the
+  last moment of Friday's `run`, if it still waits.
+- **The same user name elsewhere.** After a login to IB's website with the user name of
+  the running Gateway, the Gateway cannot reconnect by itself. Create the Flex queries
+  below first and log in to the Gateway afterwards.
+
+A closed port sends no message. Look at `status`, or have something else watch the port.
+
 ### Paper performance
 
 #### One-time Activity Flex setup
 
-1. In IBKR Client Portal, open **Performance & Reports → Flex Queries**. Click **+** under **Activity Flex Query**. Name the query and select just the paper account. Keep the existing Trade Confirmation query for fills.
+1. Do this before logging in to IB Gateway, or log in to it again afterwards ("Keeping IB Gateway logged in"). In IBKR Client Portal, open **Performance & Reports → Flex Queries**. Click **+** under **Activity Flex Query**. Name the query and select just the paper account. Keep the existing Trade Confirmation query for fills.
 2. Select the sections and fields below. Save each section. Use USD base currency, XML output, **Last Business Day** and date format `yyyyMMdd`. Include account IDs, zero amounts and audit trail fields. Use `HHmmss` and a semicolon between date and time. The client requests one date at a time.
 3. Choose **Continue**, review and **Create**. Copy the new Activity **Query ID** into the existing `[flex]` section of the private `config/paper.toml` as `activity_query_id = "1234567"`, replacing the example digits. The program reuses `QT_FLEX_TOKEN` from the environment or ignored `.env`. `QT_FLEX_QUERY_ID` still identifies the Trade Confirmation query.
 

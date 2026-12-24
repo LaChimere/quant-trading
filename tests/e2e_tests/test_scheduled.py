@@ -350,13 +350,14 @@ def test_an_interrupted_attempt_counts_its_gap_from_the_interruption(
     assert 'attempt 2 of 3' in tick(scene, capsys).output
 
 
-def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene):
+@pytest.mark.parametrize('ignored', ['', '*.scheduled.json*', '*.waits.json*'])
+def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene, ignored: str):
     """An ignore list that names the ledger alone still serves the other commands."""
     ignore = scene.folder / '.gitignore'
     subprocess.run(['git', 'init', '-q', str(scene.folder)], check=True)  # noqa: S603, S607 - git from the PATH, as the program uses it
     ignore.write_text(
         '/sim/\n/paper.toml\n/state/locks/\n/state/reports/\n/state/snapshots/\n'
-        '/state/ledger.sqlite\n/state/ledger.sqlite-journal\n'
+        f'/state/ledger.sqlite\n/state/ledger.sqlite-journal\n{ignored}\n'
     )
 
     assert scene.run('settle').status == 0

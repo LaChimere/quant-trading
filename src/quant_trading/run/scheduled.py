@@ -53,6 +53,8 @@ class Due:
     job: Job
     day: date
     """The session for `settle`; the evaluation day for `run`."""
+    latest: datetime = field(compare=False)
+    """It can start before this moment: a session's close, or a run's cutoff."""
     window: RebalanceWindow | None = field(default=None, compare=False)
     """A run uses this tick's calendar for both eligibility and reporting."""
 
@@ -145,12 +147,12 @@ def due_job(
         raise ValueError(message)
     for session in sessions:
         if session.opens + SETTLE_AFTER_OPEN <= now < session.closes:
-            return Due(Job.SETTLE, session.day)
+            return Due(Job.SETTLE, session.day, session.closes)
     window = rebalance_window(
         now, sessions, frequency=frequency, cutoff_lead=cutoff_lead
     )
     if not window.cutoff_passed and now >= window.evaluation.closes + RUN_AFTER_CLOSE:
-        return Due(Job.RUN, window.evaluation.day, window)
+        return Due(Job.RUN, window.evaluation.day, window.cutoff, window)
     return None
 
 
@@ -341,6 +343,11 @@ def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
         {job.value: _record(entry) for job, entry in sorted(attempts.items())},
         indent=2,
     )
+    replace_file(path, text)
+
+
+def replace_file(path: Path, text: str) -> None:
+    """Write a file of the schedule in one step, for the owner alone."""
     descriptor, name = tempfile.mkstemp(
         prefix=f'.{path.name}.', suffix='.partial', dir=path.parent
     )

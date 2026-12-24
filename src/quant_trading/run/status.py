@@ -19,6 +19,12 @@ from quant_trading.ledger.store import Ledger, LedgerBusyError, is_busy
 from quant_trading.orders.states import BatchState
 from quant_trading.run.config import ConfigError, load_status_config
 from quant_trading.run.lock import RunLockHeldError, holder, lock_path
+from quant_trading.run.waits import (
+    WaitsFileError,
+    read_waits,
+    under_way,
+    waits_path,
+)
 lazy from quant_trading.run.config import StatusConfig
 
 STATUS = 'status'
@@ -77,6 +83,21 @@ def _lock(config: StatusConfig) -> tuple[str, str]:
     if pid is None:
         return 'run lock: free', ''
     return f'run lock: held by process {pid}', f'process {pid} holds the run lock'
+
+
+def _gateway(config: StatusConfig, screen: Screen) -> None:
+    """Show the scheduled jobs that wait for the Gateway's port, by their record."""
+    try:
+        waiting = under_way(read_waits(waits_path(config.ledger, config.account)))
+    except WaitsFileError as error:
+        screen.say(str(error))
+        return
+    for wait in waiting:
+        screen.say(
+            f'waiting for the Gateway: {wait.name}, since {_eastern(wait.since)}: its '
+            f'port {plain(wait.reason)}; the job can start before '
+            f'{_eastern(wait.latest)}'
+        )
 
 
 def _orders(ledger: Ledger, account: str, screen: Screen) -> None:
@@ -196,6 +217,7 @@ def command(arguments: Namespace, screen: Screen) -> tuple[int, str]:
     screen.say(f'mode: {config.mode}')
     line, held = _lock(config)
     screen.say(line)
+    _gateway(config, screen)
     read = _ledger(config, screen)
     if isinstance(read, str):
         return 1, read

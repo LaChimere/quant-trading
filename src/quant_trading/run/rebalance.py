@@ -153,6 +153,8 @@ class Ending:
     """A bar or an event of the evaluation day was seen to be missing on the way."""
     evaluated: bool = False
     """A rule evaluation completed, as distinct from a settle-only exit."""
+    unconnected: bool = False
+    """The command had the account's lock and never got a connection to IB."""
 
 
 @dataclass(slots=True)
@@ -160,6 +162,8 @@ class Observed:
     """What a run has seen so far; it outlives a failure further on."""
 
     late_data: bool = False
+    connected: bool = False
+    """IB answered once; before that nothing was read, written or sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,6 +996,7 @@ def connect(context: Context) -> None:
     """
     broker = context.ports.broker
     broker.connect()
+    context.observed.connected = True
     if context.config.mode is Mode.PAPER:
         try:
             _require_paper_type(context, broker.account_summary())

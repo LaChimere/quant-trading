@@ -191,6 +191,15 @@ class Broker(Protocol):
     program does not accept. Each call asks IB again; nothing is cached.
     """
 
+    def closed_port(self) -> str:
+        """Say what the Gateway's port did when it takes no connection, or nothing.
+
+        Only a refused connection and one without an answer count: a Gateway
+        that is logged out or not running. Anything else is for `connect` to
+        report. Nothing is sent, and no connection stays open.
+        """
+        ...
+
     def connect(self) -> None:
         """Connect, and refuse unless IB manages exactly the bound account."""
         ...

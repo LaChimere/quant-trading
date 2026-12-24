@@ -368,6 +368,16 @@ This is the design for the command that joins the modules into one rebalance. Se
 
   **Late dividend events.** If the first two scheduled paper runs stop before any batch exists for the evaluation day, reserve the third attempt only when both checks find the same discrepancy. IB implies a dividend on the evaluation day and Yahoo covers the required sessions but lacks that event. Only the corresponding dividend questions may accompany the failure. Other failures and settlement keep the usual retry times.
 
+  **Waiting for the Gateway** (project lead, 2026-12-24). A Gateway that asks for a login has closed its port, and the owner may be asleep. Three attempts would be used up within about 70 minutes, although an evening's run can start for another 17 hours. So a job that needs IB first looks at the port.
+
+  - **What waits.** Only a refused connection, or none within `gateway.connect_seconds`. The look is a plain connection that is closed at once; it sends nothing and takes no lock of the account. It is made when an attempt could start, and not in the 30 minutes after a failure. An attempt whose connection fails on a port that has closed since the look is taken back: until IB answers once, a run reads, writes and sends nothing.
+  - **How long.** Until the job's last moment: the session's close for `settle`, the cutoff for `run`. The last retry for a late dividend keeps its own window. A job that ran after a wait before that moment is on time, as after sleep.
+  - **What is kept.** `<ledger>.<account>.waits.json` beside the ledger holds the job, the first and the last look that found the port closed, the last moment and the end of each wait. It decides nothing. One that cannot be read is left alone, with a warning, and holds back no job. `status` shows an open wait, and `paper-readiness` the number, the total and the longest.
+  - **A miss.** The first tick after the last moment says which job was missed, why and since when, and records a failed job in the ledger. Check 3 of section 7.1 therefore fails instead of finding a gap, when the job was one it asks for.
+  - **What does not wait.** A Gateway that is logged in but has lost IB, and a port that answers while the API does not. Those attempts fail and count as before.
+
+  Neither hash of the configuration changes, and there is no new setting.
+
   The attempts file keeps the affected contracts and fill day with the evaluation day. After a single missing event, the second start records an unknown outcome (`deferred: null`). A recorded second failure sets `deferred` to true only for the same single contract. Other recorded failures set it to false. If the process exits or cannot save the outcome, the last attempt uses the same safeguards as a deferred retry.
 
   A deferred retry starts at least 30 minutes after the failure and at or after 90 minutes before the next session opens. The run report records the reason and earliest retry in Eastern time. If writing the report fails, the tick still records the dividend check in the attempts file and logs the write error and retry time. The tick skips a changed fill day or a window with no time left before the send margin. A later evaluation starts its own count. Older four-field records keep their count and timing.

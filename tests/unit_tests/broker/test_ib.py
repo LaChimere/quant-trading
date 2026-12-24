@@ -6,6 +6,7 @@ hand, with invented values, in the shape ib_async 3.1 hands them over.
 
 import dataclasses
 import inspect
+import socket
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast, override
@@ -1381,3 +1382,38 @@ def test_hours_it_cannot_read_are_a_broker_error(changes: dict[str, Any]):
 
     with pytest.raises(BrokerError, match='trading hours'):
         broker.trading_hours(SPY)
+
+
+def test_the_port_is_looked_at_without_a_connection_to_the_api():
+    """A server that never speaks counts as open; the port after it is closed."""
+    with socket.create_server(('127.0.0.1', 0)) as server:
+        port = server.getsockname()[1]
+        broker = IbBroker(Connection('127.0.0.1', port, 17, ACCOUNT, 1, 1))
+        assert broker.closed_port() == ''
+        accepted, _ = server.accept()
+        with accepted:
+            accepted.settimeout(1)
+            assert accepted.recv(1) == b'', 'nothing is sent, and it is closed'
+
+    assert broker.closed_port() == 'refused the connection'
+
+
+@pytest.mark.parametrize(
+    ('error', 'said'),
+    [
+        (TimeoutError(), 'did not answer within 10 s'),
+        (ConnectionRefusedError(), 'refused the connection'),
+        (OSError(65, 'No route to host'), ''),
+    ],
+)
+def test_only_a_refusal_and_silence_are_a_closed_port(
+    monkeypatch: pytest.MonkeyPatch, error: OSError, said: str
+):
+    """Anything else is a failure of the attempt, which says what is wrong."""
+
+    def fails(*_arguments: object, **_keywords: object) -> None:
+        raise error
+
+    monkeypatch.setattr(socket, 'create_connection', fails)
+
+    assert IbBroker(CONNECTION).closed_port() == said

@@ -757,7 +757,16 @@ def check_paths_are_private(
         else []
     )
     state = paths.ledger.with_name(f'{paths.ledger.name}.x.scheduled.json')
-    states = [state, state.with_name(f'.{state.name}.y.partial')] if scheduled else []
+    waits = paths.ledger.with_name(f'{paths.ledger.name}.x.waits.json')
+    states = (
+        [
+            candidate
+            for file in (state, waits)
+            for candidate in (file, file.with_name(f'.{file.name}.y.partial'))
+        ]
+        if scheduled
+        else []
+    )
     log = [paths.reports / 'scheduled.log'] if scheduled else []
     named = {
         'the configuration file': [config_file.resolve()],

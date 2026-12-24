@@ -9,6 +9,7 @@ makes it raise instead.
 """
 
 import logging
+import socket
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
@@ -409,6 +410,20 @@ class IbBroker:
         self._connection = connection
         self._given = gateway
         self._ib: IB | None = None
+
+    def closed_port(self) -> str:
+        """Open a plain connection to the port and close it again."""
+        address = self._connection.host, self._connection.port
+        seconds = self._connection.connect_seconds
+        try:
+            socket.create_connection(address, timeout=seconds).close()
+        except ConnectionRefusedError:
+            return 'refused the connection'
+        except TimeoutError:
+            return f'did not answer within {seconds:g} s'
+        except OSError:
+            return ''
+        return ''
 
     def connect(self) -> None:
         """Connect without fetching anything, then check the managed accounts."""
