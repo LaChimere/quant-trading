@@ -106,7 +106,7 @@ def test_both_brokers_have_the_ports_reads_with_the_ports_signatures():
     """Both brokers have the port's reads with the port's signatures."""
     reads = {name for name in vars(Broker) if not name.startswith('_')}
 
-    assert reads == READS | {'connect', 'disconnect'}
+    assert reads == READS | {'closed_port', 'connect', 'disconnect'}
     for name in reads:
         port = inspect.signature(getattr(Broker, name))
         assert inspect.signature(getattr(SimulatedBroker, name)) == port, name

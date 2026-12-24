@@ -34,6 +34,8 @@ RETRY_GAP = timedelta(minutes=30)
 """How long the tick waits after an attempt ended with a status other than 0."""
 TICK_SECONDS = 300
 """How often launchd starts a tick."""
+PREPARATION = timedelta(minutes=5)
+"""What a job is given to finish in, when the owner is told until when to log in."""
 LABEL_PREFIX = 'io.github.lachimere.quant-trading.'
 _STEM = re.compile(r'[A-Za-z0-9-]{1,40}')
 _SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
@@ -53,8 +55,19 @@ class Due:
     job: Job
     day: date
     """The session for `settle`; the evaluation day for `run`."""
+    latest: datetime = field(compare=False)
+    """It can start before this moment: a session's close, or a run's cutoff."""
     window: RebalanceWindow | None = field(default=None, compare=False)
     """A run uses this tick's calendar for both eligibility and reporting."""
+
+    def login_by(self, send_margin: timedelta) -> datetime:
+        """Return until when a login leaves a whole tick and time to finish.
+
+        `latest` itself is of no use to the owner: the next tick may come five
+        minutes after a login, and a run sends nothing in the last margin.
+        """
+        margin = send_margin if self.job is Job.RUN else timedelta(0)
+        return self.latest - margin - timedelta(seconds=TICK_SECONDS) - PREPARATION
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,12 +158,12 @@ def due_job(
         raise ValueError(message)
     for session in sessions:
         if session.opens + SETTLE_AFTER_OPEN <= now < session.closes:
-            return Due(Job.SETTLE, session.day)
+            return Due(Job.SETTLE, session.day, session.closes)
     window = rebalance_window(
         now, sessions, frequency=frequency, cutoff_lead=cutoff_lead
     )
     if not window.cutoff_passed and now >= window.evaluation.closes + RUN_AFTER_CLOSE:
-        return Due(Job.RUN, window.evaluation.day, window)
+        return Due(Job.RUN, window.evaluation.day, window.cutoff, window)
     return None
 
 
@@ -201,6 +214,11 @@ def attempts_path(ledger: Path, account: str) -> Path:
     waits for a dividend stays bound to it when another folder changes.
     """
     return ledger.with_name(f'{ledger.name}.{account}.scheduled.json')
+
+
+def waits_path(ledger: Path, account: str) -> Path:
+    """Return where the waits for the Gateway are kept, beside the ledger."""
+    return ledger.with_name(f'{ledger.name}.{account}.waits.json')
 
 
 def former_attempts_path(locks: Path, account: str) -> Path:
@@ -341,6 +359,11 @@ def write_attempts(path: Path, attempts: dict[Job, Attempts]) -> None:
         {job.value: _record(entry) for job, entry in sorted(attempts.items())},
         indent=2,
     )
+    replace_file(path, text)
+
+
+def replace_file(path: Path, text: str) -> None:
+    """Write a file of the schedule in one step, for the owner alone."""
     descriptor, name = tempfile.mkstemp(
         prefix=f'.{path.name}.', suffix='.partial', dir=path.parent
     )

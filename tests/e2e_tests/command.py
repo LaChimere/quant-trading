@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import override
 
+from quant_trading.broker.port import PortClosedError
 from quant_trading.run.cli import main
 from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
@@ -38,6 +39,31 @@ class EndingBroker(SimulatedBroker):
         """Remember the folder that holds the control file."""
         super().__init__(folder / IB_STATE, account)
         self._folder = folder
+        self._looks = 0
+
+    @override
+    def closed_port(self) -> str:
+        """Say what the control file says the Gateway's port does.
+
+        `gateway` is what it does; `gateway_first` is what it does to the
+        first looks and connections of this process, one for each, and
+        `gateway_after` lets it be open for as many.
+        """
+        control = read_control(self._folder)
+        first: list[str] = control.get('gateway_first', [])
+        first = first or [''] * control.get('gateway_after', 0)
+        self._looks += 1
+        if self._looks <= len(first):
+            return first[self._looks - 1]
+        return control.get('gateway', '')
+
+    @override
+    def connect(self) -> None:
+        """Fail as the real broker does while the port is closed."""
+        if reason := self.closed_port():
+            message = 'cannot connect to IB (ConnectionRefusedError)'
+            raise PortClosedError(message, reason)
+        super().connect()
 
     @override
     def _state(self, read: str) -> SimulatedIb:
