@@ -31,7 +31,8 @@ what the simulated IB did, and not read from the program's ledger. The
 stories are data and replay exactly. One that fails is cut down to the fewest
 events that still break the same rule, and those are printed.
 `RESERVE_STORIES` in the environment asks for more of them than the suite
-runs, and `RESERVE_FIRST_SEED` for others.
+runs, `RESERVE_FIRST_SEED` for others, and `RESERVE_WORKERS` says how many
+processes live through them.
 """
 
 import contextlib
@@ -44,11 +45,13 @@ import re
 import sqlite3
 import tempfile
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
+lazy from collections.abc import Iterator
 
 import pytest
 
@@ -72,6 +75,7 @@ from tests.simulation.broker import HoursText
 
 STORIES = int(os.environ.get('RESERVE_STORIES', '240'))
 FIRST_SEED = int(os.environ.get('RESERVE_FIRST_SEED', '0'))
+WORKERS = int(os.environ.get('RESERVE_WORKERS', '4'))
 SHARDS = 8
 ENOUGH = 30
 """Stories per shard in which every kind of happening is sure to occur."""
@@ -1088,13 +1092,25 @@ REQUIRED = (
 )
 
 
+def _live(seed: int) -> tuple[str, Counter[str]]:
+    """Live through one story, in a process of the pool."""
+    return told(written(seed))
+
+
+@pytest.fixture(scope='module')
+def pool() -> Iterator[ProcessPoolExecutor]:
+    """Keep the processes for all the shards; stories share nothing."""
+    with ProcessPoolExecutor(WORKERS) as processes:
+        yield processes
+
+
 @pytest.mark.parametrize('shard', range(SHARDS))
-def test_random_stories_keep_the_invariants(shard: int):
+def test_random_stories_keep_the_invariants(shard: int, pool: ProcessPoolExecutor):
     """See the module's text for the invariants and for what the stories hold."""
     counts: Counter[str] = Counter()
     first, end = (STORIES * part // SHARDS for part in (shard, shard + 1))
-    for seed in range(FIRST_SEED + first, FIRST_SEED + end):
-        broken, happened = told(written(seed))
+    seeds = range(FIRST_SEED + first, FIRST_SEED + end)
+    for seed, (broken, happened) in zip(seeds, pool.map(_live, seeds), strict=True):
         counts += happened
         if broken:
             story, reason = smallest(written(seed), broken)
