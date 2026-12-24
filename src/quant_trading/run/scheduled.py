@@ -34,6 +34,8 @@ RETRY_GAP = timedelta(minutes=30)
 """How long the tick waits after an attempt ended with a status other than 0."""
 TICK_SECONDS = 300
 """How often launchd starts a tick."""
+PREPARATION = timedelta(minutes=5)
+"""What a job is given to finish in, when the owner is told until when to log in."""
 LABEL_PREFIX = 'io.github.lachimere.quant-trading.'
 _STEM = re.compile(r'[A-Za-z0-9-]{1,40}')
 _SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
@@ -57,6 +59,15 @@ class Due:
     """It can start before this moment: a session's close, or a run's cutoff."""
     window: RebalanceWindow | None = field(default=None, compare=False)
     """A run uses this tick's calendar for both eligibility and reporting."""
+
+    def login_by(self, send_margin: timedelta) -> datetime:
+        """Return until when a login leaves a whole tick and time to finish.
+
+        `latest` itself is of no use to the owner: the next tick may come five
+        minutes after a login, and a run sends nothing in the last margin.
+        """
+        margin = send_margin if self.job is Job.RUN else timedelta(0)
+        return self.latest - margin - timedelta(seconds=TICK_SECONDS) - PREPARATION
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +214,11 @@ def attempts_path(ledger: Path, account: str) -> Path:
     waits for a dividend stays bound to it when another folder changes.
     """
     return ledger.with_name(f'{ledger.name}.{account}.scheduled.json')
+
+
+def waits_path(ledger: Path, account: str) -> Path:
+    """Return where the waits for the Gateway are kept, beside the ledger."""
+    return ledger.with_name(f'{ledger.name}.{account}.waits.json')
 
 
 def former_attempts_path(locks: Path, account: str) -> Path:

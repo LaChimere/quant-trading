@@ -18,11 +18,11 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Protocol, override
-lazy from collections.abc import Callable, Sequence
+lazy from collections.abc import Sequence
 lazy from datetime import datetime
 lazy from typing import TextIO
 
-from quant_trading.broker.port import BrokerError
+from quant_trading.broker.port import BrokerError, PortClosedError
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.store import Ledger, PaperJob
 from quant_trading.orders.states import BatchState, OrderState
@@ -448,7 +448,7 @@ def _under_lock(
         return replace(
             ending,
             late_data=context.observed.late_data,
-            unconnected=not context.observed.connected,
+            port_closed='' if context.observed.connected else ending.port_closed,
         )
     finally:
         ledger.close()
@@ -483,6 +483,8 @@ def _run_command(context: Context, arguments: argparse.Namespace) -> Ending:
         return rebalance(context, _manual(arguments.manual_target))
     except ConfigError as error:
         return Ending(USAGE, f'usage: {error}')
+    except PortClosedError as error:
+        return Ending(1, f'stopped: {error}', port_closed=error.reason)
     except _FAILURES as error:
         return Ending(1, f'stopped: {_failure(error)}')
 
@@ -566,7 +568,7 @@ def _scheduled(
     except (ConfigError, PortsNotBuiltError) as error:
         return Ending(USAGE, f'usage: {error}')
     now = ports.clock.now()
-    if _due(config, now) is None and not waits.overdue(_waits(config), now):
+    if _due(config, now) is None and not _waits(config, console).needs_a_tick(now):
         return Ending(0, '')
     locks = config.paths.locks
     try:
@@ -646,8 +648,39 @@ def _was_scheduled(config: Config) -> bool:
         return False
 
 
+def _waits(config: Config, console: StreamConsole) -> waits.WaitRecord:
+    """Return the record of the account's waits for the Gateway."""
+    path = scheduled.waits_path(config.paths.ledger, config.account)
+    return waits.WaitRecord(path, console.say)
+
+
 def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
-    """Start the due job if the attempts file allows it; the caller holds the tick lock.
+    """Start the due job, if any; the caller holds the tick lock.
+
+    What an earlier closed port made the schedule miss is said first and goes
+    into the ledger last, so that this holds back no job.
+    """
+    record = _waits(config, console)
+    missed = _say_missed(record, ports.clock.now(), console)
+    ending = _start_due(config, ports, console, record)
+    _record_misses(config, console, record, known=not missed)
+    return replace(ending, status=1) if missed and not ending.status else ending
+
+
+def _say_missed(
+    record: waits.WaitRecord, now: datetime, console: StreamConsole
+) -> bool:
+    """End the waits whose last moment has passed; tell whether there were any."""
+    missed = record.expire(now)
+    for wait in missed:
+        console.say(waits.missed_text(wait))
+    return bool(missed)
+
+
+def _start_due(
+    config: Config, ports: Ports, console: StreamConsole, record: waits.WaitRecord
+) -> Ending:
+    """Start the due job if the attempts file allows it and the port is open.
 
     The attempt is recorded before the job starts, so a tick that crashes
     counts as one, and again with its end time once it ends. While the
@@ -655,21 +688,29 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     """
     path = scheduled.attempts_path(config.paths.ledger, config.account)
     now = ports.clock.now()
-    missed = _end_overdue(config, ports, console, now)
-    nothing = Ending(1 if missed else 0, '')
     try:
         # Asked again under the lock: the moment may have moved on.
         due = _due(config, now)
         if due is None:
-            return nothing
+            return Ending(0, '')
         attempts = _attempts(config, path)
-        if not scheduled.should_start(
-            attempts, due, now, send_margin=config.timing.send_margin
-        ):
-            return nothing
-        waiting = _look(config, ports, console, due, attempts)
-        if waiting is not None:
-            return replace(nothing, line=waiting)
+        margin = config.timing.send_margin
+        if not scheduled.should_start(attempts, due, now, send_margin=margin):
+            return Ending(0, '')
+        record.warn()
+        if now < due.login_by(margin):
+            looked, reason = now, ports.broker.closed_port()
+            now = ports.clock.now()
+            if reason:
+                return _wait(config, console, record, (due, looked, now, reason))
+            if _due(config, now) != due or not scheduled.should_start(
+                attempts, due, now, send_margin=margin
+            ):
+                # The look took the rest of the time, as when the Mac slept in it.
+                return Ending(int(_say_missed(record, now, console)), '')
+            record.opened(now)
+        # Later the connection itself is the look: another would cost the
+        # time in which the job can still be done.
         before = attempts.get(due.job)
         attempt = scheduled.next_attempt(before, due, now)
         attempts[due.job] = attempt.start_record()
@@ -681,26 +722,66 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
         f'scheduled: {eastern(now)}: {due.job} for {due.day}, '
         f'attempt {attempt.count} of {scheduled.MAX_ATTEMPTS}'
     )
+    ending = _run_job(config, ports, console, (due, attempts, attempt))
+    if not ending.port_closed:
+        record.opened(now)
+        return _keep_attempt(config, ports, console, (due, attempts, attempt), ending)
+    # The connection got no further than the port: nothing was begun.
+    attempts.pop(due.job)
+    if before is not None:
+        attempts[due.job] = before
+    try:
+        scheduled.write_attempts(path, attempts)
+    except OSError as error:
+        return Ending(
+            1, f'stopped: the attempts file was not updated: {_failure(error)}'
+        )
+    console.say(f'the port of the Gateway {ending.port_closed}; no attempt is used')
+    look = due, now, ports.clock.now(), ending.port_closed
+    return _wait(config, console, record, look)
+
+
+type _Started = tuple[
+    scheduled.Due, dict[scheduled.Job, scheduled.Attempts], scheduled.Attempts
+]
+
+
+def _run_job(
+    config: Config, ports: Ports, console: StreamConsole, started: _Started
+) -> Ending:
+    """Run a job whose attempt is recorded."""
+    due, attempts, attempt = started
     # Nobody answers: an unattended run asks nothing (Context.unattended).
     quiet = StreamConsole(io.StringIO(''), console.stdout)
     job = argparse.Namespace(command=due.job.value, manual_target=None)
     try:
-        ending = _locked(config, ports, quiet, job, attempt=attempt)
+        return _locked(config, ports, quiet, job, attempt=attempt)
     except BaseException:
         # Interrupted (SIGINT): the gap to a retry counts from now. A SIGTERM,
         # such as from `kill` or `launchctl bootout`, ends the process without
         # this, and the gap counts from the attempt's start.
         attempts[due.job] = replace(attempts[due.job], last=ports.clock.now())
+        path = scheduled.attempts_path(config.paths.ledger, config.account)
         with contextlib.suppress(Exception):
             scheduled.write_attempts(path, attempts)
         raise
-    if ending.status and ending.unconnected and (reason := ports.broker.closed_port()):
-        # It closed between the look and the connection: nothing was begun.
-        return _take_back(config, ports, console, (attempts, before, due, reason))
+
+
+def _keep_attempt(
+    config: Config,
+    ports: Ports,
+    console: StreamConsole,
+    started: _Started,
+    ending: Ending,
+) -> Ending:
+    """Record how an attempt ended, for the next ticks and for the paper checks."""
+    due, attempts, attempt = started
     ended, note = _finish_attempt(config, due, attempt, ending, ports.clock.now())
     attempts[due.job] = ended
     try:
-        scheduled.write_attempts(path, attempts)
+        scheduled.write_attempts(
+            scheduled.attempts_path(config.paths.ledger, config.account), attempts
+        )
     except OSError as error:
         return Ending(
             1,
@@ -710,13 +791,17 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     evidence = PaperJob(
         due.job,
         due.day,
-        now,
+        attempt.last,
         ended.last,
         ended.done and (due.job is scheduled.Job.SETTLE or ending.evaluated),
         ending.late_data,
         config.trading_hash,
     )
-    _record_evidence(config, ports, console, evidence)
+    _record_evidence(config, console, evidence)
+    if evidence.job == scheduled.Job.SETTLE and evidence.succeeded:
+        paper.daily_prices(config, ports, console, evidence.day)
+        if config.activity_query_id is not None:
+            console.say(paper.after_settlement(config, evidence.finished))
     if note:
         console.say(note)
         if ending.check_report:
@@ -724,115 +809,61 @@ def _tick(config: Config, ports: Ports, console: StreamConsole) -> Ending:
     return ending
 
 
-def _look(
+def _wait(
     config: Config,
-    ports: Ports,
     console: StreamConsole,
-    due: scheduled.Due,
-    attempts: dict[scheduled.Job, scheduled.Attempts],
-) -> str | None:
-    """Look at the Gateway's port; None when it is open, else what the tick shows."""
-    reason, now = ports.broker.closed_port(), ports.clock.now()
-    if not reason:
-        _end_wait(config, now, console)
-        return None
+    record: waits.WaitRecord,
+    look: tuple[scheduled.Due, datetime, datetime, str],
+) -> Ending:
+    """Record a look that found the port closed, and say so the first time."""
+    due, began, ended, reason = look
     path = scheduled.attempts_path(config.paths.ledger, config.account)
     if not path.exists():
         # A miss goes into the ledger, and a ledger the schedule has worked
         # with is not taken without this file.
         path.parent.mkdir(parents=True, exist_ok=True)
-        scheduled.write_attempts(path, attempts)
-    return _begin_wait(config, due, now, reason, console)
-
-
-def _waits(config: Config, console: StreamConsole | None = None) -> list[waits.Wait]:
-    """Read the record of waits; one that cannot be read holds back no job."""
-    try:
-        return waits.read_waits(waits.waits_path(config.paths.ledger, config.account))
-    except waits.WaitsFileError as error:
-        if console is not None:
-            console.say(f'warning: {error}')
-        return []
-
-
-def _keep_waits(
-    config: Config, console: StreamConsole, change: Callable[[list[waits.Wait]], None]
-) -> None:
-    """Change the record of waits; a record that cannot be kept holds back no job.
-
-    One that cannot be read is left as it is, for somebody to look at.
-    """
-    path = waits.waits_path(config.paths.ledger, config.account)
-    try:
-        kept = waits.read_waits(path)
-        change(kept)
-        waits.write_waits(path, kept)
-    except waits.WaitsFileError as error:
-        console.say(f'warning: {error}')
-    except OSError as error:
-        console.say(
-            f'warning: a wait for the Gateway is not recorded: {_failure(error)}'
-        )
-
-
-def _begin_wait(
-    config: Config,
-    due: scheduled.Due,
-    now: datetime,
-    reason: str,
-    console: StreamConsole,
-) -> str:
-    """Record that a job waits; return the line that says so, for the first look."""
-    wait = waits.Wait(due.job, due.day, now, now, due.latest, reason)
-    began = True
-
-    def look(kept: list[waits.Wait]) -> None:
-        nonlocal began
-        for index, known in enumerate(kept):
-            if known.until is None and (known.job, known.day) == (due.job, due.day):
-                kept[index] = replace(known, seen=now)
-                began = False
-        if began:
-            kept.append(wait)
-
-    _keep_waits(config, console, look)
-    if not began:
-        return ''
-    return (
-        f'waiting: {eastern(now)}: {wait.name}: the port of the Gateway {reason}; it '
-        f'is looked at again on every tick before {eastern(due.latest)}, and no '
-        'attempt is used'
+        scheduled.write_attempts(path, {})
+    login_by = due.login_by(config.timing.send_margin)
+    wait = waits.Wait(
+        due.job,
+        due.day,
+        began,
+        max(began, min(ended, due.latest)),
+        login_by,
+        due.latest,
+        reason,
+        config.trading_hash,
+    )
+    first = record.closed(wait)
+    if _say_missed(record, ended, console):
+        return Ending(1, '')
+    if not first:
+        return Ending(0, '')
+    advice = (
+        f'log in before {eastern(login_by)}'
+        if ended < login_by
+        else 'a login may come too late by now'
+    )
+    return Ending(
+        0,
+        f'waiting: {eastern(began)}: {wait.name}: the port of the Gateway {reason}; '
+        f'{advice}; the job has to be done before {eastern(due.latest)}; no attempt '
+        'is used',
     )
 
 
-def _end_wait(config: Config, now: datetime, console: StreamConsole) -> None:
-    """Record that the port is open again, if a job waited for it."""
-    if not waits.under_way(_waits(config, console)):
-        return
+def _record_misses(
+    config: Config, console: StreamConsole, record: waits.WaitRecord, *, known: bool
+) -> None:
+    """Give the ledger a failed job for every miss it does not hold yet.
 
-    def end(kept: list[waits.Wait]) -> None:
-        for index, wait in enumerate(kept):
-            if wait.until is None:
-                kept[index] = replace(wait, until=now)
-                console.say(
-                    f'the port of the Gateway is open again after '
-                    f'{waits.length(now - wait.since)}: {wait.name}'
-                )
-
-    _keep_waits(config, console, end)
-
-
-def _end_overdue(
-    config: Config, ports: Ports, console: StreamConsole, now: datetime
-) -> bool:
-    """Record what the closed port made the schedule miss; tell whether anything was.
-
-    The ledger gets a failed job, so that the paper checks see a miss and not
-    a gap. It comes first: a tick that ends in between does it again.
+    The paper checks then see a miss and not a gap. A ledger that does not
+    exist yet, or that is busy, is asked again by the next tick; `known` keeps
+    the log from saying so every five minutes.
     """
-    missed = waits.overdue(_waits(config), now)
-    for wait in missed:
-        console.say(waits.missed_text(wait))
+    if not config.paths.ledger.exists():
+        return
+    for wait in record.unrecorded():
         evidence = PaperJob(
             wait.job,
             wait.day,
@@ -840,52 +871,20 @@ def _end_overdue(
             wait.latest,
             succeeded=False,
             delayed=False,
-            config_hash=config.trading_hash,
+            config_hash=wait.settings,
         )
-        _record_evidence(config, ports, console, evidence)
-    if missed:
-
-        def end(kept: list[waits.Wait]) -> None:
-            ended = {(wait.job, wait.day): wait for wait in missed}
-            for index, wait in enumerate(kept):
-                if wait.until is None:
-                    kept[index] = ended.get((wait.job, wait.day), wait)
-
-        _keep_waits(config, console, end)
-    return bool(missed)
-
-
-def _take_back(
-    config: Config,
-    ports: Ports,
-    console: StreamConsole,
-    tried: tuple[
-        dict[scheduled.Job, scheduled.Attempts],
-        scheduled.Attempts | None,
-        scheduled.Due,
-        str,
-    ],
-) -> Ending:
-    """Undo the record of an attempt that never got a connection, and wait instead."""
-    attempts, before, due, reason = tried
-    if before is None:
-        del attempts[due.job]
-    else:
-        attempts[due.job] = before
-    path = scheduled.attempts_path(config.paths.ledger, config.account)
-    try:
-        scheduled.write_attempts(path, attempts)
-    except OSError as error:
-        return Ending(
-            1, f'stopped: the attempts file was not updated: {_failure(error)}'
-        )
-    return Ending(0, _begin_wait(config, due, ports.clock.now(), reason, console))
+        if _record_evidence(config, console, evidence, quiet=known):
+            record.recorded(wait)
 
 
 def _record_evidence(
-    config: Config, ports: Ports, console: StreamConsole, evidence: PaperJob
-) -> None:
-    """Persist the job before any fallible or interruptible download.
+    config: Config,
+    console: StreamConsole,
+    evidence: PaperJob,
+    *,
+    quiet: bool = False,
+) -> bool:
+    """Persist a job; tell whether the ledger holds it, now or already.
 
     An old ledger is upgraded only by the holder of the account's run lock.
     The outcome of a tick that another command kept from the account is still
@@ -902,20 +901,25 @@ def _record_evidence(
                 if lock is not None and config.activity_query_id is not None
                 else None
             )
+            if any(
+                (job.job, job.day, job.started)
+                == (evidence.job, evidence.day, evidence.started)
+                for job in ledger.paper_jobs(config.account)
+            ):
+                return True
             ledger.record_paper_job(config.account, evidence, backup=backup)
             if backup:
                 console.say(
                     f'paper evidence: backup suffix {backup.name.removeprefix(config.paths.ledger.name)}'
                 )
     except OSError, ValueError, sqlite3.Error:
-        console.say('paper evidence: job outcome unavailable')
+        if not quiet:
+            console.say('paper evidence: job outcome unavailable')
+        return False
     finally:
         if lock is not None:
             lock.release()
-    if evidence.job == scheduled.Job.SETTLE and evidence.succeeded:
-        paper.daily_prices(config, ports, console, evidence.day)
-        if config.activity_query_id is not None:
-            console.say(paper.after_settlement(config, evidence.finished))
+    return True
 
 
 def _finish_attempt(

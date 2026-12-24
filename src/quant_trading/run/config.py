@@ -27,7 +27,14 @@ from quant_trading.common.checks import (
 )
 from quant_trading.data.checks import CheckLimits
 from quant_trading.orders.planning import Limits
+from quant_trading.run.lock import lock_path
 from quant_trading.run.schedule import Frequency
+from quant_trading.run.scheduled import (
+    attempts_path,
+    former_attempts_path,
+    tick_lock_path,
+    waits_path,
+)
 from quant_trading.submit.port import MAX_ACKNOWLEDGMENT_WAIT
 
 LIVE_PORTS = frozenset({4001, 7496})
@@ -711,7 +718,10 @@ def _existing(path: Path) -> Path:
 
 
 def unignored_inside_a_working_copy(path: Path) -> bool:
-    """Tell whether a path lies in a git working copy that does not ignore it.
+    """Tell whether a path lies in a git working copy that would commit it.
+
+    That is a path the rules do not ignore, or one that is in the index:
+    `check-ignore` says of a tracked file that it is not ignored.
 
     Such a file could be committed, and the repository is public. Only git
     saying that the folder is in no repository gives False for a path
@@ -746,18 +756,21 @@ def check_paths_are_private(
     The files the run writes beside the named ones are asked about too:
     SQLite's journal, and a snapshot while it is being written. `scheduled`
     adds the files of the scheduled tick, which only that tick writes, so
-    that no other command refuses a configuration for them.
+    that no other command refuses a configuration for them. The files whose
+    names hold the account id are asked about by those names: git calls a file
+    in its index not ignored, whatever the rules say of its kind.
     """
-    paths = config.paths
+    paths, account = config.paths, config.account
     ticks = (
         [
-            paths.locks / 'x.scheduled.lock',
+            tick_lock_path(paths.locks, account),
+            former_attempts_path(paths.locks, account),
         ]
         if scheduled
         else []
     )
-    state = paths.ledger.with_name(f'{paths.ledger.name}.x.scheduled.json')
-    waits = paths.ledger.with_name(f'{paths.ledger.name}.x.waits.json')
+    state = attempts_path(paths.ledger, account)
+    waits = waits_path(paths.ledger, account)
     states = (
         [
             candidate
@@ -775,7 +788,7 @@ def check_paths_are_private(
             paths.ledger.with_name(f'{paths.ledger.name}-journal'),
             *states,
         ],
-        'paths.locks': [paths.locks / 'x.lock', *ticks],
+        'paths.locks': [lock_path(paths.locks, account), *ticks],
         'paths.snapshots': [
             paths.snapshots / 'x.parquet',
             paths.snapshots / '.writing-x.tmp',
@@ -786,7 +799,8 @@ def check_paths_are_private(
         if any(unignored_inside_a_working_copy(path) for path in candidates):
             message = (
                 f'{name}, or a file the run writes beside it, is inside a git '
-                'working copy that does not ignore it; move it or add its '
-                'folder to .gitignore'
+                'working copy that does not ignore it or already tracks it; move '
+                'it, add its folder to .gitignore, or take it out of the index '
+                'with `git rm --cached`'
             )
             raise ConfigError(message)

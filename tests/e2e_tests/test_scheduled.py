@@ -366,6 +366,42 @@ def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene, ignored: str)
     assert 'paths.ledger' in ran.last_line
 
 
+@pytest.mark.parametrize(
+    'name',
+    [
+        f'ledger.sqlite.{ACCOUNT}.waits.json',
+        f'ledger.sqlite.{ACCOUNT}.scheduled.json',
+        f'locks/{ACCOUNT}.scheduled.lock',
+        f'locks/{ACCOUNT}.lock',
+    ],
+)
+def test_a_file_git_tracks_already_is_refused_whatever_is_ignored(
+    scene: Scene, name: str
+):
+    """The rules ignore the whole folder, but the index has the file with the id."""
+
+    def git(*arguments: str) -> None:
+        subprocess.run(['git', *arguments], cwd=scene.folder, check=True)  # noqa: S603, S607 - git from the PATH, as the program uses it
+
+    git('init', '-q')
+    (scene.folder / '.gitignore').write_text('/sim/\n/paper.toml\n/state/\n')
+    path = scene.folder / 'state' / name
+    path.parent.mkdir(parents=True)
+    path.write_text('')
+    git('add', '-f', '--', str(path))
+
+    ran = scene.run('scheduled')
+
+    assert ran.status == 2
+    assert 'already tracks it' in ran.last_line
+    assert ACCOUNT not in ran.output
+    assert str(scene.folder) not in ran.output
+    assert sent_orders(scene.sim) == []
+    git('rm', '-q', '--cached', '--', str(path))
+    path.unlink()
+    assert scene.run('scheduled').status == 0
+
+
 def test_an_unattended_live_batch_is_stopped_at_the_approval(
     scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):

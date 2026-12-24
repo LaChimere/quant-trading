@@ -190,25 +190,36 @@ run approves the rule's batch itself. A tick with nothing to start prints nothin
 
 **When IB Gateway is not logged in.** Its port is then closed. Before each attempt the
 tick looks at the port. While it refuses the connection or does not answer, the job waits:
-no attempt is used, the account's lock is not taken, and every tick looks again. Log in
-at any time before the job's last moment and it runs within five minutes, with all its
+no attempt is used, the account's lock is not taken, and every tick looks again. After a
+login the job starts with the next tick, at most five minutes later, with all its
 attempts, and counts as on time.
 
-| Job | Starts | Last moment |
-|---|---|---|
-| `settle` | 09:41 ET on a session | the close, 16:00 or 13:00 ET |
-| `run` | 16:12 ET, or 13:12 after an early close | its cutoff before the next open, 09:28 ET with `cutoff_lead_seconds = 120` |
-| the last retry for a late dividend | 08:00 ET on the day of the next open | the same cutoff, less the send margin |
+**Log in before the time in the third column.** The last column is not a time to log in
+by: the next tick may come too late for it.
+
+| Job | Starts | Log in before | Has to be done before |
+|---|---|---|---|
+| `settle` | 09:41 ET on a session | 15:50 ET, or 12:50 on a day with an early close | the close |
+| `run` | 16:12 ET, or 13:12 after an early close | 09:17 ET on the day of the next open | its cutoff, 09:28 ET with `cutoff_lead_seconds = 120` |
+| the last retry for a late dividend | 08:00 ET on the day of the next open | 09:17 ET | the same cutoff |
+
+The time to log in by leaves one tick of five minutes, five minutes for the job and the
+send margin. An earlier login also leaves room for a retry, which comes 30 minutes after
+a failure.
 
 The log says once that a job waits, when the port is open again, and what was missed.
 `status` shows a wait that is under way. `paper-readiness` shows how many waits there
 were, how long they took in all and which was the longest. A wait changes no check; a
-missed job is a failed one for check 3. The waits are in `<ledger>.<account>.waits.json`
-beside the ledger. Move that file along with the ledger.
+missed job is a failed one for check 3. When the ledger cannot take the miss at once, the
+report says that it is not in the ledger yet, and later ticks write it. The waits are in
+`<ledger>.<account>.waits.json` beside the ledger. Move that file along with the ledger.
 
 Only a closed port waits. When the Gateway is logged in but has lost its connection to
-IB, or its port answers and the API does not, the attempt fails and counts: three
-attempts, 30 minutes apart, and then nothing more for that job.
+IB, when its port answers and the API does not, or when it manages another account, the
+attempt fails and counts: three attempts, 30 minutes apart, and then nothing more for
+that job. Write `gateway.host` as an IPv4 address, such as `127.0.0.1`. A name can stand
+for several addresses; when all of them refuse, the connection does not say so clearly
+enough to be taken for a closed port, and an attempt can be used up.
 
 Manual targets use interactive `run`. Once the owner logs in to the paper
 Gateway, the agent can verify the account, review the report and approve the
@@ -262,8 +273,8 @@ Only the owner logs in. Three things make the Gateway ask for it:
   Put the restart outside the times of the table above. In that trial it was 22:45 ET.
 - **The week.** IB lets the credentials expire [every Sunday at 01:00
   ET](https://www.ibkrguides.com/traderworkstation/auto-restart-considerations.htm).
-  The first login after that must be by hand. Do it before Monday 09:28 ET: that is the
-  last moment of Friday's `run`, if it still waits.
+  The first login after that must be by hand. Do it before Monday 09:17 ET, in time for
+  Friday's `run` if it still waits.
 - **The same user name elsewhere.** After a login to IB's website with the user name of
   the running Gateway, the Gateway cannot reconnect by itself. Create the Flex queries
   below first and log in to the Gateway afterwards.

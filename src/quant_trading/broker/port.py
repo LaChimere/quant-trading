@@ -38,6 +38,19 @@ class BrokerError(RuntimeError):
     """
 
 
+class PortClosedError(BrokerError):
+    """The connection failed before the API was reached; nothing was asked of IB.
+
+    Only a connection that was refused, or that got no answer in time, counts.
+    A failure whose stage is not known is a plain `BrokerError`.
+    """
+
+    def __init__(self, message: str, reason: str) -> None:
+        """Remember what the port did, such as `refused the connection`."""
+        super().__init__(message)
+        self.reason = reason
+
+
 class StaleCompletedOrderError(BrokerError):
     """An open-order record obscured a completion on this connection."""
 
@@ -196,12 +209,16 @@ class Broker(Protocol):
 
         Only a refused connection and one without an answer count: a Gateway
         that is logged out or not running. Anything else is for `connect` to
-        report. Nothing is sent, and no connection stays open.
+        report. Nothing is sent, and no connection stays open. It describes
+        the port now, and never what an earlier connection failed on.
         """
         ...
 
     def connect(self) -> None:
-        """Connect, and refuse unless IB manages exactly the bound account."""
+        """Connect, and refuse unless IB manages exactly the bound account.
+
+        Raises `PortClosedError` when the API was not reached.
+        """
         ...
 
     def disconnect(self) -> None:

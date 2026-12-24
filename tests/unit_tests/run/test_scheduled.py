@@ -87,6 +87,18 @@ def test_a_job_can_start_until_the_close_or_the_cutoff():
         assert found.latest == latest
 
 
+def test_the_owner_is_told_a_time_that_leaves_a_tick_and_time_to_finish():
+    """Five minutes to the next tick, five for the job, and a run's send margin."""
+    margin = timedelta(seconds=30)
+    for moment, login_by in (
+        (at(MONDAY, '09:41'), at(MONDAY, '15:50')),
+        (at(MONDAY, '16:12'), at(TUESDAY, '09:17:30')),
+    ):
+        found = due(moment)
+        assert found is not None
+        assert found.login_by(margin) == login_by
+
+
 def test_a_weekly_strategy_runs_only_after_the_last_session_of_its_week():
     """On a Monday evening the weekly rebalance's cutoff has passed: no run."""
     assert due(at(MONDAY, '16:30'), Frequency.WEEKLY) is None

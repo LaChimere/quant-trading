@@ -153,8 +153,8 @@ class Ending:
     """A bar or an event of the evaluation day was seen to be missing on the way."""
     evaluated: bool = False
     """A rule evaluation completed, as distinct from a settle-only exit."""
-    unconnected: bool = False
-    """The command had the account's lock and never got a connection to IB."""
+    port_closed: str = ''
+    """What the port did to the command's first connection, when that got no further."""
 
 
 @dataclass(slots=True)

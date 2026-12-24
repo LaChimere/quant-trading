@@ -79,8 +79,13 @@ from quant_trading.run.config import (
 from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
 from quant_trading.run.rebalance import Context, connect
 from quant_trading.run.schedule import Frequency, exchange_sessions
-from quant_trading.run.scheduled import RUN_AFTER_CLOSE, SETTLE_AFTER_OPEN, Job
-from quant_trading.run.waits import WaitsFileError, read_waits, summary, waits_path
+from quant_trading.run.scheduled import (
+    RUN_AFTER_CLOSE,
+    SETTLE_AFTER_OPEN,
+    Job,
+    waits_path,
+)
+from quant_trading.run.waits import WaitsFileError, read_waits, summary
 lazy from quant_trading.common.records import DailyValue
 lazy from quant_trading.ledger.performance import Comparison, Execution, Prices
 lazy from quant_trading.ledger.store import PaperJob
