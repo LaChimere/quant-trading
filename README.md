@@ -113,9 +113,9 @@ The ETF is first bought at the next weekly check. A batch then sells or buys, ne
 When something is left to do, the next run after a session's close prepares it. The rule
 sends nothing while IB lists an order the program did not send, or shares the ledger cannot
 explain; the run's report says what to do. A change of the strategy, the instruments, the
-limits, the timing or the data checks ends what is unfinished until the next weekly check,
-also when it is taken back; the cap, the version, the paths, the connection and the
-reports may change. Look for `needs the owner` in the log and in the reports: buys failed on three
+limits, the timing, the `[data]` values or `flex.period_days` ends what is unfinished until
+the next weekly check, also when it is taken back; the cap, the version, the paths, the
+connection, the reports and the Activity query may change. Look for `needs the owner` in the log and in the reports: buys failed on three
 sessions, or a rotation was not continued. Without the table the rule holds SPY with the whole capital, or
 cash.
 
