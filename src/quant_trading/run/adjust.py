@@ -8,8 +8,10 @@ the ledger and IB agree on every position afterwards, so a mistyped number
 is refused and not stored.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+lazy from datetime import date
 
+from quant_trading.broker.flex import REPORT_ZONE
 from quant_trading.common.checks import MAX_SHARES
 from quant_trading.ledger.reconcile import (
     cash_is_a_difference,
@@ -25,6 +27,7 @@ from quant_trading.run.rebalance import (
     say_settled,
     settled_ending,
 )
+from quant_trading.run.schedule import exchange_sessions
 from quant_trading.run.settle import CASH_BELOW_ZERO, recover
 lazy from quant_trading.ledger.store import Difference
 
@@ -48,6 +51,7 @@ class Request:
     """Per contract id, the signed change in the shares the ledger counts."""
     closes: tuple[int, ...] = ()
     """The numbers of the differences this explains."""
+    day: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +146,7 @@ def _propose(context: Context, request: Request) -> _Proposal:
 def _confirmed(context: Context, request: Request, proposal: _Proposal) -> bool:
     """Show what will be recorded and ask the owner to type the word."""
     say = context.console.say
+    say(f'event session: {request.day} ET')
     say(f'to record, for good: {request.kind}; evidence: {request.evidence}')
     for line in proposal.lines:
         say(f'change: {line}')
@@ -187,6 +192,7 @@ def _record(context: Context, request: Request) -> None:
             contract,
             shares,
             request.evidence,
+            note=f'event day {request.day}',
         )
 
     events = [event(contract, shares) for contract, shares in request.changes]
@@ -233,8 +239,12 @@ def _adjust(context: Context, request: Request) -> Ending:
 
 def adjust(context: Context, request: Request) -> Ending:
     """Run the `adjust` command."""
+    today = context.now().astimezone(REPORT_ZONE).date()
+    day = request.day or today
+    if day > today or not exchange_sessions(day, day):
+        return Ending(2, 'usage: specify a non-future trading session with --day')
     connect(context)
     try:
-        return _adjust(context, request)
+        return _adjust(context, replace(request, day=day))
     finally:
         context.ports.broker.disconnect()

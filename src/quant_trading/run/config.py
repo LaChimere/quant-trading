@@ -1,17 +1,18 @@
 """Read one account's configuration file (design section 4.7).
 
-One TOML file per account, every value required and none with a default in
-the code. Amounts and rates are written as text, because a TOML number would
+One TOML file per account. Only the Activity report is optional.
+Amounts and rates are written as text, because a TOML number would
 arrive as a float. The file's version and hash go into every batch.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -100,6 +101,24 @@ class Instrument:
 
 
 @dataclass(frozen=True, slots=True)
+class Reserve:
+    """The instrument that holds the capital the signal keeps out of the strategy's own.
+
+    Design section 4.2. Weights are shares of the capital.
+    """
+
+    contract_id: int
+    hold_weight: Decimal
+    """The strategy's instrument while the signal says hold; it is 0 otherwise."""
+    hold_reserve_weight: Decimal
+    """This instrument while the signal says hold."""
+    out_reserve_weight: Decimal
+    """This instrument while the signal says to be out."""
+    band: Decimal
+    """A weekly check leaves weights alone that are off by this much or less."""
+
+
+@dataclass(frozen=True, slots=True)
 class Strategy:
     """The one moving-average strategy of the MVP (D14)."""
 
@@ -110,6 +129,8 @@ class Strategy:
     order_type: str
     time_in_force: str
     """Both as the ledger names them; the run builds the order terms from them."""
+    reserve: Reserve | None
+    """None holds the whole capital in the instrument, or cash."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +162,49 @@ class Config:
     history_years: int
     check_limits: CheckLimits
     flex_period_days: int
+    activity_query_id: str | None = field(default=None, repr=False)
+
+    @property
+    def trading_hash(self) -> str:
+        """Identify the trading settings, the capital cap included.
+
+        The four weeks of paper evidence start again when they change
+        (section 7.1): results under another cap are results of another size.
+        """
+        return self._settings_hash(cap=True)
+
+    @property
+    def decision_hash(self) -> str:
+        """Identify the same settings without the capital cap.
+
+        The batches of one rotation share it (section 4.2). A new cap is a new
+        limit for the same decision, so a rotation goes on under it.
+        """
+        return self._settings_hash(cap=False)
+
+    def _settings_hash(self, *, cap: bool) -> str:
+        """Hash what decides on trades: not the version, reports, paths or connection.
+
+        How far back the Trade Confirmation query reaches does count: a
+        shorter reach skips comparisons that would have stopped a run.
+        """
+        limits = asdict(self.limits)
+        limits.pop('instruments')  # Already represented by the sorted instrument list.
+        fields = (
+            asdict(self.strategy),
+            [
+                asdict(item)
+                for item in sorted(self.instruments, key=lambda item: item.contract_id)
+            ],
+            *([self.capital_cap] if cap else []),
+            limits,
+            asdict(self.timing),
+            asdict(self.check_limits),
+            self.history_years,
+            self.flex_period_days,
+        )
+        data = json.dumps(fields, sort_keys=True, default=_setting)
+        return hashlib.sha256(data.encode()).hexdigest()
 
     def instrument(self, contract_id: int) -> Instrument:
         """Return a configured instrument."""
@@ -149,6 +213,11 @@ class Config:
                 return instrument
         message = f'instrument {contract_id} is not in the configuration'
         raise ConfigError(message)
+
+
+def _setting(value: object) -> str:
+    """Compare numeric settings by value, independent of TOML decimal spelling."""
+    return str(value.normalize()) if isinstance(value, Decimal) else str(value)
 
 
 class _Table:
@@ -202,6 +271,9 @@ class _Table:
             raise ConfigError(message)
         return amount
 
+    def has(self, key: str) -> bool:
+        return key in self._values
+
     def table(self, key: str) -> _Table:
         return _Table(f'{self._name}.{key}', self.value(key, dict))
 
@@ -218,6 +290,13 @@ class _Table:
                 f'{self._name} has unknown keys: {", ".join(sorted(self._values))}'
             )
             raise ConfigError(message)
+
+    def optional_query_id(self) -> str | None:
+        """Defer a bad Activity ID to the importer so it cannot block trading."""
+        value = self._values.pop('activity_query_id', None)
+        if value is None:
+            return None
+        return str(value) if type(value) in (str, int) else ''
 
 
 _KINDS: dict[type, str] = {
@@ -254,6 +333,30 @@ def _gateway(table: _Table) -> Gateway:
     return gateway
 
 
+def _reserve(table: _Table) -> Reserve:
+    reserve = Reserve(
+        contract_id=require_contract_id(
+            'strategy.reserve.contract_id', table.value('contract_id', int)
+        ),
+        hold_weight=table.amount('hold_weight', above_zero=True),
+        hold_reserve_weight=table.amount('hold_reserve_weight', above_zero=True),
+        out_reserve_weight=table.amount('out_reserve_weight', above_zero=True),
+        band=table.amount('band', above_zero=True),
+    )
+    table.done()
+    if (
+        reserve.hold_weight + reserve.hold_reserve_weight > 1
+        or reserve.out_reserve_weight > 1
+        or reserve.band >= 1
+    ):
+        message = (
+            'strategy.reserve: the weights of one signal must add up to 1 at most, '
+            'and the band must be below 1'
+        )
+        raise ConfigError(message)
+    return reserve
+
+
 def _strategy(table: _Table) -> Strategy:
     try:
         frequency = Frequency(table.text('frequency'))
@@ -269,8 +372,17 @@ def _strategy(table: _Table) -> Strategy:
         frequency=frequency,
         order_type=table.text('order_type'),
         time_in_force=table.text('time_in_force'),
+        reserve=_reserve(table.table('reserve')) if table.has('reserve') else None,
     )
     table.done()
+    if strategy.reserve is not None:
+        if strategy.reserve.contract_id == strategy.contract_id:
+            message = 'strategy.reserve.contract_id must not be the strategy instrument'
+            raise ConfigError(message)
+        if strategy.frequency is not Frequency.WEEKLY:
+            # The days between two weekly checks belong to the follow-up batch.
+            message = 'strategy.reserve needs a weekly strategy.frequency'
+            raise ConfigError(message)
     if (strategy.order_type, strategy.time_in_force) not in _ORDER_TERMS:
         message = (
             'strategy.order_type and strategy.time_in_force must be one of: '
@@ -373,6 +485,9 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     if strategy.contract_id not in listed:
         message = 'strategy.contract_id is not one of the instruments'
         raise ConfigError(message)
+    if strategy.reserve is not None and strategy.reserve.contract_id not in listed:
+        message = 'strategy.reserve.contract_id is not one of the instruments'
+        raise ConfigError(message)
     capital = root.table('capital')
     capital_cap = capital.amount('cap', above_zero=True)
     capital.done()
@@ -394,6 +509,7 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
     history_years, check_limits = _data(root.table('data'))
     flex = root.table('flex')
     flex_period_days = flex.whole('period_days', minimum=1, maximum=366)
+    activity_query_id = flex.optional_query_id()
     flex.done()
     root.done()
     return Config(
@@ -412,6 +528,7 @@ def _build(root: _Table, base: Path, file_hash: str) -> Config:
         history_years=history_years,
         check_limits=check_limits,
         flex_period_days=flex_period_days,
+        activity_query_id=activity_query_id,
     )
 
 
@@ -635,18 +752,19 @@ def check_paths_are_private(
     ticks = (
         [
             paths.locks / 'x.scheduled.lock',
-            paths.locks / 'x.scheduled.json',
-            paths.locks / '.x.scheduled.json.y.partial',
         ]
         if scheduled
         else []
     )
+    state = paths.ledger.with_name(f'{paths.ledger.name}.x.scheduled.json')
+    states = [state, state.with_name(f'.{state.name}.y.partial')] if scheduled else []
     log = [paths.reports / 'scheduled.log'] if scheduled else []
     named = {
         'the configuration file': [config_file.resolve()],
         'paths.ledger': [
             paths.ledger,
             paths.ledger.with_name(f'{paths.ledger.name}-journal'),
+            *states,
         ],
         'paths.locks': [paths.locks / 'x.lock', *ticks],
         'paths.snapshots': [

@@ -11,6 +11,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+from collections import Counter
 from datetime import UTC, date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -18,19 +19,42 @@ from typing import Any
 
 import pytest
 
+from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import cli, scheduled
 from quant_trading.run.config import Config, Mode
 from quant_trading.run.lock import RunLock
 from quant_trading.run.rebalance import Ending
 from tests.e2e_tests import command
-from tests.e2e_tests.scenario import ACCOUNT, ROOT, SPY, Ran, Scene, eastern, rising
+from tests.e2e_tests.scenario import (
+    ACCOUNT,
+    QQQ,
+    ROOT,
+    SECOND_INSTRUMENT,
+    SPY,
+    Ran,
+    Scene,
+    eastern,
+    rising,
+)
 from tests.e2e_tests.sim import CRASH_STATUS, YAHOO, run_auction, sent_orders
 from tests.e2e_tests.test_rebalance import OPEN, SHARES, batch_state, order_state
+from tests.e2e_tests.test_reserve import run_with
 
 FRIDAY, SATURDAY, MONDAY = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
 BATCH = 'qt-paper-20261204-1'
 ORDER = f'{BATCH}-1'
+BASELINE_READS = {
+    'connect': 1,
+    'account_summary': 4,
+    'open_orders': 3,
+    'completed_orders': 1,
+    'executions': 1,
+    'positions': 3,
+    'daily_bars': 2,
+    'trading_hours': 1,
+}
+"""What a tick that sends reads from IB, at commit 51b51b8."""
 
 
 @pytest.fixture
@@ -42,9 +66,14 @@ def scene(tmp_path: Path) -> Scene:
     return scene
 
 
+def attempts_file(scene: Scene) -> Path:
+    """Return where the attempts file of the scene's account is, beside the ledger."""
+    return scheduled.attempts_path(scene.folder / 'state' / 'ledger.sqlite', ACCOUNT)
+
+
 def attempts(scene: Scene) -> dict[str, dict[str, object]]:
     """Return the attempts file of the scene's account."""
-    path = scene.folder / 'state' / 'locks' / f'{ACCOUNT}.scheduled.json'
+    path = attempts_file(scene)
     return json.loads(path.read_text(encoding='utf-8'))
 
 
@@ -145,9 +174,8 @@ def test_a_live_configuration_is_never_scheduled(scene: Scene):
 
 def test_a_broken_attempts_file_stops_the_tick(scene: Scene):
     """A file it cannot read is not taken as empty: that could start a job twice."""
-    locks = scene.folder / 'state' / 'locks'
-    locks.mkdir(parents=True)
-    (locks / f'{ACCOUNT}.scheduled.json').write_text('not json')
+    attempts_file(scene).parent.mkdir()
+    attempts_file(scene).write_text('not json')
 
     ran = scene.run('scheduled')
 
@@ -176,7 +204,7 @@ def test_a_tick_that_finds_another_running_starts_nothing(scene: Scene):
 
     assert (ran.status, ran.output) == (0, '')
     assert sent_orders(scene.sim) == []
-    assert not (locks / f'{ACCOUNT}.scheduled.json').exists()
+    assert not attempts_file(scene).exists()
 
 
 def test_the_retry_gap_counts_from_the_end_of_the_failed_attempt(
@@ -323,17 +351,18 @@ def test_an_interrupted_attempt_counts_its_gap_from_the_interruption(
 
 
 def test_the_tick_files_are_judged_only_for_the_tick(scene: Scene):
-    """A locks folder that ignores only lock files still serves the other commands."""
+    """An ignore list that names the ledger alone still serves the other commands."""
     ignore = scene.folder / '.gitignore'
     subprocess.run(['git', 'init', '-q', str(scene.folder)], check=True)  # noqa: S603, S607 - git from the PATH, as the program uses it
     ignore.write_text(
-        '/sim/\n/paper.toml\n/state/*\n!/state/locks/\n/state/locks/*.lock\n'
+        '/sim/\n/paper.toml\n/state/locks/\n/state/reports/\n/state/snapshots/\n'
+        '/state/ledger.sqlite\n/state/ledger.sqlite-journal\n'
     )
 
     assert scene.run('settle').status == 0
     ran = scene.run('scheduled')
     assert ran.status == 2
-    assert 'paths.locks' in ran.last_line
+    assert 'paths.ledger' in ran.last_line
 
 
 def test_an_unattended_live_batch_is_stopped_at_the_approval(
@@ -705,10 +734,13 @@ def test_exchange_open_controls_the_retry_across_dst_and_christmas(
 def test_old_attempts_keep_their_budget(
     scene: Scene, capsys: pytest.CaptureFixture[str], count: int
 ):
-    """An old record has no evidence of a dividend failure, even on December 18."""
+    """An old record has no evidence of a dividend failure, even on December 18.
+
+    Earlier versions kept it with the locks; it is taken over from there.
+    """
     locks = scene.folder / 'state/locks'
     locks.mkdir(parents=True)
-    path = scheduled.attempts_path(locks, ACCOUNT)
+    path = scheduled.former_attempts_path(locks, ACCOUNT)
     old: dict[str, object] = {
         'day': str(EVALUATION),
         'count': count,
@@ -737,7 +769,7 @@ def test_pending_retry_cannot_move_to_another_fill_or_evaluation(
     pending = records['run']['pending']
     assert isinstance(pending, dict)
     pending['fill'] = '2026-12-22'
-    path = scheduled.attempts_path(delayed.folder / 'state/locks', ACCOUNT)
+    path = attempts_file(delayed)
     path.write_text(json.dumps(records))
     delayed.set_clock(eastern(FILL, '08:00'))
     assert tick(delayed, capsys).output == ''
@@ -749,3 +781,51 @@ def test_pending_retry_cannot_move_to_another_fill_or_evaluation(
     ran = tick(delayed, capsys)
     assert 'run for 2026-12-24, attempt 1 of 3' in ran.output
     assert sent_orders(delayed.sim) == []
+
+
+def test_an_instrument_that_was_taken_out_is_still_waited_for(tmp_path: Path):
+    """Its dividend stopped the first attempt; removing it does not settle that."""
+    scene = Scene(tmp_path, second_instrument=True)
+    scene.set_clock(eastern(FRIDAY, '16:12'))
+    scene.set_closes(rising(FRIDAY))
+    state = scene.ib
+    state.bars[QQQ, Series.ADJUSTED_LAST] = [
+        Bar(bar.day, price, price, price, price)
+        for bar in state.bars[QQQ, Series.ADJUSTED_LAST]
+        for price in (bar.close * Decimal('0.99') if bar.day < FRIDAY else bar.close,)
+    ]
+    scene.change_ib(state)
+    assert scene.run('scheduled').status == 1
+    text = scene.config.read_text(encoding='utf-8')
+    scene.config.write_text(text.replace(SECOND_INSTRUMENT, ''), encoding='utf-8')
+    scene.set_clock(eastern(FRIDAY, '16:42'))
+
+    ran = scene.run('scheduled')
+
+    assert ran.status == 1
+    assert 'a data check failed' in ran.last_line
+    assert sent_orders(scene.sim) == []
+
+
+def test_the_rule_without_a_reserve_reads_ib_no_more_often_than_it_did(scene: Scene):
+    """A read more is a read that can fail; the counts are those of 2026-12-22."""
+    seen: Counter[str] = Counter()
+
+    ran = run_with(scene, {}, seen=seen)
+
+    assert ran.last_line == f'sent: batch {BATCH}, 1 orders acknowledged'
+    assert seen == BASELINE_READS
+
+
+def test_settling_without_a_reserve_asks_nothing_of_the_calendar(scene: Scene):
+    """A lead no run could use never kept `settle` from working, and still does not."""
+    assert scene.run('scheduled').status == 0
+    text = scene.config.read_text(encoding='utf-8')
+    scene.config.write_text(
+        text.replace('cutoff_lead_seconds = 120', 'cutoff_lead_seconds = 86400'),
+        encoding='utf-8',
+    )
+    run_auction(scene.sim, at=eastern(MONDAY, '09:30'), price=OPEN)
+    scene.set_clock(eastern(MONDAY, '09:41'))
+
+    assert scene.run('settle').last_line == 'settled: nothing is left open'

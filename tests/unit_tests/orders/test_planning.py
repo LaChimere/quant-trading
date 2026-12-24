@@ -1307,3 +1307,59 @@ def test_generated_accounts_match_an_independent_reference():
 
     # Every rule was reached often enough for the comparison to mean something.
     assert all(count >= 25 for count in seen.values()), seen
+
+
+# Sells first: a batch of the rule never sells and buys.
+
+
+def first_sells(targets: Any, positions: Any, **changes: Any) -> OrderPlan:
+    """Plan with the buys held back while something is to be sold."""
+    return plan_orders(
+        targets=targets,
+        positions=positions,
+        working_buys={},
+        working_sells={},
+        prices=PRICES,
+        cash=Decimal(100_000),
+        limits=limits(**changes),
+        sells_first=True,
+    )
+
+
+def test_a_buy_waits_while_something_is_to_be_sold():
+    """Cash would cover it; the sell has to fill first all the same."""
+    result = first_sells({AAA: 0, BBB: 10}, {AAA: 10})
+
+    assert sent(result) == [Order(AAA, Side.SELL, 10)]
+    assert left_out(result) == [Order(BBB, Side.BUY, 10)]
+    assert reasons(result, BBB)[0].startswith('waits for a later batch')
+
+
+def test_a_buy_goes_out_when_nothing_is_to_be_sold():
+    """The flag alone holds nothing back."""
+    result = first_sells({AAA: 10, BBB: 10}, {AAA: 10})
+
+    assert sent(result) == [Order(BBB, Side.BUY, 10)]
+
+
+def test_a_buy_waits_for_a_sell_that_a_check_blocked():
+    """What was to be sold is still held, so the buy would come on top of it."""
+    result = first_sells(
+        {AAA: 0, BBB: 10},
+        {AAA: 100},
+        precautionary_limit=100 * PRICES[AAA] - 1,
+        per_order_cap=100 * PRICES[AAA] - 1,
+    )
+
+    assert sent(result) == []
+    assert left_out(result) == [Order(AAA, Side.SELL, 100), Order(BBB, Side.BUY, 10)]
+
+
+def test_a_sell_too_small_to_trade_does_not_hold_a_buy_back():
+    """It would do so in every batch to come."""
+    result = first_sells(
+        {AAA: 9, BBB: 10}, {AAA: 10}, minimum_trade_value=PRICES[AAA] + 1
+    )
+
+    assert sent(result) == [Order(BBB, Side.BUY, 10)]
+    assert left_out(result) == [Order(AAA, Side.SELL, 1)]

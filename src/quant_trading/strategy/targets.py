@@ -8,11 +8,12 @@ as the final answer (2026-12-11). Replacing it means replacing
 `sizing_capital`; nothing else depends on how the amount was found.
 """
 
+import dataclasses
 import decimal
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
-lazy from collections.abc import Iterable, Mapping
+lazy from collections.abc import Iterable, Mapping, Set
 
 from quant_trading.common.checks import (
     EXACT,
@@ -106,6 +107,149 @@ def target_shares(
                 raise ValueError(message)
             targets.append(Target(strategy_id, contract_id, quantity, price))
     return targets
+
+
+def needs_rebalance(
+    weights: Iterable[Weight],
+    held: Mapping[int, int],
+    prices: Mapping[int, Decimal],
+    *,
+    capital: Decimal,
+    band: Decimal,
+) -> bool:
+    """Tell whether the holdings of one strategy are to be brought to its weights.
+
+    They are when an instrument that should be held is not, or one that
+    should not be is; and when the value of one, as a share of the capital,
+    is off its weight by more than the band. A difference of exactly the
+    band is left alone.
+    """
+    with decimal.localcontext(EXACT):
+        for item in weights:
+            shares = held.get(item.contract_id, 0)
+            if bool(shares) != bool(item.weight):
+                return True
+            value = shares * _price(prices, item.contract_id)
+            if abs(value - item.weight * capital) > band * capital:
+                return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class Room:
+    """What limits the buys of a batch of the rule."""
+
+    invested: Decimal
+    """The most that the holdings may be worth after the batch."""
+    prices: Mapping[int, Decimal]
+    """What a share uses of it: the price it is bought at, or the highest in doubt."""
+    cash_buffer_rate: Decimal
+    minimum_trade_value: Decimal
+
+
+def is_reached(
+    targets: Iterable[Target], held: Mapping[int, int], *, minimum_trade_value: Decimal
+) -> bool:
+    """Tell whether the holdings are a batch's targets, or too near them to trade.
+
+    A last share of what should be gone is never too near.
+    """
+    with decimal.localcontext(EXACT):
+        for target in targets:
+            off = abs(target.quantity - held.get(target.contract_id, 0))
+            exits = target.quantity == 0
+            if off and (exits or off * target.price >= minimum_trade_value):
+                return False
+    return True
+
+
+def weekly_goal(
+    now: Iterable[Target], to_buy: Iterable[Target], held: Mapping[int, int]
+) -> list[Target]:
+    """Return the weights' targets, sold down to at one price and bought up to at another.
+
+    `now` are the targets at the current prices, and `to_buy` those at the
+    prices shares are bought at, which are the same or higher. What is held
+    between the two is left alone: a price in doubt limits what is bought
+    and sells nothing.
+    """
+    goal: list[Target] = []
+    for current, buying in zip(now, to_buy, strict=True):
+        shares = held.get(current.contract_id, 0)
+        if shares < buying.quantity:
+            goal.append(buying)
+        else:
+            kept = min(shares, max(current.quantity, buying.quantity))
+            goal.append(dataclasses.replace(current, quantity=kept))
+    return goal
+
+
+def follow_up_goal(
+    now: Iterable[Target],
+    to_buy: Iterable[Target],
+    held: Mapping[int, int],
+    earlier: Mapping[int, int],
+    *,
+    partly_bought: Set[int],
+) -> list[Target]:
+    """Return what is left to reach of an earlier batch's targets.
+
+    `now` and `to_buy` are the weights' targets of `weekly_goal`, and
+    `earlier` the targets of that batch, one for each of the same
+    instruments. An instrument held beyond its earlier target is sold down
+    to it, and one that has reached it is left alone: a price that moved
+    since starts no trade. One held below it is bought up to its target of
+    today, or to its earlier one when part of it has been bought already.
+    """
+    goal: list[Target] = []
+    for current, buying in zip(now, to_buy, strict=True):
+        key = current.contract_id
+        shares, before = held.get(key, 0), earlier[key]
+        wanted = min(buying.quantity, before) if key in partly_bought else None
+        wanted = buying.quantity if wanted is None else wanted
+        if shares < before and shares < wanted:
+            goal.append(dataclasses.replace(buying, quantity=wanted))
+        else:
+            goal.append(dataclasses.replace(current, quantity=min(shares, before)))
+    return goal
+
+
+def within_room(
+    goal: Iterable[Target], held: Mapping[int, int], room: Room
+) -> list[Target]:
+    """Return the goal with its buys cut to what the capital leaves for them.
+
+    Whatever stays in the account uses the capital, at the room's prices.
+    That is all that is held, except what a sell big enough to be sent
+    takes away; the buys then wait for a later batch, which counts again
+    what is held by then. A sell or a buy too small to be sent is left out,
+    so its target is what is held.
+    """
+    goal = list(goal)
+    minimum = room.minimum_trade_value
+    shares = {item.contract_id: held.get(item.contract_id, 0) for item in goal}
+    with decimal.localcontext(EXACT):
+        for target in goal:
+            excess = shares[target.contract_id] - target.quantity
+            sent = target.quantity == 0 or excess * target.price >= minimum
+            if excess > 0 and sent:
+                shares[target.contract_id] = target.quantity
+        worth = sum(
+            (shares[item.contract_id] * room.prices[item.contract_id] for item in goal),
+            Decimal(0),
+        )
+        for target in goal:
+            left = max(Decimal(0), room.invested - worth)
+            price = room.prices[target.contract_id]
+            fits = int(left // (price * (_ONE + room.cash_buffer_rate)))
+            count = min(fits, target.quantity - shares[target.contract_id])
+            if count > 0 and count * target.price >= minimum:
+                shares[target.contract_id] += count
+                worth += count * price
+    return [
+        dataclasses.replace(target, quantity=shares[target.contract_id])
+        for target in goal
+    ]
 
 
 def _key(item: Weight, seen: set[tuple[str, int]]) -> tuple[str, int]:

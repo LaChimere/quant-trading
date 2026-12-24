@@ -12,6 +12,7 @@ from quant_trading.run import config as config_module
 from quant_trading.run.config import (
     ConfigError,
     Mode,
+    Reserve,
     check_paths_are_private,
     load_config,
 )
@@ -218,3 +219,93 @@ def test_a_check_that_cannot_run_does_not_pass(
     monkeypatch.setattr(config_module, '_GIT_SECONDS', 0.2)
     with pytest.raises(ConfigError, match='TimeoutExpired'):
         check_paths_are_private(copy, config)
+
+
+RESERVE = """\
+[strategy.reserve]
+contract_id = 2
+hold_weight = "0.90"
+hold_reserve_weight = "0.09"
+out_reserve_weight = "0.99"
+band = "0.05"
+
+[capital]"""
+WITH_RESERVE = GOOD.replace('[capital]', RESERVE).replace(
+    '[strategy]',
+    '[[instruments]]\ncontract_id = 2\nyahoo_symbol = "SGOV"\n'
+    'nautilus_instrument = "SGOV.ARCA"\n\n[strategy]',
+)
+
+
+def test_the_reserve_is_read_and_may_be_left_out(tmp_path: Path):
+    """A file without the table keeps the rule of the whole capital or cash."""
+    assert load_config(write(tmp_path)).strategy.reserve is None
+
+    reserve = load_config(write(tmp_path, WITH_RESERVE)).strategy.reserve
+
+    assert reserve == Reserve(
+        2, Decimal('0.90'), Decimal('0.09'), Decimal('0.99'), Decimal('0.05')
+    )
+
+
+@pytest.mark.parametrize(
+    ('old', 'new', 'says'),
+    [
+        ('band = "0.05"\n', '', 'strategy.reserve.band is missing'),
+        ('band = "0.05"', 'band = "0"', 'band must be more than zero'),
+        ('band = "0.05"', 'band = "1"', 'the band must be below 1'),
+        ('hold_weight = "0.90"', 'hold_weight = "0.92"', 'add up to 1 at most'),
+        ('= "0.99"', '= "1.01"', 'add up to 1 at most'),
+        ('band = "0.05"', 'band = "0.05"\nx = 1', 'unknown keys: x'),
+        ('reserve]\ncontract_id = 2', 'reserve]\ncontract_id = 3', 'not one of the'),
+        (
+            'reserve]\ncontract_id = 2',
+            f'reserve]\ncontract_id = {SPY}',
+            'must not be the strategy instrument',
+        ),
+        ('frequency = "weekly"', 'frequency = "daily"', 'needs a weekly'),
+    ],
+)
+def test_a_reserve_that_does_not_add_up_is_refused(
+    tmp_path: Path, old: str, new: str, says: str
+):
+    """Every value is required once the table is there."""
+    assert old in WITH_RESERVE
+
+    with pytest.raises(ConfigError, match=says):
+        load_config(write(tmp_path, WITH_RESERVE.replace(old, new)))
+
+
+@pytest.mark.parametrize(
+    ('old', 'new', 'same'),
+    [
+        ('cap = "20000"', 'cap = "5000"', True),
+        ('version = 1', 'version = 2', True),
+        ('band = "0.05"', '# a remark\nband = "0.05"', True),
+        ('band = "0.05"', 'band = "0.050"', True),
+        ('period_days = 30', 'period_days = 30\nactivity_query_id = "7"', True),
+        ('period_days = 30', 'period_days = 31', False),
+        ('request_seconds = 5', 'request_seconds = 6', True),
+        ('band = "0.05"', 'band = "0.06"', False),
+        ('hold_weight = "0.90"', 'hold_weight = "0.80"', False),
+        (f'window = {WINDOW}', 'window = 6', False),
+        ('yahoo_symbol = "SGOV"', 'yahoo_symbol = "BIL"', False),
+        ('per_order_cap = "25000"', 'per_order_cap = "26000"', False),
+    ],
+)
+def test_the_two_hashes_cover_what_decides_on_trades_and_differ_by_the_cap(
+    tmp_path: Path, old: str, new: str, *, same: bool
+):
+    """A rotation goes on under another cap; what decides no trade does not count.
+
+    The four weeks of paper evidence go by the same settings and the cap.
+    """
+    assert WITH_RESERVE.count(old) == 1
+    before = load_config(write(tmp_path, WITH_RESERVE))
+
+    after = load_config(write(tmp_path, WITH_RESERVE.replace(old, new)))
+
+    assert (after.decision_hash == before.decision_hash) is same
+    evidence = same and not old.startswith('cap')
+    assert (after.trading_hash == before.trading_hash) is evidence
+    assert after.trading_hash != after.decision_hash

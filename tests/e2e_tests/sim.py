@@ -203,12 +203,13 @@ def run_auction(
     folder: Path,
     *,
     at: datetime,
-    price: Decimal,
+    price: Decimal | dict[int, Decimal],
     fills: dict[str, int] | None = None,
 ) -> None:
     """Let the simulated IB finish every open order, as an opening auction does.
 
-    An order fills in full unless `fills` names fewer shares for its
+    `price` is one for every instrument, or one per contract id. An order
+    fills in full unless `fills` names fewer shares for its
     reference; what does not fill is cancelled by IB. Positions and cash
     follow the fills. A completed order carries no client id, which is the
     less helpful of the two things IB may do (design section 4.7).
@@ -219,6 +220,7 @@ def run_auction(
     for order in state.open_orders:
         filled = (fills or {}).get(order.order_ref, order.quantity)
         sign = 1 if order.side is Side.BUY else -1
+        paid = price if isinstance(price, Decimal) else price[order.contract_id]
         if filled:
             state.executions.append(
                 BrokerExecution(
@@ -231,13 +233,13 @@ def run_auction(
                     side=order.side,
                     quantity=filled,
                     cumulative_quantity=filled,
-                    price=price,
+                    price=paid,
                     at=at,
                 )
             )
             held = state.positions.get(order.contract_id, 0) + sign * filled
             state.positions[order.contract_id] = held
-            cash -= sign * filled * price
+            cash -= sign * filled * paid
         status = 'Filled' if filled == order.quantity else 'Cancelled'
         state.completed_orders.append(
             dataclasses.replace(

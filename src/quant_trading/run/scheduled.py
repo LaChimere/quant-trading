@@ -194,8 +194,17 @@ def next_attempt(previous: Attempts | None, due: Due, now: datetime) -> Attempts
     return Attempts(due.day, previous.count + 1, now, done=False, pending=pending)
 
 
-def attempts_path(locks: Path, account: str) -> Path:
-    """Return the account's attempts file, beside its run lock."""
+def attempts_path(ledger: Path, account: str) -> Path:
+    """Return the account's attempts file, beside its ledger.
+
+    What was tried belongs to the ledger it was tried with: a retry that
+    waits for a dividend stays bound to it when another folder changes.
+    """
+    return ledger.with_name(f'{ledger.name}.{account}.scheduled.json')
+
+
+def former_attempts_path(locks: Path, account: str) -> Path:
+    """Return where earlier versions kept the attempts file, beside the run lock."""
     return locks / f'{account}.scheduled.json'
 
 

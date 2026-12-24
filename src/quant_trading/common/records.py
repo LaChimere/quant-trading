@@ -2,8 +2,67 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-lazy from datetime import datetime
+lazy from datetime import date, datetime
 lazy from decimal import Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class Distribution:
+    """An accrual or cash booking. A refund keeps the reference IB supplied."""
+
+    contract: int
+    kind: str
+    value_date: date
+    dividend: Decimal
+    withholding: Decimal
+    ex_date: date | None = None
+    pay_date: date | None = None
+    action: str = ''
+    transaction: str = ''
+    original: str = ''
+    code: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class Commission:
+    """One Activity execution's signed USD charge and link to its order."""
+
+    contract: int
+    execution: str
+    order: str
+    amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class DailyValue:
+    """One paper session in USD. Retain Flex signs, including tax refunds."""
+
+    day: date
+    opening: Decimal
+    nav: Decimal
+    cash: Decimal
+    stock: Decimal
+    commissions: Decimal
+    dividends: Decimal
+    withholding: Decimal
+    flows: Decimal
+    interest: Decimal
+    dividend_change: Decimal
+    interest_change: Decimal
+    ex_contracts: frozenset[int] | None
+    """Held contracts going ex-dividend, or None if the section was omitted."""
+    distributions: tuple[Distribution, ...] = ()
+    fees: tuple[Commission, ...] = ()
+    capital: Decimal | None = None
+    """The configured cap when the statement was first attributed."""
+    generated: datetime | None = None
+    interest_balance: Decimal | None = None
+    dividend_balance: Decimal | None = None
+    cash_section: bool = False
+    trades_section: bool = False
+    asset_transfer: Decimal | None = None
+    limit: Decimal | None = None
+    """Dated configured limit. Capital holds the actual available amount."""
 
 
 @dataclass(frozen=True, slots=True)

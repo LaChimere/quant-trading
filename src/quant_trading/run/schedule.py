@@ -5,6 +5,7 @@ close and the fill session's submit cutoff. Sessions, holidays and early closes
 come from an exchange calendar. All times are timezone-aware.
 """
 
+import itertools
 from dataclasses import dataclass
 from datetime import UTC, date, timedelta
 from enum import StrEnum
@@ -209,6 +210,26 @@ def current_rebalance(
         raise ValueError(message)
     return rebalance_window(
         now, sessions_near(now), frequency=frequency, cutoff_lead=cutoff_lead
+    )
+
+
+def weekly_evaluation_day(day: date) -> date:
+    """Return the latest weekly evaluation day at or before a session's day."""
+    sessions = exchange_sessions(day - _LOOK_BACK, day + _LOOK_AHEAD)
+    return max(
+        session.day
+        for session, following in itertools.pairwise(sessions)
+        if session.day <= day and _week(following.day) != _week(session.day)
+    )
+
+
+def next_weekly_evaluation_day(day: date) -> date:
+    """Return the first weekly evaluation day after a session's day."""
+    sessions = exchange_sessions(day, day + _LOOK_AHEAD + _LOOK_AHEAD)
+    return min(
+        session.day
+        for session, following in itertools.pairwise(sessions)
+        if session.day > day and _week(following.day) != _week(session.day)
     )
 
 

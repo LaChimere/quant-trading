@@ -1028,3 +1028,29 @@ def test_an_empty_series_from_ib_stops_the_run_before_anything_is_stored(scene: 
     assert ran.last_line == f'stopped: IB returned an empty series for instrument {SPY}'
     assert 'Traceback' not in ran.output
     assert not list((scene.folder / 'state' / 'snapshots').glob('*.parquet'))
+
+
+def test_without_a_reserve_the_capital_is_the_net_value_ib_reports(scene: Scene):
+    """Interest owed counts, as it always did: 44 shares are wanted and cash is short.
+
+    The reserve's rule leaves it out (section 4.2), and would buy 43 here.
+    """
+    state = scene.ib
+    state.summary = dataclasses.replace(
+        state.summary,
+        total_cash=Decimal(19000),
+        net_liquidation=Decimal(19060),
+    )
+    scene.change_ib(state)
+
+    ran = scene.run()
+
+    assert ran.last_line.startswith(f'nothing to do: batch {BATCH} has no order')
+    ledger = scene.ledger()
+    try:
+        assert ledger.batch(BATCH).capital == Decimal(19060)
+        assert [target.quantity for target in ledger.targets(BATCH)] == [44]
+    finally:
+        ledger.close()
+    assert 'buy 44 of contract' in scene.report(BATCH)
+    assert sent_orders(scene.sim) == []

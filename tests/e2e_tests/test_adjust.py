@@ -50,6 +50,8 @@ def adjust(
     """Run `adjust` and type the answer, the word by default."""
     return scene.run(
         'adjust',
+        '--day',
+        str(FRIDAY),
         '--kind',
         kind,
         '--evidence',
@@ -205,6 +207,8 @@ def test_a_position_that_changed_during_the_question_leaves_the_ledger(scene: Sc
     scene.run()
     process = scene.start_until_asked(
         'adjust',
+        '--day',
+        str(FRIDAY),
         '--kind',
         'opening position',
         '--evidence',
@@ -277,6 +281,8 @@ def test_two_changes_are_recorded_together_or_not_at_all(tmp_path: Path):
     assert alone.status == 1
     ran = scene.run(
         'adjust',
+        '--day',
+        str(FRIDAY),
         '--kind',
         'merger',
         '--evidence',
@@ -448,7 +454,7 @@ def test_an_input_that_ends_records_nothing(scene: Scene):
     scene.run()
 
     ran = scene.run(
-        'adjust', '--kind', 'opening position', '--evidence', EVIDENCE,
+        'adjust', '--day', str(FRIDAY), '--kind', 'opening position', '--evidence', EVIDENCE,
         '--change', f'{SPY}=+{HELD}', '--closes', '1',
     )  # fmt: skip
 
@@ -482,7 +488,7 @@ def test_an_interrupt_at_the_question_records_nothing(scene: Scene):
     holds_at_ib(scene, SPY, HELD)
     scene.run()
     waiting = scene.start_until_asked(
-        'adjust', '--kind', 'opening position', '--evidence', EVIDENCE,
+        'adjust', '--day', str(FRIDAY), '--kind', 'opening position', '--evidence', EVIDENCE,
         '--change', f'{SPY}=+{HELD}', '--closes', '1',
     )  # fmt: skip
     waiting.send_signal(signal.SIGINT)
@@ -524,3 +530,32 @@ def test_status_counts_the_adjustment_events(scene: Scene):
         in shown.output.splitlines()
     )
     assert shown.last_line.startswith('status: nothing blocks a new batch')
+
+
+def test_weekend_requires_an_explicit_session_and_keeps_the_entry_time(scene: Scene):
+    """Saturday entry must name the actual trading session."""
+    holds_at_ib(scene, SPY, 1)
+    scene.run()
+    args = (
+        'adjust',
+        '--kind',
+        'transfer',
+        '--evidence',
+        EVIDENCE,
+        '--change',
+        f'{SPY}=+1',
+        '--closes',
+        '1',
+    )
+    missing = scene.run(*args, answers='adjust\n')
+    assert missing.status != 0
+    assert '--day' in missing.output
+    assert scene.run(*args, '--day', str(SATURDAY), answers='adjust\n').status != 0
+    assert scene.run(*args, '--day', str(FRIDAY), answers='adjust\n').status == 0
+    ledger = scene.ledger()
+    try:
+        (event,) = ledger.adjustments(ACCOUNT)
+        assert event.at == eastern(SATURDAY, '12:00')
+        assert str(FRIDAY) in event.note
+    finally:
+        ledger.close()

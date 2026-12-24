@@ -1568,9 +1568,24 @@ def test_the_tables_do_not_change_without_a_new_schema_version():
     """
     digest = hashlib.sha256(ledger_module.SCHEMA.encode()).hexdigest()
 
+    assert hashlib.sha256(ledger_module.ORIGINAL_SCHEMA.encode()).hexdigest() == (
+        '30ff18a2c6675a10be3d9aede438b79941dce23caf09374c9ed23520771f4572'
+    )
+    assert hashlib.sha256(ledger_module.SUMMARY_SCHEMA.encode()).hexdigest() == (
+        '2f63435753d10fdf4187de7ef176d9c1e9fbcd3d1823a6d4660dda151eac0b77'
+    )
+    assert hashlib.sha256(ledger_module.DETAIL_SCHEMA.encode()).hexdigest() == (
+        '4496c40a5ae2815e3f7c4a96f08bc17147c97db9f02aeafacee5ce88f63eb544'
+    )
+    assert hashlib.sha256(ledger_module.VALIDATED_SCHEMA.encode()).hexdigest() == (
+        '266d6fa8bda20f3a6a8ecd61a86a3da064b642747fec0b818fd8b666c96b3b30'
+    )
+    assert hashlib.sha256(ledger_module.AUDITED_SCHEMA.encode()).hexdigest() == (
+        '12318e539c48963b7fbdbb685627ea4ad63b6f9b9e97f9314eb9189db3f7f655'
+    )
     assert (SCHEMA_VERSION, digest) == (
-        1,
-        '30ff18a2c6675a10be3d9aede438b79941dce23caf09374c9ed23520771f4572',
+        6,
+        '0d5e9568ca444629478f5888a7ce23a85beab143ba5afd2a59b4d0f1f952b988',
     )
 
 
@@ -1821,3 +1836,20 @@ def test_a_refused_adjustment_leaves_nothing_behind(
     assert ledger.adjustments(ACCOUNT) == []
     assert ledger.adjustments(OTHER_ACCOUNT) == []
     assert len(ledger.open_differences(ACCOUNT)) == 1
+
+
+def test_a_note_on_a_batch_is_an_event_that_changes_no_state(ledger: Ledger):
+    """A clock that went back does not put it before what it is about."""
+    ledger.create_batch(new_batch(), at=NOW)
+
+    ledger.note_on_batch('b1', 'something to remember', at=NOW - timedelta(days=1))
+
+    first, noted = ledger.batch_events('b1')
+    assert (noted.at, noted.state, noted.note) == (
+        first.at,
+        first.state,
+        'something to remember',
+    )
+    assert ledger.batch('b1').state is BatchState.PREPARED
+    with pytest.raises(LedgerError):
+        ledger.note_on_batch('unknown', 'x', at=NOW)

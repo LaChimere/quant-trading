@@ -47,6 +47,8 @@ class BatchReport:
     window: RebalanceWindow
     account: Account
     signal: MovingAverageSignal
+    basis: str
+    """What the targets follow besides the signal; empty when there is nothing to add."""
     capital: Decimal
     targets: Sequence[Target]
     plan: OrderPlan
@@ -172,6 +174,7 @@ def batch_report(report: BatchReport) -> str:
             f'{signal.window}-day average: {signal.average:.6f}; '
             f'{"above" if signal.above else "not above"}'
         ),
+        *([f'- {report.basis}'] if report.basis else []),
         f'- Capital for share counts: {report.capital:f}',
         *(targets or ['- No targets.']),
         '',
@@ -202,6 +205,42 @@ def append_section(path: Path, title: str, lines: Iterable[str]) -> None:
     """Append a section, such as the decision or how the batch ended, to a report."""
     with path.open('a', encoding='utf-8', newline='\n') as file:
         file.write(f'\n## {title}\n\n' + '\n'.join(lines) + '\n')
+
+
+OUTSIDE_HELP = (
+    'Nothing here ends by itself, and a day has three attempts at most.',
+    (
+        'Look at the account at IB: which order is open or which trade was made, and '
+        'whose it is. Cancel an open order that is not wanted, or let it end.'
+    ),
+    (
+        'Then run `settle`. It names a position the ledger cannot explain; record that '
+        'trade with `adjust`.'
+    ),
+    (
+        'Run `status`: its last line says whether anything still blocks a new batch. '
+        'The rule goes on with the next run that is due.'
+    ),
+)
+"""What the operator does when something in the account is not the program's."""
+
+
+def stop_report(at: datetime, reasons: Iterable[str]) -> str:
+    """Return the report of a run that stopped on what others did in the account."""
+    return '\n'.join(
+        [
+            '# Run stopped by activity outside the program',
+            '',
+            f'- Time: {eastern(at)}',
+            '- No batch was prepared and nothing was sent.',
+            *(f'- {reason}' for reason in reasons),
+            '',
+            '## What to do',
+            '',
+            *(f'- {step}' for step in OUTSIDE_HELP),
+            '',
+        ]
+    )
 
 
 def run_report(evaluation_day: object, checks: dict[int, CheckOutcome]) -> str:
