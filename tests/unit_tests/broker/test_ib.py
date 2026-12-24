@@ -1,13 +1,18 @@
 """The ib_async broker against a made-up Gateway (design section 4.8).
 
-Nothing here connects anywhere. ib_async's own record types are built by
+Nothing here connects anywhere but to a socket of its own. ib_async's own record types are built by
 hand, with invented values, in the shape ib_async 3.1 hands them over.
 """
 
+import asyncio
 import dataclasses
 import inspect
+import socket
+import threading
+import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
@@ -26,6 +31,7 @@ from ib_async import (
     StartupFetchNONE,
     Trade,
 )
+from ib_async import connection as ib_connection
 from ib_async.objects import CommissionReport
 from ib_async.order import OrderState
 
@@ -45,6 +51,7 @@ from quant_trading.broker.port import (
     BrokerError,
     BrokerExecution,
     BrokerOrder,
+    PortClosedError,
 )
 from quant_trading.data.snapshots import Bar, Series
 from quant_trading.orders.planning import Side
@@ -214,6 +221,11 @@ class FakeGateway:
     def called(self, name: str) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
         """Return the arguments of every call of one method."""
         return [(args, named) for called, args, named in self.calls if called == name]
+
+    @property
+    def client(self) -> SimpleNamespace:
+        """Answer as ib_async does after a connection that got past the port."""
+        return SimpleNamespace(conn=SimpleNamespace(numMsgSent=1))
 
     def connect(self, *arguments: Any, **named: Any) -> None:
         """Record the connection."""
@@ -1381,3 +1393,137 @@ def test_hours_it_cannot_read_are_a_broker_error(changes: dict[str, Any]):
 
     with pytest.raises(BrokerError, match='trading hours'):
         broker.trading_hours(SPY)
+
+
+def test_the_port_is_looked_at_without_a_connection_to_the_api():
+    """A server that never speaks counts as open; the port after it is closed."""
+    with socket.create_server(('127.0.0.1', 0)) as server:
+        port = server.getsockname()[1]
+        broker = IbBroker(Connection('127.0.0.1', port, 17, ACCOUNT, 1, 1))
+        assert broker.closed_port() == ''
+        accepted, _ = server.accept()
+        with accepted:
+            accepted.settimeout(1)
+            assert accepted.recv(1) == b'', 'nothing is sent, and it is closed'
+
+    assert broker.closed_port() == 'refused the connection'
+
+
+class Addresses:
+    """Hosts and sockets that behave as a test says, one address after another."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *does: object) -> None:
+        """Take what each address does: an error, seconds of silence, both, or nothing."""
+        self.now, self._left, self._does = 0.0, 0.0, list(does)
+        monkeypatch.setattr(socket, 'getaddrinfo', self._found)
+        monkeypatch.setattr(socket, 'socket', self._made)
+        monkeypatch.setattr(time, 'monotonic', lambda: self.now)
+
+    def _made(self, *_kind: object) -> Addresses:
+        return self
+
+    def _found(self, *_asked: object, **_kind: object) -> list[tuple[object, ...]]:
+        return [(0, 0, 0, '', (str(index), 1)) for index in range(len(self._does))]
+
+    def close(self) -> None:
+        """Close."""
+
+    def settimeout(self, seconds: float) -> None:
+        """Remember the budget."""
+        self._left = seconds
+
+    def connect(self, address: tuple[str, int]) -> None:
+        """Do what this address does."""
+        does = self._does[int(address[0])]
+        parts = cast('tuple[object, ...]', does if isinstance(does, tuple) else (does,))
+        for part in parts:
+            if isinstance(part, float):
+                self.now += min(part, self._left)
+                if part > self._left:
+                    raise TimeoutError
+            elif isinstance(part, BaseException):
+                raise part
+
+
+@pytest.mark.parametrize(
+    ('does', 'said'),
+    [
+        ((ConnectionRefusedError(),), 'refused the connection'),
+        (
+            (ConnectionRefusedError(), ConnectionRefusedError()),
+            'refused the connection',
+        ),
+        ((ConnectionRefusedError(), None), ''),
+        ((99.0,), 'did not answer within 10 s'),
+        ((99.0, None), 'did not answer within 10 s'),
+        ((6.0, None), ''),
+        (((6.0, ConnectionRefusedError()), 6.0), 'did not answer within 10 s'),
+        ((OSError(65, 'No route to host'),), ''),
+        ((ConnectionRefusedError(), OSError(65, 'No route to host')), ''),
+    ],
+)
+def test_only_a_refusal_and_silence_are_a_closed_port(
+    monkeypatch: pytest.MonkeyPatch, does: tuple[object, ...], said: str
+):
+    """The addresses share one budget, as they do for ib_async's connection."""
+    Addresses(monkeypatch, *does)
+
+    assert IbBroker(CONNECTION).closed_port() == said
+
+
+def attempt(port: int) -> BrokerError:
+    """Connect with ib_async itself and return how that failed."""
+    with pytest.raises(BrokerError) as raised:
+        IbBroker(Connection('127.0.0.1', port, 17, ACCOUNT, 1, 1)).connect()
+    return raised.value
+
+
+def test_a_refused_connection_is_told_from_a_silent_api():
+    """Real sockets: nothing listens; a server says nothing; a server hangs up."""
+    with socket.create_server(('127.0.0.1', 0)) as server:
+        port = server.getsockname()[1]
+        silent = attempt(port)
+        assert 'TimeoutError' in str(silent)
+        assert not isinstance(silent, PortClosedError)
+
+        def hang_up() -> None:
+            for _ in range(2):
+                server.accept()[0].close()
+
+        ends = threading.Thread(target=hang_up)
+        ends.start()
+        dropped = attempt(port)
+        ends.join()
+        assert not isinstance(dropped, PortClosedError)
+
+    refused = attempt(port)
+    assert isinstance(refused, PortClosedError)
+    assert refused.reason == 'refused the connection'
+
+
+@pytest.mark.parametrize(
+    ('error', 'reason'),
+    [
+        (None, 'did not answer within 1 s'),
+        (ConnectionRefusedError(), 'refused the connection'),
+        (ConnectionResetError(), None),
+        (OSError('Multiple exceptions: refused, refused'), None),
+    ],
+)
+def test_the_stage_of_a_failed_connection_is_the_librarys(
+    monkeypatch: pytest.MonkeyPatch, error: OSError | None, reason: str | None
+):
+    """What fails before TCP is up is the port's only when it says so clearly."""
+
+    async def connect(*_arguments: object) -> None:
+        if error is not None:
+            raise error
+        await asyncio.sleep(9)
+
+    monkeypatch.setattr(ib_connection.Connection, 'connectAsync', connect)
+
+    failed = attempt(1)
+
+    assert isinstance(failed, PortClosedError) is (reason is not None)
+    if isinstance(failed, PortClosedError):
+        assert failed.reason == reason

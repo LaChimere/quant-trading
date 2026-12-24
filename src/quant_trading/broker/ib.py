@@ -9,7 +9,9 @@ makes it raise instead.
 """
 
 import logging
-from contextlib import suppress
+import socket
+import time
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -40,6 +42,7 @@ from quant_trading.broker.port import (
     BrokerExecution,
     BrokerOrder,
     ListedOrder,
+    PortClosedError,
     StaleCompletedOrderError,
     require_years,
 )
@@ -344,6 +347,36 @@ def hours_from(details: ContractDetails) -> TradingHours:
         raise BrokerError(message) from None
 
 
+_REFUSED = 'refused the connection'
+
+
+def _silent(seconds: float) -> str:
+    return f'did not answer within {seconds:g} s'
+
+
+def _closed_port(host: str, port: int, seconds: float) -> str:
+    """Try a host's addresses as asyncio does for ib_async: in turn, in one budget."""
+    deadline = time.monotonic() + seconds
+    reasons: set[str] = set()
+    for address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return _silent(seconds)
+        try:
+            with closing(socket.socket(*address[:3])) as probe:
+                probe.settimeout(left)
+                probe.connect(address[4])
+        except ConnectionRefusedError:
+            reasons.add(_REFUSED)
+        except TimeoutError:
+            return _silent(seconds)
+        except OSError:
+            reasons.add('')
+        else:
+            return ''
+    return _REFUSED if reasons == {_REFUSED} else ''
+
+
 def _connected(connection: Connection, given: IB | None) -> IB:
     """Connect without fetching anything and check the managed accounts.
 
@@ -370,6 +403,14 @@ def _connected(connection: Connection, given: IB | None) -> IB:
         )
     except (OSError, TimeoutError) as error:
         message = f'cannot connect to IB ({type(error).__name__})'
+        # ib_async sends its greeting as soon as TCP is up, and waits for the
+        # API only after it. Without one the failure was the port's.
+        if ib.client.conn.numMsgSent == 0:
+            if isinstance(error, ConnectionRefusedError):
+                raise PortClosedError(message, _REFUSED) from None
+            if isinstance(error, TimeoutError):
+                silent = _silent(connection.connect_seconds)
+                raise PortClosedError(message, silent) from None
         raise BrokerError(message) from None
     managed = ib.managedAccounts()
     if managed != [connection.account]:
@@ -409,6 +450,14 @@ class IbBroker:
         self._connection = connection
         self._given = gateway
         self._ib: IB | None = None
+
+    def closed_port(self) -> str:
+        """Open a plain connection to the port and close it again."""
+        asked = self._connection
+        try:
+            return _closed_port(asked.host, asked.port, asked.connect_seconds)
+        except OSError:
+            return ''
 
     def connect(self) -> None:
         """Connect without fetching anything, then check the managed accounts."""

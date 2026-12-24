@@ -34,6 +34,10 @@ CHRISTMAS_EVE = date(2026, 12, 24)
 """The exchange closes at 13:00 on 2026-12-24 and stays closed on the 25th."""
 
 
+ANY = datetime(2026, 1, 1, tzinfo=ET)
+"""A job's last moment is not compared; it has a test of its own."""
+
+
 def at(day: date, clock: str) -> datetime:
     """Return a moment on `day`, given as New York time."""
     return datetime.combine(day, time.fromisoformat(clock), tzinfo=ET)
@@ -50,18 +54,18 @@ def due(moment: datetime, frequency: Frequency = Frequency.DAILY) -> Due | None:
     ('moment', 'expected'),
     [
         (at(MONDAY, '09:40'), None),
-        (at(MONDAY, '09:41'), Due(Job.SETTLE, MONDAY)),
-        (at(MONDAY, '15:59'), Due(Job.SETTLE, MONDAY)),
+        (at(MONDAY, '09:41'), Due(Job.SETTLE, MONDAY, ANY)),
+        (at(MONDAY, '15:59'), Due(Job.SETTLE, MONDAY, ANY)),
         (at(MONDAY, '16:00'), None),
         (at(MONDAY, '16:11'), None),
-        (at(MONDAY, '16:12'), Due(Job.RUN, MONDAY)),
-        (at(TUESDAY, '03:00'), Due(Job.RUN, MONDAY)),
-        (at(TUESDAY, '09:27'), Due(Job.RUN, MONDAY)),
+        (at(MONDAY, '16:12'), Due(Job.RUN, MONDAY, ANY)),
+        (at(TUESDAY, '03:00'), Due(Job.RUN, MONDAY, ANY)),
+        (at(TUESDAY, '09:27'), Due(Job.RUN, MONDAY, ANY)),
         (at(TUESDAY, '09:28'), None),
-        (at(date(2026, 12, 12), '12:00'), Due(Job.RUN, FRIDAY)),
+        (at(date(2026, 12, 12), '12:00'), Due(Job.RUN, FRIDAY, ANY)),
         (at(CHRISTMAS_EVE, '13:11'), None),
-        (at(CHRISTMAS_EVE, '13:12'), Due(Job.RUN, CHRISTMAS_EVE)),
-        (at(date(2026, 12, 25), '09:45'), Due(Job.RUN, CHRISTMAS_EVE)),
+        (at(CHRISTMAS_EVE, '13:12'), Due(Job.RUN, CHRISTMAS_EVE, ANY)),
+        (at(date(2026, 12, 25), '09:45'), Due(Job.RUN, CHRISTMAS_EVE, ANY)),
     ],
 )
 def test_jobs_fall_due_by_the_exchange_calendar(moment: datetime, expected: Due | None):
@@ -69,17 +73,43 @@ def test_jobs_fall_due_by_the_exchange_calendar(moment: datetime, expected: Due 
     assert due(moment) == expected
 
 
+def test_a_job_can_start_until_the_close_or_the_cutoff():
+    """That is how long it waits for a Gateway that is logged out."""
+    for moment, latest in (
+        (at(MONDAY, '09:41'), at(MONDAY, '16:00')),
+        (at(MONDAY, '16:12'), at(TUESDAY, '09:28')),
+        (at(FRIDAY, '16:12'), at(MONDAY, '09:28')),
+        (at(CHRISTMAS_EVE, '09:41'), at(CHRISTMAS_EVE, '13:00')),
+        (at(CHRISTMAS_EVE, '13:12'), at(date(2026, 12, 28), '09:28')),
+    ):
+        found = due(moment)
+        assert found is not None
+        assert found.latest == latest
+
+
+def test_the_owner_is_told_a_time_that_leaves_a_tick_and_time_to_finish():
+    """Five minutes to the next tick, five for the job, and a run's send margin."""
+    margin = timedelta(seconds=30)
+    for moment, login_by in (
+        (at(MONDAY, '09:41'), at(MONDAY, '15:50')),
+        (at(MONDAY, '16:12'), at(TUESDAY, '09:17:30')),
+    ):
+        found = due(moment)
+        assert found is not None
+        assert found.login_by(margin) == login_by
+
+
 def test_a_weekly_strategy_runs_only_after_the_last_session_of_its_week():
     """On a Monday evening the weekly rebalance's cutoff has passed: no run."""
     assert due(at(MONDAY, '16:30'), Frequency.WEEKLY) is None
-    assert due(at(FRIDAY, '16:12'), Frequency.WEEKLY) == Due(Job.RUN, FRIDAY)
-    assert due(at(MONDAY, '09:41'), Frequency.WEEKLY) == Due(Job.SETTLE, MONDAY)
+    assert due(at(FRIDAY, '16:12'), Frequency.WEEKLY) == Due(Job.RUN, FRIDAY, ANY)
+    assert due(at(MONDAY, '09:41'), Frequency.WEEKLY) == Due(Job.SETTLE, MONDAY, ANY)
 
 
 def test_the_time_zone_of_the_moment_does_not_matter():
     """The same instant in Tokyo time finds the same job."""
     tokyo = at(MONDAY, '16:12').astimezone(ZoneInfo('Asia/Tokyo'))
-    assert due(tokyo) == Due(Job.RUN, MONDAY)
+    assert due(tokyo) == Due(Job.RUN, MONDAY, ANY)
 
 
 def test_a_moment_without_a_time_zone_is_refused():
@@ -94,7 +124,7 @@ def test_a_moment_without_a_time_zone_is_refused():
 
 
 NOW = at(MONDAY, '16:12')
-RUN_MONDAY = Due(Job.RUN, MONDAY)
+RUN_MONDAY = Due(Job.RUN, MONDAY, ANY)
 
 
 @pytest.mark.parametrize(

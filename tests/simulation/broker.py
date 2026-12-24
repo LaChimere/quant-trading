@@ -294,6 +294,10 @@ class SimulatedBroker:
             raise BrokerError(message)
         return state
 
+    def closed_port(self) -> str:
+        """Say what is on the simulated port; the state file is always there."""
+        return ''
+
     def connect(self) -> None:
         """Connect, and refuse unless the simulated IB manages exactly the account."""
         if self._connected:

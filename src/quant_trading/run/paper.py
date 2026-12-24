@@ -79,7 +79,13 @@ from quant_trading.run.config import (
 from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
 from quant_trading.run.rebalance import Context, connect
 from quant_trading.run.schedule import Frequency, exchange_sessions
-from quant_trading.run.scheduled import RUN_AFTER_CLOSE, SETTLE_AFTER_OPEN, Job
+from quant_trading.run.scheduled import (
+    RUN_AFTER_CLOSE,
+    SETTLE_AFTER_OPEN,
+    Job,
+    waits_path,
+)
+from quant_trading.run.waits import WaitsFileError, read_waits, summary
 lazy from quant_trading.common.records import DailyValue
 lazy from quant_trading.ledger.performance import Comparison, Execution, Prices
 lazy from quant_trading.ledger.store import PaperJob
@@ -722,6 +728,14 @@ def _comparison(
     return '\n'.join(lines)
 
 
+def _gateway(config: Config, now: datetime) -> list[str]:
+    """Report how often the schedule waited for the Gateway; no check goes by it."""
+    try:
+        return summary(read_waits(waits_path(config.paths.ledger, config.account)), now)
+    except WaitsFileError as error:
+        return [f'Gateway waits: {UNKNOWN} | {error}']
+
+
 def _commissions(evidence: Evidence) -> str:
     """Compare what IB charged with the one-way cost the backtests assume."""
     charged = -sum((row.commissions for row in evidence.values), Decimal(0))
@@ -1242,6 +1256,7 @@ def _readiness(
         if count:
             lines[index] += f' | 含人工确认 {count} 项'
     lines.append(_commissions(evidence))
+    lines.extend(_gateway(config, now))
     return '\n'.join([header, *lines, *_confirmation_lines(evidence)])
 
 
