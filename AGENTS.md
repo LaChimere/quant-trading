@@ -53,6 +53,13 @@ approve rule batches automatically.
 
 ## Authority and approval
 
+The owner delegated decisions about research use of data after 2020-12-31
+to the project lead on 2026-12-25. Follow [section 2 of the design](docs/design.md#2-constraints)
+for candidates that pass the screen, studies with only recent data and
+exceptions for candidates that fail the screen. A worker may open a holdout
+only if the project lead gives written permission for that candidate in the
+task brief.
+
 The design's decisions (D1 to D17, O1 to O7) are settled. Within them, implement,
 test and verify without asking again. These stay with the owner:
 
@@ -71,7 +78,6 @@ test and verify without asking again. These stay with the owner:
 - Accounts, keys, purchases, paid data and heavy installs. List what is needed
   and what it costs first. Secrets reach the code only through environment
   variables or a git-ignored `.env`.
-- Reading data dated after 2020-12-31 in research code (design section 2).
 - Removing, relaxing or disabling a Ruff, Pyright or ty rule or a pre-commit
   hook.
 - Rewriting published history or force-pushing `main`.

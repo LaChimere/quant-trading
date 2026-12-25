@@ -29,7 +29,15 @@
 
 ## 2. Constraints
 
-- **Out-of-sample lock (O5).** Set each candidate's rules and acceptance test using data through 2020-12-31. Register them before opening the holdout. Only a candidate that passes the initial screen gets one test on data from 2021 onward. Record the result and never use that sample to revise or rerank candidates. The research loader enforces the cutoff by default. Its explicit holdout override requires owner approval.
+- **Out-of-sample lock (O5).** The project lead decides how research may use data after 2020-12-31 (section 8.4). The research loader cuts off data at that date by default. A worker may open a holdout only with the project lead's written permission for that candidate in the task brief.
+
+  Use only data through 2020-12-31 to set each candidate's rules and acceptance thresholds. The project lead decides whether to authorize each use of later data.
+
+  - **Passed the initial screen.** The lead may authorize one holdout test on data from 2021 onward.
+  - **Only recent data exist.** The lead may split the available sample into an earlier period for registration and screening and a later, sealed holdout. Fix the rules, parameters and acceptance thresholds before looking at any returns.
+  - **Failed the initial screen.** The lead may grant an exception. Before opening the holdout, the lead records the reason and acceptance thresholds in the candidate's tracking record. The lead informs the owner afterward.
+
+  In every case, register the rules, the acceptance thresholds and the checksum of those thresholds before reading any holdout data. Test each candidate only once on the holdout. Record the result and never use it to revise or rerank candidates.
 - **Screening data.** Initial screens may use unofficial free data such as Yahoo. Record coverage gaps, survivorship bias and any revisions, split or dividend adjustments that could affect the result. Operating data still follow D8 and section 4.6.
 - **Operating results.** The operating pipeline reads current data. Paper results can pass or fail a preregistered strategy against section 7.1. Never use paper or live results to select or tune strategies. Batch approval reports omit performance statistics.
 - **Tax.** Keep signed dividends and withholding, including refunds, to check whether expected refunds arrived. Earlier results exclude tax.
@@ -656,7 +664,7 @@ Reconcile the change in dividend accruals to signed gross amounts less signed ta
 | O2 | Translate auction orders in the backtest wrapper, built for strategy research and checked against prototype results (D7) | Share only the target function and compute fills outside Nautilus (common for daily strategies, first fallback); wait for upstream support; another framework |
 | O3 | The program trades in its own IBKR account | Same account with an instrument list and a capital cap; same account with the owner avoiding the program's instruments |
 | O4 | Automatic yfinance cross-check every run; unreachable only warns (section 4.6) | Manual check; another free source; no outside source |
-| O5 | The lock covers research only, enforced by the loader (section 2) | The rule without a loader; asking before every run |
+| O5 | The lock covers research only. The loader enforces it by default. The project lead decides when to override it (sections 2 and 8.4) | The rule without a loader; asking before every run |
 | O6 | A missed rebalance is skipped | Run late on the missed signal; re-evaluate on the latest close |
 | O7 | A manual target with limits for the live buy when the rule says cash (sections 4.2 and 7) | Wait for the signal to turn |
 
@@ -676,6 +684,7 @@ Built in now, to avoid a later migration:
 
 Decided since:
 - **Sells and buys in one batch** (project lead, 2026-12-23, by the owner's delegation). If a sell does not fill and the buys do, the margin account borrows up to the value of the buys. So a batch of the rule never does both: the buys go into a later batch, once the sells are final (section 4.2, reserve instrument). The alternative was one batch with both, which saves a day's interest and can borrow. A manual batch names one instrument (section 4.2, manual target).
+- **Research data after 2020-12-31** (owner delegation, 2026-12-25). The project lead decides how to use these data under O5 (section 2). Individual tests no longer require the owner's approval.
 
 Decided later:
 - **Several strategies in one account:** the allocation rule, and two strategies that want different fill timings for one instrument. Nautilus lets only one strategy claim an instrument's external orders in a netting account (`docs/concepts/execution/reconciliation.md`; b).
