@@ -29,9 +29,9 @@
 
 ## 2. Constraints
 
-- **Out-of-sample lock (O5).** The project lead decides how research may use data after 2020-12-31 (section 8.4). The research loader cuts off data at that date by default. A worker may open a holdout only with the project lead's written permission for that candidate in the task brief.
+- **Out-of-sample lock (O5).** The project lead decides how research may use data after 2020-12-31 (section 8.4). The research loader cuts off data at that date by default. A worker may read later data in research, or open a holdout, only with the project lead's written permission for that candidate in the task brief.
 
-  Use only data through 2020-12-31 to set each candidate's rules and acceptance thresholds. The project lead decides whether to authorize each use of later data.
+  Set each candidate's rules and acceptance thresholds using only data through 2020-12-31. When only recent data exist, use only the screening period defined below. The project lead decides whether to authorize each use of later data.
 
   - **Passed the initial screen.** The lead may authorize one holdout test on data from 2021 onward.
   - **Only recent data exist.** The lead may split the available sample into an earlier period for registration and screening and a later, sealed holdout. Fix the rules, parameters and acceptance thresholds before looking at any returns.
