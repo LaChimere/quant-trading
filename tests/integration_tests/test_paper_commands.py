@@ -219,6 +219,7 @@ def test_session_fault(
 
     desk.before_end.side_effect = end_session
     result = desk.run('status', code=1)
+    desk.before_end.assert_called_once()
     assert result == {
         'result': 'not_sent',
         'reason': 'paper session invalid',
@@ -238,6 +239,7 @@ def test_session_fault_after_dispatch(desk: Desk):
 
     desk.after.side_effect = lose
     result = desk.run('open', str(desk.path), code=3, writes=1)
+    desk.after.assert_called_once()
     assert result['result'] == 'unknown'
     assert result['session_fault'] == SessionFault.SERVER_LOST
     assert 'session_fault' not in desk.journal.read_text()
@@ -542,6 +544,7 @@ def test_final_read(desk: Desk, command: str, change: str):
     if command == 'reduce':
         desk.positions = {901: 4}
         desk.now = desk.now.replace(hour=10)
+    desk.inject.reset_mock()
     desk.inject.side_effect = partial(_inject, desk, change)
     args = (
         REDUCE
@@ -554,6 +557,7 @@ def test_final_read(desk: Desk, command: str, change: str):
         else 'session invalid'
     )
     result = desk.run(*args, code=1, reason=reason)
+    desk.inject.assert_called_once()
     assert ('session_fault' in result) == (reason == 'session invalid')
 
 
@@ -1169,6 +1173,7 @@ def test_loss_codes(desk: Desk, lost: int):
 
     desk.inject.side_effect = interrupt
     desk.run('open', str(desk.path), code=1, reason='session invalid')
+    desk.inject.assert_called_once()
 
 
 def test_not_before_is_inclusive(desk: Desk):
