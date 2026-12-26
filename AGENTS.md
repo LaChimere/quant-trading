@@ -30,8 +30,7 @@ targets (2026-12-15). After the owner logs in, verify that the Gateway manages
 only the configured paper account. For an interactive run, check the report
 against the intended orders and enter the batch id without asking the owner
 again. Stop on a mismatch or an unexpected prompt. Only scheduled paper runs
-approve rule batches automatically. Paper instructions (design section 4.11) are
-carried out without a separate approval, within the limits of their configuration.
+approve rule batches automatically.
 
 ## Communication
 
