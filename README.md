@@ -299,33 +299,40 @@ uv run --locked python -m quant_trading instructions --config <file>
 | `--dry-run` | Check the files, the times and the limits on a ledger of its own, without a connection |
 | `--first-run` | Create the ledger for sending **and make a pass, which can send orders**. Only for an account from which no instruction was ever sent |
 | `--halt --reason "why"` | Open nothing more and cancel opening orders. Closing orders stay and are still sent |
-| `--flatten --reason "why"` | Cancel every order of the instructions and close the positions at the market, during a session |
-| `--resume --reason "why"` | End `--halt` or `--flatten` **and make a pass, which can send orders** that are due |
-| `--settle <order reference> --filled <shares> --reason "why"` | Record that an order is over and how many shares it filled in all |
-| `--finish <instruction id> --reason "why"` | Record that nothing of an instruction is left at IB |
-| `--acknowledge --reason "why"` | End the alarms that only a person can end: IB named another account |
-| `--reset-clock --reason "why"` | Count the clock from now on |
+| `--resume --reason "why"` | End `--halt` **and make a pass, which can send orders** that are due |
+| `--acknowledge --reason "why"` | End the alarms about the system that wait for a person. Sends nothing |
+| `--close <id> --shares <n> --reason "why"` | Send **one more closing order at the market**, during the session |
+| `--finish <id> --reason "why"` | End an instruction. Refused unless IB shows no order and no share of it |
+| `--reset-clock --reason "why"` | Count the clock from now on. Sends nothing |
 
-The last four send nothing and make no pass. **Before `--first-run` and `--resume`, look at
-the files in the instruction folder:** what is due goes out.
+**Before `--first-run` and `--resume`, look at the files in the instruction folder:** what is
+due goes out.
 
-Use the last four only for what you have seen at IB:
+By itself the program sends one opening order and one closing order for an instruction, and
+nothing else. When something does not fit, it sends nothing more, keeps an alarm and waits. **A
+position can then stay open until you act**; that is on purpose (design section 4.11). For an
+instruction that is "left to a person":
 
-- `--settle`, when an alarm says that IB shows an order nowhere, or has not said how many
-  shares it filled. Look the order up in IB's order and trade records first. With a wrong
-  number the program can close too much or too little.
-- `--finish`, when IB shows no order and no share of the instruction any more, for instance
-  after you traded the rest by hand.
-- `--reset-clock`, when the clock once ran ahead and is right again. Compare it with another
-  clock. After a real step back it would let an order go out too late.
+1. Look at IB's own order and trade records, and cancel there what still works.
+2. Close what is left, in IB or with `--close`. Use `--close` only when no closing order of the
+   instruction can still fill, or the position turns around.
+3. When IB shows no order and no share of it any more, use `--finish`.
 
-| Exit status | Meaning |
-|---|---|
-| 0 | Nobody is needed |
-| 1 | Something is wrong; the heartbeat says what. It stays 1 until that is resolved |
-| 2 | Wrong options or configuration; no heartbeat is written |
-| 3 | Another process holds the account's run lock, such as the pass before. No pass was made. `--halt`, `--flatten` and `--resume` have still been recorded |
-| 4 | An alarm could not be kept or no heartbeat was written; the last line says why |
+Use `--acknowledge` after you know why IB named another account, why the connection was lost,
+or whose order or position it was. Until then nothing is sent or cancelled after session
+trouble. Use `--reset-clock` when the clock once ran ahead and is right again; compare it with
+another clock first.
+
+| Exit status | One pass, `--first-run`, `--halt`, `--resume` | `--close`, `--finish`, `--acknowledge`, `--reset-clock` |
+|---|---|---|
+| 0 | Nobody is needed | It is done. The heartbeat can still have an alarm |
+| 1 | Something is wrong; the heartbeat says what. It stays 1 until that is resolved | It was refused or stopped; the last line says which. After "the order has left", look at IB before anything else |
+| 2 | Wrong options or configuration; no heartbeat is written | The same |
+| 3 | Another process holds the account's run lock. No pass was made; `--halt` and `--resume` have still been recorded | The same; nothing was done |
+| 4 | An alarm could not be kept or no heartbeat was written; the last line says why | The same |
+
+A dry run ends with 1 when a file was refused or changed, and also when another process holds
+the lock.
 
 **Before the first pass that sends:** stop the rule's scheduled agent (`launchctl bootout`,
 above), because the rule stops at a position or an order that is not its own. Turn off the
@@ -365,8 +372,6 @@ positions = 3       # how many may be unfinished
 [closing]
 open_auction_from_minutes = 25   # before the open: an order for the opening auction
 close_auction_from_minutes = 11  # after the open: an order for the closing auction
-day_order_from_minutes = 1       # after the open: a market order for what is left
-day_order_until_minutes = 2      # before the close: no market order from here on
 ```
 
 One file holds one instruction and is named after its `id`. Write it under a name that does
@@ -405,16 +410,16 @@ digit, and does not begin with `qt-`, which the rule's orders use. Both `send_by
 must be on their session's day, at 09:26 Eastern or earlier for the opening auction and
 at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
 `send_by` must also be after the opening auction. For the closing order it is the plan: when it is
-missed, the order still goes out, and the results say so.
+missed, the order can still go out until the last moment for its auction, and the results say so.
 
 To withdraw an opening order, remove its file before the pass that would send the order
 reads the folder. Later in that pass it is too late.
 
 **The two lists.** An order that sells first is sent only when the borrow list shows three
 times its shares and is at most 30 minutes old when the order leaves. The restricted list
-only marks the result; older than a day it leaves the mark open. Whoever writes them replaces
-each file in one step. A key given twice, or a time more than two minutes ahead, refuses the
-list. `fee_rate` is the yearly rate in percent and may be left out:
+only marks the result; when it is older than a day or cannot be used, the mark stays open.
+Whoever writes them replaces each file in one step. A key given twice, a row that does not name
+its stock, or a time more than two minutes ahead refuses the list. `fee_rate` is the yearly rate in percent and may be left out:
 
 ```json
 {"schema": 1, "generated": "2026-03-03T09:00:00-05:00",
@@ -434,19 +439,20 @@ cannot be read:
 |---|---|
 | `at`, `started_at` | When the pass ended and began, Eastern |
 | `status` | 0, or 1 while anything is wrong |
-| `alarm` | Everything that is wrong, one text each, and what went wrong in this pass alone |
-| `issues` | What stays wrong until it is resolved: `key`, `since`, `text`, and `for_person` when only `--acknowledge` ends it |
-| `recent_alarms` | The alarms of the last 24 hours with their times, each at most once an hour |
-| `gateway` | `connected`, `not needed`, `failed`, or what the port did |
+| `alarm` | Everything that is wrong, one text each, until it is resolved |
+| `issues` | The same with `key`, `kind`, `since`, `text`, and `for_person` when only a person ends it: `--finish` for an instruction, `--acknowledge` for the system |
+| `recent_alarms` | The alarms that began in the last 24 hours |
+| `gateway` | Whether IB was asked: `connected`, `not needed`, `failed`, or what the port did |
+| `checked` | Whether all of IB's records were read in this pass. Only that verifies anything |
 | `clock` | `ok` or `behind` |
-| `switch` | `off`, `halt` or `flatten` |
+| `switch` | `off` or `halt` |
 | `sent`, `cancels_requested` | Orders sent and cancels asked for in this pass |
 | `waiting`, `unfinished` | How many openings are undecided, and the ids that are not finished |
 
 `issues`, `recent_alarms`, `switch`, `waiting` and `unfinished` are missing when the ledger
 could not be opened. The results file has one line of JSON for each instruction that was
 decided on; design section 4.11 says what is in it. Both files hold positions: keep them
-private.
+private. Neither holds an account id, a reason you gave or IB's own words.
 
 Keep the configuration file and everything it names outside every git working copy. The
 command refuses a path inside one, also when git ignores it. Only `paths.locks` may lie in

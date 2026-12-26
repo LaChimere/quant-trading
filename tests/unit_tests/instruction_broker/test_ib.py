@@ -3,7 +3,7 @@
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
@@ -42,6 +42,10 @@ from quant_trading.instruction_broker.port import (
 )
 from quant_trading.orders.planning import Side
 from quant_trading.run.schedule import exchange_sessions
+from tests.simulation.instruction_broker import whole
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ACCOUNT = 'DU' + '0' * 6
 CLIENT = 17
@@ -192,11 +196,14 @@ def test_changed_account_ends_session(gateway: Gateway):
         gateway.types = ['Live']
         with pytest.raises(BrokerError, match='live'):
             broker.place(REQUEST)
-        with pytest.raises(BrokerError, match='not connected'):
+        with pytest.raises(AccountMismatchError):
+            broker.open_orders()
+        gateway.types = ['INDIVIDUAL']
+        with pytest.raises(AccountMismatchError):
             broker.place(REQUEST)
     gateway.place.assert_not_called()
     assert gateway.summary.call_count == 2
-    gateway.disconnect.assert_called_once()
+    gateway.disconnect.assert_called()
 
 
 @pytest.mark.parametrize('count', [0, 2])
@@ -381,14 +388,18 @@ def test_hold_and_fill_are_fresh(gateway: Gateway):
     gateway.rows = [listed()]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         (first,) = broker.open_orders()
-        assert (first.order.status, first.why_held, first.order.filled_quantity) == (
+        assert (whole(first).status, first.why_held, whole(first).filled_quantity) == (
             'Submitted',
             'locate',
             1,
         )
         gateway.hold = None
         (second,) = broker.open_orders()
-        assert (second.order.status, second.why_held, second.order.filled_quantity) == (
+        assert (
+            whole(second).status,
+            second.why_held,
+            whole(second).filled_quantity,
+        ) == (
             'PreSubmitted',
             None,
             None,
@@ -410,7 +421,7 @@ def test_cancel_needs_own_listed_order_and_real_result(gateway: Gateway):
         with pytest.raises(BrokerError, match='cancel'):
             broker.cancel(own)
     gateway.cancel.assert_called_once()
-    assert gateway.cancel.call_args.args[0] == own.order.order_id
+    assert gateway.cancel.call_args.args[0] == whole(own).order_id
 
 
 def test_cancel_returns_the_broker_status(gateway: Gateway):
@@ -428,7 +439,7 @@ def test_cancel_returns_the_broker_status(gateway: Gateway):
         result = broker.cancel(own)
         assert [event.status for event in result.events] == ['Cancelled']
         assert result.outcome == Outcome.ACCEPTED
-        assert result.order_ref == own.order.order_ref
+        assert result.order_ref == whole(own).order_ref
 
 
 def test_failed_read_invalidates_the_previous_cancel_list(gateway: Gateway):
@@ -540,7 +551,7 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         quote = broker.availability(broker.resolve(*LISTING))
         assert broker.events() == ()
-        assert broker.system_errors() == ()
+        broker.check()
     gateway.wait.assert_called_once()
     cancel.assert_not_called()
     assert quote.errors == (Problem(354, 'no subscription'),)
@@ -606,8 +617,8 @@ def test_overlapping_live_and_list_rows(gateway: Gateway):
     gateway.rows = [listed(), replace(listed(), totalQuantity=D(11))]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         (row,) = broker.open_orders()
-        assert row.order.quantity == 11
-        assert row.order.filled_quantity == 1
+        assert whole(row).quantity == 11
+        assert whole(row).filled_quantity == 1
         assert [event.filled for event in broker.events()] == [None, D(1), None, D(1)]
         broker.cancel(row)
     gateway.cancel.assert_called_once()
@@ -634,17 +645,17 @@ def test_manual_orders_keep_separate_statuses(
     monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         manual, other, own = broker.open_orders()
-        assert (manual.order.order_id, manual.order.perm_id, manual.why_held) == (
+        assert (whole(manual).order_id, whole(manual).perm_id, manual.why_held) == (
             number,
             71,
             'locate',
         )
-        assert (other.order.perm_id, other.order.status, other.why_held) == (
+        assert (whole(other).perm_id, whole(other).status, other.why_held) == (
             72,
             'Submitted',
             '',
         )
-        assert own.order.client_id == CLIENT
+        assert whole(own).client_id == CLIENT
         broker.cancel(own)
     gateway.cancel.assert_called_once()
 
@@ -664,12 +675,12 @@ def test_latest_row_does_not_inherit_a_previous_hold(
     monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         (row,) = broker.open_orders()
-        assert row.order.status == 'Submitted'
+        assert whole(row).status == 'Submitted'
         assert row.why_held is None
-        assert row.order.filled_quantity is None
+        assert whole(row).filled_quantity is None
 
 
-def test_conflicting_permanent_ids_fail_both_lists(gateway: Gateway):
+def test_conflicting_permanent_ids_fail_the_list(gateway: Gateway):
     """The same API id must not name two distinct orders of this client."""
     gateway.rows = [listed()]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
@@ -677,8 +688,6 @@ def test_conflicting_permanent_ids_fail_both_lists(gateway: Gateway):
         gateway.rows.append(replace(listed(), permId=99))
         with pytest.raises(BrokerError, match='conflicting'):
             broker.open_orders()
-        with pytest.raises(BrokerError, match='conflicting'):
-            broker.listed_orders()
         with pytest.raises(BrokerError, match='cancel'):
             broker.cancel(own)
     gateway.cancel.assert_not_called()
@@ -698,24 +707,31 @@ def test_open_and_status_reach_library(gateway: Gateway):
         assert trade.orderStatus.status == 'Submitted'
 
 
-def test_cancel_list_tolerates_fractional_manual_order(gateway: Gateway):
-    """Reconciliation remains strict while the cancel path can reach a held order."""
+def test_an_order_that_cannot_be_read_stays_in_the_list(gateway: Gateway):
+    """Half a share ordered by hand is no missing order, and stops no cancel of ours."""
     gateway.rows = [
         replace(listed(0), orderId=0, permId=78, totalQuantity=D('0.5')),
         listed(),
     ]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
-        with pytest.raises(BrokerError, match='whole number'):
-            broker.open_orders()
-        manual, own = broker.listed_orders()
+        manual, own = broker.open_orders()
+        assert (manual.order, manual.contract_id, manual.order_ref) == (
+            None,
+            901,
+            'listed',
+        )
         with pytest.raises(BrokerError, match='cancel'):
             broker.cancel(manual)
         broker.cancel(own)
-        gateway.rows[0].account = ACCOUNT + '1'
-        with pytest.raises(BrokerError, match='account'):
-            broker.listed_orders()
     gateway.cancel.assert_called_once()
     assert gateway.cancel.call_args.args[0] == 51
+
+
+def test_a_deactivated_order_is_told_apart(gateway: Gateway):
+    """IB lists it although it does not work it."""
+    gateway.rows = [replace(listed(), deactivate=True)]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        assert broker.open_orders()[0].deactivated
 
 
 @pytest.mark.parametrize('terminal', ['Filled', 'Cancelled', 'ApiCancelled'])
@@ -734,7 +750,6 @@ def test_terminal_update_during_open_read(
     monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         assert broker.open_orders() == []
-        assert broker.listed_orders() == []
         assert broker.events()[-1].status == terminal
 
 
@@ -752,7 +767,7 @@ def test_completion_after_cancel_needs_new_connection(
     monkeypatch.setattr(gateway.ib.client, 'reqCompletedOrders', completions)
     gateway.rows = [listed()]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
-        (own,) = broker.listed_orders()
+        (own,) = broker.open_orders()
         broker.cancel(own)
         with pytest.raises(StaleCompletedOrderError):
             broker.completed_orders()
@@ -794,7 +809,7 @@ def test_wait_events_needs_a_connection(
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         assert broker.wait_events(0) == ()
         monkeypatch.setattr(gateway.ib, 'isConnected', lambda: False)
-        with pytest.raises(BrokerError, match='not connected'):
+        with pytest.raises(SessionError, match='lost'):
             broker.wait_events(0)
 
 
@@ -823,7 +838,6 @@ def test_an_order_that_left_the_list_does_not_come_back(gateway: Gateway):
         assert len(broker.open_orders()) == 1
         gateway.rows = []
         assert broker.open_orders() == []
-        assert broker.listed_orders() == []
 
 
 def test_a_superseded_row_of_another_account_is_refused(gateway: Gateway):
@@ -854,16 +868,145 @@ def test_a_status_before_a_transport_failure_leaves_the_outcome_unknown(
     assert reply.outcome == Outcome.UNKNOWN
 
 
-def test_system_errors_and_reconnected_order(gateway: Gateway):
-    """Separate session messages and recognize a prior order from its status."""
+def test_a_prior_order_is_recognized_from_its_status(gateway: Gateway):
+    """An error that follows is then one of that order."""
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
-        gateway.ib.wrapper.error(-1, 1100, 'lost', '')
         gateway.status(listed(), 'Inactive')
         gateway.ib.wrapper.error(51, 201, 'rejected', '')
-        assert broker.system_errors() == (Problem(1100, 'lost'),)
         status, error = broker.events()
         assert status.status == 'Inactive'
         assert error.error == Problem(201, 'rejected')
+
+
+def foreign_rows(wrapper: Any) -> dict[str, Callable[[], None]]:
+    """Return messages that name another account, or a live one."""
+    other = ACCOUNT + '1'
+    return {
+        'an open order': lambda: wrapper.openOrder(
+            75, CONTRACT, replace(listed(), account=other), OrderState(status='x')
+        ),
+        'a completed order': lambda: wrapper.completedOrder(
+            CONTRACT,
+            replace(listed(), account=other),
+            OrderState(completedStatus='Cancelled'),
+        ),
+        'a position': lambda: wrapper.position(other, CONTRACT, D(1), D(1)),
+        'an execution': lambda: wrapper.execDetails(
+            -1, CONTRACT, Execution(execId='x.01', acctNumber=other)
+        ),
+        'the account summary': lambda: wrapper.accountSummary(
+            1, other, 'NetLiquidation', '1', 'USD'
+        ),
+        'managed accounts': lambda: wrapper.managedAccounts(f'{ACCOUNT},{other}'),
+        'account type': lambda: wrapper.accountSummary(
+            1, ACCOUNT, 'AccountType', 'LIVE', ''
+        ),
+    }
+
+
+@pytest.mark.parametrize('kind', foreign_rows(None))
+def test_any_row_of_another_account_ends_the_session(gateway: Gateway, kind: str):
+    """Also one that nobody asked for. Nothing is written after it."""
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        (own,) = broker.open_orders()
+        foreign_rows(gateway.ib.wrapper)[kind]()
+        for attempt in (
+            broker.check,
+            lambda: broker.place(REQUEST),
+            lambda: broker.cancel(own),
+            broker.open_orders,
+        ):
+            with pytest.raises(AccountMismatchError):
+                attempt()
+    gateway.place.assert_not_called()
+    gateway.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize('code', [504, 507, 1100, 1101, 1300, 2110])
+def test_a_message_that_data_may_be_lost_ends_the_session(gateway: Gateway, code: int):
+    """Whenever it comes. What follows it does not heal the session."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        gateway.ib.wrapper.error(-1, code, 'lost', '')
+        gateway.ib.wrapper.error(-1, 1102, 'restored', '')
+        with pytest.raises(SessionError, match=str(code)):
+            broker.place(REQUEST)
+        with pytest.raises(SessionError):
+            broker.check()
+    gateway.place.assert_not_called()
+
+
+def test_a_farm_that_is_down_ends_no_session(gateway: Gateway):
+    """Market data is not what orders depend on."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        gateway.ib.wrapper.error(-1, 2103, 'farm', '')
+        broker.check()
+
+
+@pytest.mark.parametrize('trouble', ['message', 'account'])
+def test_it_listens_from_before_the_handshake(gateway: Gateway, trouble: str):
+    """What IB says while the connection is made counts."""
+
+    def connect(*_: object, **__: object) -> IB:
+        if trouble == 'message':
+            gateway.ib.wrapper.error(-1, 1100, 'lost', '')
+        else:
+            gateway.ib.wrapper.managedAccounts(ACCOUNT + '1')
+            gateway.ib.wrapper.accounts = [ACCOUNT]
+        return gateway.ib
+
+    gateway.connect.side_effect = connect
+    error = SessionError if trouble == 'message' else AccountMismatchError
+    with (
+        pytest.raises(error),
+        paper_broker(CONNECTION, gateway=gateway.ib),
+    ):
+        pytest.fail('the session must not begin')
+
+
+def test_a_connection_that_closes_ends_the_session(gateway: Gateway):
+    """Also when a new one could be made by now."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        gateway.ib.wrapper.connectionClosed()
+        gateway.ib.wrapper.accounts = [ACCOUNT]
+        with pytest.raises(SessionError, match='lost'):
+            broker.place(REQUEST)
+    gateway.place.assert_not_called()
+
+
+def test_a_broken_session_counts_for_more_than_a_bad_row(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """The row before the foreign one cannot be read, which must not hide it."""
+
+    def completions(_api_only: object) -> None:
+        wrapper = gateway.ib.wrapper
+        state = OrderState(completedStatus='Cancelled')
+        bad = replace(listed(), action='other')
+        foreign = replace(listed(), permId=54, account='DU1')
+        wrapper.completedOrder(CONTRACT, bad, state)
+        wrapper.completedOrder(CONTRACT, foreign, state)
+        wrapper.completedOrdersEnd()
+
+    monkeypatch.setattr(gateway.ib.client, 'reqCompletedOrders', completions)
+    with (
+        paper_broker(CONNECTION, gateway=gateway.ib) as broker,
+        pytest.raises(AccountMismatchError),
+    ):
+        broker.completed_orders()
+
+
+def test_the_listeners_are_taken_off_again(gateway: Gateway):
+    """The library's client is as it was after the session."""
+    wrapper = gateway.ib.wrapper
+    names = ('openOrder', 'orderStatus', 'error', 'position', 'connectionClosed')
+    before = [getattr(wrapper, name) for name in names]
+    with paper_broker(CONNECTION, gateway=gateway.ib):
+        assert [getattr(wrapper, name) for name in names] != before
+    assert [getattr(wrapper, name) for name in names] == before
 
 
 def test_same_order_number_different_client(gateway: Gateway):
@@ -931,7 +1074,7 @@ def test_callback_wait_budgets(gateway: Gateway, monkeypatch: pytest.MonkeyPatch
         broker.resolve(*LISTING)
         broker.availability(STOCK, wait_seconds=0)
         broker.place(REQUEST, wait_seconds=0.25)
-        (row,) = broker.listed_orders()
+        (row,) = broker.open_orders()
         broker.cancel(row, wait_seconds=5)
         first, second = gateway.wait.call_args_list
         assert 0 < first.kwargs['timeout'] <= 0.25
@@ -964,31 +1107,22 @@ def test_daily_bars_require_closed_session(
 
 
 @pytest.mark.parametrize(
-    ('kind', 'error'), [('LIVE', AccountMismatchError), (None, SessionError)]
+    ('kind', 'error'), [('LIVE', AccountMismatchError), (None, BrokerError)]
 )
 def test_an_account_check_that_fails_says_whether_it_was_answered(
     gateway: Gateway, kind: str | None, error: type[BrokerError]
 ):
-    """Another account is told apart from no answer; either ends the session."""
+    """Another account ends the session. No answer keeps this order here."""
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         broker.resolve(*LISTING)
         if kind is None:
             gateway.summary.side_effect = TimeoutError
         else:
             gateway.types = [kind]
-        with pytest.raises(error):
+        with pytest.raises(error) as caught:
             broker.place(REQUEST)
+        assert type(caught.value) is error
     assert not gateway.place.called
-
-
-def test_a_record_of_another_account_is_a_mismatch(gateway: Gateway):
-    """The Gateway manages one account, so such a record cannot be explained."""
-    gateway.rows = [replace(listed(), account=ACCOUNT + '1')]
-    with (
-        paper_broker(CONNECTION, gateway=gateway.ib) as broker,
-        pytest.raises(AccountMismatchError),
-    ):
-        broker.listed_orders()
 
 
 def test_the_guard_runs_after_the_account_check_and_keeps_the_order(
@@ -996,9 +1130,11 @@ def test_the_guard_runs_after_the_account_check_and_keeps_the_order(
 ):
     """Nothing leaves when it refuses, and the reference stays free."""
     checks: list[int] = []
+    ids: list[int] = []
 
-    def refuse() -> None:
+    def refuse(order_id: int) -> None:
         checks.append(gateway.summary.call_count)
+        assert order_id > 0
         message = 'too late'
         raise NotSentError(message)
 
@@ -1009,17 +1145,26 @@ def test_the_guard_runs_after_the_account_check_and_keeps_the_order(
             broker.place(REQUEST, guard=refuse)
         assert checks == [before + 1]
         assert not gateway.place.called
-        broker.place(REQUEST, guard=lambda: None)
+        broker.place(REQUEST, guard=ids.append)
         assert gateway.place.call_count == 1
+        assert ids == [gateway.last.orderId]
 
 
-def test_rows_of_other_contracts_can_be_left_unread(gateway: Gateway):
-    """Half a share somebody ordered by hand elsewhere stops nothing here."""
-    odd = replace(listed(), orderId=0, clientId=0, permId=99, totalQuantity=D('0.5'))
-    gateway.rows = [listed(), odd]
+def test_a_cancel_has_a_last_look_too(gateway: Gateway):
+    """It runs after the account check, and what it raises keeps the request here."""
+    gateway.rows = [listed()]
+    ids: list[int] = []
+
+    def refuse(_: int) -> None:
+        message = 'not now'
+        raise NotSentError(message)
+
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
-        with pytest.raises(BrokerError):
-            broker.open_orders()
-        with pytest.raises(BrokerError):
-            broker.open_orders({901})
-        assert broker.open_orders({902}) == []
+        (own,) = broker.open_orders()
+        with pytest.raises(NotSentError):
+            broker.cancel(own, guard=refuse)
+        gateway.cancel.assert_not_called()
+        (own,) = broker.open_orders()
+        broker.cancel(own, guard=ids.append)
+    assert ids == [51]
+    gateway.cancel.assert_called_once()

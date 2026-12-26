@@ -2,15 +2,15 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Literal
-lazy from collections.abc import Callable, Collection
+lazy from collections.abc import Callable
 lazy from datetime import date
 
 from quant_trading.broker.port import (
     AccountMismatchError,
     BrokerError,
     BrokerOrder,
-    ListedOrder,
     StaleCompletedOrderError,
 )
 from quant_trading.instruction_broker.port import (
@@ -19,6 +19,7 @@ from quant_trading.instruction_broker.port import (
     OrderEvent,
     Outcome,
     Reply,
+    SessionError,
     Timing,
     WorkingOrder,
     recent_bars,
@@ -27,7 +28,6 @@ from quant_trading.instruction_broker.port import (
 lazy from quant_trading.instruction_broker.port import (
     DailyBar,
     Execution,
-    Problem,
     Request,
     Stock,
 )
@@ -40,6 +40,21 @@ class SimulatedReply:
     events: tuple[OrderEvent, ...] = ()
     transport_error: str = ''
     arrived: bool = False
+
+
+def listed(
+    order: BrokerOrder, why_held: str | None = '', *, deactivated: bool = False
+) -> WorkingOrder:
+    """Return a row of the open-order list for an order that can be read."""
+    return WorkingOrder(
+        order.contract_id, order.order_ref, order, why_held, deactivated
+    )
+
+
+def whole(row: WorkingOrder) -> BrokerOrder:
+    """Return the order of a row that can be read."""
+    assert row.order is not None
+    return row.order
 
 
 def _identity(order: BrokerOrder) -> int | tuple[int, int]:
@@ -68,13 +83,15 @@ class SimulatedInstructions:
         self.cancel_responses: dict[str, SimulatedReply] = {}
         self.received: list[OrderEvent] = []
         self.pending: list[OrderEvent] = []
-        self.system: list[Problem] = []
+        self.lost = False
+        """IB says that data may be lost, or the connection is gone."""
+        self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.account_matches = True
         self.stale_completions = False
         self.hidden: set[str] = set()
         """References of orders that can trade although no list shows them."""
         self._closed = False
-        self._listed: dict[WorkingOrder | ListedOrder, WorkingOrder] = {}
+        self._listed: set[WorkingOrder] = set()
         self._qualified: set[Stock] = set()
         self._seen_open: set[int | tuple[int, int]] = set()
         self._submitted: set[str] = set()
@@ -82,19 +99,21 @@ class SimulatedInstructions:
     def reconnect(self) -> None:
         """Start a fresh session with the same broker orders and account."""
         self.received.clear()
-        self.system.clear()
         self.pending.clear()
         self._listed.clear()
         self._qualified.clear()
         self._seen_open.clear()
         self._submitted.clear()
         self.stale_completions = False
+        self.lost = False
         self._closed = False
         self._check()
 
     def _check(self, wait_seconds: float | None = None) -> None:
+        if self.lost:
+            self._closed = True
         if self._closed:
-            raise BrokerError('not connected')
+            raise SessionError('the connection was lost')
         if not self.account_matches:
             self._closed = True
             raise AccountMismatchError('paper account check failed')
@@ -147,41 +166,17 @@ class SimulatedInstructions:
         self._check(wait_seconds)
         return self.fills.copy()
 
-    def open_orders(
-        self, contracts: Collection[int] | None = None
-    ) -> list[WorkingOrder]:
+    def open_orders(self) -> list[WorkingOrder]:
         """Remember this snapshot for cancellation and stale completion checks."""
-        return self._shown(contracts)
-
-    def _shown(self, contracts: Collection[int] | None = None) -> list[WorkingOrder]:
         self._check()
         rows = [
             row
             for row in self.working
-            if row.order.status not in FINISHED
-            and row.order.order_ref not in self.hidden
-            and (contracts is None or row.order.contract_id in contracts)
+            if (row.order is None or row.order.status not in FINISHED)
+            and row.order_ref not in self.hidden
         ]
-        self._seen_open.update(_identity(row.order) for row in rows)
-        self._listed = {row: row for row in rows}
-        return rows
-
-    def listed_orders(self) -> list[ListedOrder]:
-        """Keep only cancel identities from the current snapshot."""
-        rows: list[ListedOrder] = []
-        snapshot = self._shown()
-        self._listed.clear()
-        for working in snapshot:
-            order = working.order
-            listed = ListedOrder(
-                order.order_ref,
-                order.perm_id or None,
-                order.order_id if order.order_id > 0 else None,
-                order.client_id or None,
-                order.status,
-            )
-            rows.append(listed)
-            self._listed[listed] = working
+        self._seen_open.update(_identity(row.order) for row in rows if row.order)
+        self._listed = set(rows)
         return rows
 
     def completed_orders(self) -> list[BrokerOrder]:
@@ -197,9 +192,9 @@ class SimulatedInstructions:
         """Return the history without delivering queued messages."""
         return tuple(self.received)
 
-    def system_errors(self) -> tuple[Problem, ...]:
-        """Return session-wide diagnostics."""
-        return tuple(self.system)
+    def check(self) -> None:
+        """Raise once the session cannot be relied on."""
+        self._check()
 
     def wait_events(self, seconds: float) -> tuple[OrderEvent, ...]:
         """Deliver the queued callbacks without sleeping."""
@@ -210,14 +205,17 @@ class SimulatedInstructions:
         for event in events:
             for working in self.working:
                 row = working.order
-                if (row.client_id, row.order_id) == (event.client_id, event.order_id):
+                if row and (row.client_id, row.order_id) == (
+                    event.client_id,
+                    event.order_id,
+                ):
                     self.working.remove(working)
                     self._record(working, (event,))
                     break
         return events
 
     def _record(self, working: WorkingOrder, events: tuple[OrderEvent, ...]) -> None:
-        row, hold = working.order, working.why_held
+        row, hold = whole(working), working.why_held
         for event in events:
             if event.status:
                 row = replace(
@@ -232,14 +230,19 @@ class SimulatedInstructions:
         if row.status in FINISHED:
             self.completed.append(row)
         else:
-            self.working.append(WorkingOrder(row, hold))
+            self.working.append(listed(row, hold))
             self._seen_open.add(_identity(row))
 
     def _reply(
         self, row: BrokerOrder, response: SimulatedReply, *, cancelling: bool
     ) -> Reply:
         events = tuple(
-            replace(event, client_id=row.client_id, order_id=row.order_id)
+            replace(
+                event,
+                client_id=row.client_id,
+                order_id=row.order_id,
+                perm_id=row.perm_id if event.status else 0,
+            )
             for event in response.events
         )
         self.received.extend(events)
@@ -257,7 +260,7 @@ class SimulatedInstructions:
         request: Request,
         *,
         wait_seconds: float | None = None,
-        guard: Callable[[], None] | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         """Allow an order to arrive even when the caller receives no acknowledgment."""
         self._check(wait_seconds)
@@ -265,16 +268,16 @@ class SimulatedInstructions:
             raise BrokerError('qualify the stock first')
         if request.order_ref in self._submitted:
             raise BrokerError('order reference already used on this connection')
+        order_id = len(self.sent) + 1
         if guard is not None:
-            guard()
+            guard(order_id)
         self._submitted.add(request.order_ref)
         self.sent.append(request)
-        order_id = len(self.sent)
-        default = OrderEvent(datetime.now(UTC), self.client_id, order_id, 'Submitted')
+        default = OrderEvent(self.clock(), self.client_id, order_id, 'Submitted', '')
         response = self.responses.get(request.order_ref, SimulatedReply((default,)))
         row = BrokerOrder(
             request.order_ref,
-            0,
+            1000 + order_id,
             order_id,
             self.client_id,
             request.stock.contract_id,
@@ -291,27 +294,41 @@ class SimulatedInstructions:
             or reply.outcome == Outcome.HELD
             or any(event.status for event in reply.events)
         ):
-            self._record(WorkingOrder(row, None), reply.events)
+            self._record(listed(row), reply.events)
         return reply
 
     def cancel(
-        self, order: WorkingOrder | ListedOrder, *, wait_seconds: float | None = None
+        self,
+        order: WorkingOrder,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         """Script silence, refusal, transport loss or a fill racing cancellation."""
         self._check(wait_seconds)
-        working = self._listed.get(order)
-        if working is None or working not in self.working:
+        row = order.order
+        if (
+            row is None
+            or order not in self._listed
+            or order not in self.working
+            or row.client_id != self.client_id
+            or row.order_id <= 0
+        ):
             raise BrokerError('cannot cancel this order')
-        row = working.order
-        if row.client_id != self.client_id or row.order_id <= 0:
-            raise BrokerError('cannot cancel this order')
-        self._listed.pop(order)
-        self.cancelled.append(working)
+        self._listed.remove(order)
+        if guard is not None:
+            guard(row.order_id)
+        self.cancelled.append(order)
         default = OrderEvent(
-            datetime.now(UTC), self.client_id, row.order_id, 'Cancelled'
+            self.clock(),
+            self.client_id,
+            row.order_id,
+            'Cancelled',
+            '',
+            filled=Decimal(0),
         )
         response = self.cancel_responses.get(row.order_ref, SimulatedReply((default,)))
         reply = self._reply(row, response, cancelling=True)
-        self.working.remove(working)
-        self._record(working, reply.events)
+        self.working.remove(order)
+        self._record(order, reply.events)
         return reply

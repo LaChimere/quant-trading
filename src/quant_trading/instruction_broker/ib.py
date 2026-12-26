@@ -7,11 +7,12 @@ from dataclasses import replace
 from decimal import Decimal
 from time import monotonic
 from typing import Literal
-lazy from collections.abc import Callable, Collection, Generator
+lazy from collections.abc import Callable, Generator
 lazy from datetime import date, datetime
 
 lazy from ib_async import (
     IB,
+    BarDataList,
     Contract,
     ExecutionFilter,
     Order,
@@ -21,8 +22,12 @@ lazy from ib_async import (
 )
 lazy from ib_async import Stock as IbStock
 
-from quant_trading.broker.ib import IbBroker, execution_from, listed_from, order_from
-from quant_trading.broker.port import AccountMismatchError, BrokerError
+from quant_trading.broker.ib import IbBroker, execution_from, order_from
+from quant_trading.broker.port import (
+    AccountMismatchError,
+    BrokerError,
+    PortClosedError,
+)
 from quant_trading.common.checks import MAX_CONTRACT_ID
 from quant_trading.instruction_broker.events import Messages
 from quant_trading.instruction_broker.port import (
@@ -41,7 +46,7 @@ from quant_trading.instruction_broker.port import (
     wait_budget,
 )
 lazy from quant_trading.broker.ib import Connection
-lazy from quant_trading.broker.port import BrokerOrder, ListedOrder
+lazy from quant_trading.broker.port import BrokerOrder
 lazy from quant_trading.instruction_broker.port import (
     InstructionBroker,
     OrderEvent,
@@ -75,14 +80,29 @@ def paper_broker(
         raise BrokerError(message)
     ib = IB() if gateway is None else gateway
     reads = IbBroker(connection, gateway=ib)
-    reads.connect()
-    try:
-        messages = Messages(connection.client_id)
-        with messages.observe(ib):
-            broker = _PaperBroker(connection, ib, reads, messages)
-            yield broker
-    finally:
-        reads.disconnect()
+    messages = Messages(connection.client_id, connection.account)
+    with messages.observe(ib):
+        try:
+            reads.connect()
+        except PortClosedError:
+            raise
+        except BrokerError:
+            # A connection that was never made cannot be lost. What IB said counts.
+            _check_messages(messages)
+            raise
+        try:
+            yield _PaperBroker(connection, ib, reads, messages)
+        finally:
+            reads.disconnect()
+
+
+def _check_messages(messages: Messages) -> None:
+    """Raise when IB has said something that ends the session."""
+    if messages.mismatch:
+        raise AccountMismatchError(messages.mismatch)
+    if messages.lost:
+        message = f'IB reported system message {messages.lost}'
+        raise SessionError(message)
 
 
 def _read[T](request: Callable[[], T]) -> T:
@@ -118,9 +138,30 @@ class _PaperBroker:
         self._reads = reads
         self._messages = messages
         self._contracts: dict[tuple[str, str, str], Contract] = {}
-        self._listed: dict[WorkingOrder | ListedOrder, Order] = {}
+        self._listed: dict[WorkingOrder, Order] = {}
         self._submitted: set[str] = set()
         self.account_type = self._check_account()
+
+    def check(self) -> None:
+        try:
+            _check_messages(self._messages)
+            if self._messages.closed or not self._ib.isConnected():
+                message = 'the connection was lost'
+                raise SessionError(message)
+        except BrokerError:
+            self._reads.disconnect()
+            raise
+
+    def _sound[T](self, request: Callable[[], T]) -> T:
+        """Run a request. What ends the session counts for more than how it failed."""
+        self.check()
+        try:
+            result = request()
+        except BrokerError:
+            self.check()
+            raise
+        self.check()
+        return result
 
     def _budget(self, seconds: float | None) -> float:
         limit = self._connection.request_seconds
@@ -128,24 +169,13 @@ class _PaperBroker:
 
     def _check_account(self) -> str:
         """Recheck before each write. A mismatch invalidates the session."""
-        try:
-            return self._verified_type()
-        except AccountMismatchError:
-            self._reads.disconnect()
-            raise
-        except BrokerError as error:
-            self._reads.disconnect()
-            raise SessionError(str(error)) from None
-
-    def _verified_type(self) -> str:
-        kind = self._reads.account_summary().account_type
+        kind = self._sound(self._reads.account_summary).account_type
         if self._ib.managedAccounts() != [self._connection.account]:
-            message = 'IB must manage only the configured paper account'
-            raise AccountMismatchError(message)
-        if not kind or not kind.strip() or 'LIVE' in kind.upper():
-            message = 'IB reports a missing or live account type'
-            raise AccountMismatchError(message)
-        return kind
+            self._messages.mismatch = 'IB must manage only the configured paper account'
+        elif not kind or not kind.strip():
+            self._messages.mismatch = 'IB reports no account type'
+        self.check()
+        return kind or ''
 
     def resolve(self, symbol: str, primary_exchange: str, currency: str) -> Stock:
         if not all(field.strip() for field in (symbol, primary_exchange, currency)):
@@ -155,7 +185,7 @@ class _PaperBroker:
         # A failed refresh must invalidate an earlier qualification.
         self._contracts.pop(listing, None)
         query = IbStock(symbol, 'SMART', currency, primaryExchange=primary_exchange)
-        found = _read(lambda: self._ib.reqContractDetails(query))
+        found = self._sound(lambda: _read(lambda: self._ib.reqContractDetails(query)))
         if len(found) != 1:
             message = f'expected one stock contract, IB returned {len(found)}'
             raise BrokerError(message)
@@ -191,13 +221,16 @@ class _PaperBroker:
         return contract
 
     def positions(self) -> dict[int, int]:
-        return self._reads.positions()
+        return self._sound(self._reads.positions)
 
     def completed_orders(self) -> list[BrokerOrder]:
-        return self._reads.completed_orders()
+        return self._sound(self._reads.completed_orders)
 
     def executions(self, *, wait_seconds: float | None = None) -> list[Execution]:
         budget = self._budget(wait_seconds)
+        return self._sound(lambda: self._executions(budget))
+
+    def _executions(self, budget: float) -> list[Execution]:
         account = self._connection.account
         fills = _read(lambda: self._ib.reqExecutions(ExecutionFilter(acctCode=account)))
 
@@ -225,8 +258,9 @@ class _PaperBroker:
         self, stock: Stock, series: Literal['TRADES', 'FEE_RATE']
     ) -> list[DailyBar]:
         contract = self._contract(stock)
-        rows = _read(
-            lambda: self._ib.reqHistoricalData(
+
+        def request() -> BarDataList:
+            return self._ib.reqHistoricalData(
                 contract,
                 endDateTime='',
                 durationStr='2 M',
@@ -236,7 +270,8 @@ class _PaperBroker:
                 formatDate=1,
                 timeout=self._connection.request_seconds,
             )
-        )
+
+        rows = self._sound(lambda: _read(request))
         if not rows or any(type(row.date) is not date for row in rows):
             message = 'IB returned no daily history or an invalid day'
             raise BrokerError(message)
@@ -254,8 +289,11 @@ class _PaperBroker:
         self, stock: Stock, *, wait_seconds: float | None = None
     ) -> Availability:
         budget = self._budget(wait_seconds)
-        ib = self._ib
         contract = self._contract(stock)
+        return self._sound(lambda: self._availability(contract, budget))
+
+    def _availability(self, contract: Contract, budget: float) -> Availability:
+        ib = self._ib
         errors: list[Problem] = []
         ended = False
 
@@ -311,8 +349,6 @@ class _PaperBroker:
                 key = identity(update.clientId, update.orderId, update.permId)
                 statuses[key] = update
                 continue
-            # Even a superseded row must belong to this account.
-            listed_from(update, self._connection.account)
             order = update.order
             key = identity(order.clientId, order.orderId, order.permId)
             if key in latest:
@@ -327,49 +363,46 @@ class _PaperBroker:
                 result.append((trade, status.whyHeld if status is not None else None))
         return result
 
-    def open_orders(
-        self, contracts: Collection[int] | None = None
-    ) -> list[WorkingOrder]:
-        result: list[WorkingOrder] = []
-        listed: dict[WorkingOrder | ListedOrder, Order] = {}
-        for trade, hold in self._snapshot():
-            if contracts is not None and trade.contract.conId not in contracts:
-                continue
-            # The shared converter expects an unsigned id. A manual order can
-            # have a negative id, which cannot be used to cancel it here.
-            number = trade.order.orderId
-            source = trade
-            if number < 0:
-                source = replace(trade, order=replace(trade.order, orderId=0))
+    def _whole_row(self, trade: Trade) -> BrokerOrder | None:
+        # The shared converter expects an unsigned id. A manual order can
+        # have a negative id, which cannot be used to cancel it here.
+        number = trade.order.orderId
+        source = trade
+        if number < 0:
+            source = replace(trade, order=replace(trade.order, orderId=0))
+        try:
             row = order_from(source, self._connection.account, completed=False)
-            working = WorkingOrder(replace(row, order_id=number), hold)
-            result.append(working)
-            listed[working] = trade.order
-        self._listed = listed
-        return result
+        except AccountMismatchError:
+            raise
+        except BrokerError:
+            return None
+        return replace(row, order_id=number)
 
-    def listed_orders(self) -> list[ListedOrder]:
-        rows = [
-            (listed_from(trade, self._connection.account), trade.order)
-            for trade, _ in self._snapshot()
-        ]
-        self._listed = dict(rows)
-        return [row for row, _ in rows]
+    def open_orders(self) -> list[WorkingOrder]:
+        rows: list[WorkingOrder] = []
+        listed: dict[WorkingOrder, Order] = {}
+        for trade, hold in self._sound(self._snapshot):
+            number, ref = trade.contract.conId, trade.order.orderRef
+            row = WorkingOrder(
+                number if type(number) is int and 0 < number < MAX_CONTRACT_ID else 0,
+                ref if type(ref) is str else '',
+                self._whole_row(trade),
+                hold,
+                trade.order.deactivate,
+            )
+            rows.append(row)
+            listed[row] = trade.order
+        self._listed = listed
+        return rows
 
     def events(self) -> tuple[OrderEvent, ...]:
         return tuple(self._messages.events)
 
     def wait_events(self, seconds: float) -> tuple[OrderEvent, ...]:
         budget = wait_budget(seconds)
-        if not self._ib.isConnected():
-            message = 'not connected to IB; no order message can arrive'
-            raise BrokerError(message)
         start = len(self._messages.events)
-        _read(lambda: self._ib.sleep(budget))
+        self._sound(lambda: _read(lambda: self._ib.sleep(budget)))
         return tuple(self._messages.events[start:])
-
-    def system_errors(self) -> tuple[Problem, ...]:
-        return tuple(self._messages.system_errors)
 
     def _send(
         self,
@@ -402,7 +435,7 @@ class _PaperBroker:
         request: Request,
         *,
         wait_seconds: float | None = None,
-        guard: Callable[[], None] | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         budget = self._budget(wait_seconds)
         if request.order_ref in self._submitted:
@@ -421,7 +454,7 @@ class _PaperBroker:
             tif=tif,
         )
         if guard is not None:
-            guard()
+            guard(order.orderId)
         self._submitted.add(request.order_ref)
         return self._send(
             order,
@@ -431,13 +464,17 @@ class _PaperBroker:
         )
 
     def cancel(
-        self, order: WorkingOrder | ListedOrder, *, wait_seconds: float | None = None
+        self,
+        order: WorkingOrder,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         budget = self._budget(wait_seconds)
-        row = order.order if isinstance(order, WorkingOrder) else order
+        row = order.order
         if (
-            row.client_id != self._connection.client_id
-            or row.order_id is None
+            row is None
+            or row.client_id != self._connection.client_id
             or row.order_id <= 0
             or order not in self._listed
         ):
@@ -445,6 +482,8 @@ class _PaperBroker:
             raise BrokerError(message)
         self._check_account()
         original = self._listed.pop(order)
+        if guard is not None:
+            guard(original.orderId)
         return self._send(
             original, lambda: self._ib.cancelOrder(original), budget, cancelling=True
         )

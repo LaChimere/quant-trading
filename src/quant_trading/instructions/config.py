@@ -9,8 +9,9 @@ import tomllib
 from dataclasses import dataclass, fields
 from datetime import timedelta
 from decimal import Decimal
-from itertools import combinations
+from itertools import permutations
 from typing import Any, cast
+from unicodedata import normalize
 lazy from collections.abc import Mapping
 lazy from pathlib import Path
 
@@ -31,8 +32,9 @@ _MAX_MINUTES = 180
 _SHORTEST_SESSION = timedelta(hours=3, minutes=30)
 """An early close at 13:00."""
 _LEAST_WINDOW = timedelta(minutes=30)
-"""Every kind of closing order must have at least about this long to go out."""
+"""A closing order for the closing auction has at least this long to go out."""
 _LEAST_START = timedelta(minutes=5)
+"""One for the opening auction has at least this long."""
 _ROOT = {'mode': str, 'account': dict, 'gateway': dict, 'paths': dict, 'limits': dict}
 _GATEWAY = {
     'host': str,
@@ -71,18 +73,13 @@ class ClosingTimes:
     """When closing orders are sent, as distances from that day's open and close.
 
     An early close moves with the day. The last moments for the two auctions
-    are not here: they are those of `files`, for opening and closing orders
-    alike.
+    are not here: they are those of `files`.
     """
 
     open_auction_from: timedelta = timedelta(minutes=25)
     """An order for the opening auction goes out from this long before the open."""
     close_auction_from: timedelta = timedelta(minutes=11)
     """An order for the closing auction goes out from this long after the open."""
-    day_order_from: timedelta = timedelta(minutes=1)
-    """A market order goes out from this long after the open."""
-    day_order_until: timedelta = timedelta(minutes=2)
-    """No market order goes out from this long before the close."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,9 +211,9 @@ def _closing(value: object) -> ClosingTimes:
 
 
 def _check_windows(times: ClosingTimes) -> None:
-    """Refuse closing times that together leave no time to send an order.
+    """Refuse closing times that leave too little time to send an order.
 
-    They are checked against an early close, the shortest day there is.
+    The closing auction's is checked against an early close, the shortest day.
     """
     windows = {
         'open_auction_from_minutes leaves no time before the last moment for the '
@@ -224,13 +221,6 @@ def _check_windows(times: ClosingTimes) -> None:
         'close_auction_from_minutes leaves too little time on an early close': (
             _SHORTEST_SESSION - CLOSING_LEAD - times.close_auction_from >= _LEAST_WINDOW
         ),
-        'day_order_from_minutes and day_order_until_minutes leave too little time on '
-        'an early close': (
-            _SHORTEST_SESSION - times.day_order_from - times.day_order_until
-            >= _LEAST_WINDOW
-        ),
-        'day_order_until_minutes leaves no market order after the last moment for the '
-        'closing auction': times.day_order_until + _LEAST_START <= CLOSING_LEAD,
     }
     for problem, holds in windows.items():
         if not holds:
@@ -281,11 +271,29 @@ def _in_a_working_copy(path: Path) -> bool:
     )
 
 
-def _same_file(one: Path, other: Path) -> bool:
-    """Tell whether two paths lead to one file, by a link of either kind."""
-    if one.resolve() == other.resolve():
-        return True
-    return one.exists() and other.exists() and one.samefile(other)
+def _identity(path: Path) -> tuple[object, ...]:
+    """Return what tells a file apart from every other, whether or not it exists.
+
+    That is what the file system says of the file, or of the nearest folder
+    above it that exists, with the names below that. So links of either kind
+    and other spellings of one name lead to one identity. Names that do not
+    exist yet are compared without regard to case or to how an accent is
+    written, because a volume may do the same. This refuses two such names
+    also on a volume that would tell them apart.
+    """
+    path = path.resolve()
+    missing: list[str] = []
+    while not path.exists():
+        missing.append(normalize('NFD', path.name).casefold())
+        path = path.parent
+    found = path.stat()
+    return found.st_dev, found.st_ino, *reversed(missing)
+
+
+def _inside(path: Path, folder: tuple[object, ...]) -> bool:
+    """Tell whether a path is a folder of this identity, or lies below it."""
+    path = path.resolve()
+    return any(_identity(each) == folder for each in (path, *path.parents))
 
 
 def check_paths(config_file: Path, config: InstructionConfig) -> None:
@@ -293,12 +301,11 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
 
     The heartbeat and the results are replaced whole, so a path that leads to
     another file would destroy it. Nothing has been written when this is called.
-    The lock folder alone may be in a working copy, because the rule's is and both
-    must use the same one. Git has to ignore it there: a lock file holds only a
-    process id, but its name is the account id.
 
-    The repository is public. What git ignores can change with one line, so
-    the ignore rules are not asked.
+    The repository is public, and what git ignores can change with one line. So a
+    path in a working copy is refused whether or not git ignores it. The lock
+    folder alone may be in one, because the rule's is and both must use the same
+    one. Git has to ignore it there: a lock file is named after the account.
     """
     named = {
         'the configuration file': [config_file],
@@ -339,15 +346,30 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
         'paths.borrow_list': config.borrow_list,
         'paths.restricted_list': config.restricted_list,
     }
-    for (one, path), (other, second) in combinations(files.items(), 2):
-        if _same_file(path, second):
+    paths = files | {'paths.locks': config.locks}
+    known = {name: _identity(path) for name, path in paths.items()}
+    for one, other in permutations(paths, 2):
+        if known[one] == known[other]:
             message = f'{other} is the same file as {one}'
             raise ConfigError(message)
-    inbox = config.instructions.resolve()
-    for name, path in files.items():
-        if path.resolve().is_relative_to(inbox):
+        if one in files and _inside(paths[other], known[one]):
+            message = f'{other} is inside {one}, which is a file'
+            raise ConfigError(message)
+    inbox = config.instructions
+    folder = _identity(inbox)
+    offered = (
+        {_identity(path) for path in inbox.iterdir()}
+        if inbox.is_dir()
+        else set[object]()
+    )
+    for name, path in paths.items():
+        if (
+            known[name] in offered
+            or _inside(path, folder)
+            or _inside(inbox, known[name])
+        ):
             message = (
                 f'{name} is inside paths.instructions, which is for instruction '
-                'files alone'
+                'files alone, or around it'
             )
             raise ConfigError(message)

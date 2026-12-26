@@ -79,14 +79,14 @@ def take_files(
     ledger: InstructionLedger,
     now: Callable[[], datetime],
     say: Callable[[str], None],
-) -> tuple[set[str], list[str]]:
-    """Read the folder; return the ids whose file is there and unchanged, and the problems.
+) -> tuple[set[str], dict[str, str]]:
+    """Read the folder; return the ids whose file stands, and the problems by file name.
 
     The rest of the pass goes by this reading: a file removed after it counts
     as there until the next pass.
     """
     offered: set[str] = set()
-    problems: list[str] = []
+    problems: dict[str, str] = {}
     for path in sorted(folder.iterdir()):
         if path.suffix != SUFFIX or path.name.startswith('.'):
             continue
@@ -103,8 +103,8 @@ def take_files(
             )
             name = path.name if plain else alias('file', path.name)
             ledger.refuse(name, raw, str(error), now())
-            problems.append(f'refused: {name}: {error}')
-            say(problems[-1])
+            problems[name] = str(error)
+            say(f'refused: {name}: {error}')
             continue
         key = instruction.instruction_id
         match ledger.offer(instruction, raw, now()):
@@ -113,8 +113,8 @@ def take_files(
             case Offer.KNOWN:
                 pass
             case Offer.CHANGED:
-                problems.append(f'changed: {key}: the recorded instruction stands')
-                say(problems[-1])
+                problems[path.name] = 'the recorded instruction stands'
+                say(f'changed: {key}: the recorded instruction stands')
                 continue
         offered.add(key)
     return offered, problems

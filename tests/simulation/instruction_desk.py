@@ -1,15 +1,17 @@
 """Run the `instructions` command against a simulated IB with a clock and fills to order."""
 
-import argparse
 import json
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from io import StringIO
 from typing import TYPE_CHECKING, Any, Never, override
+from unittest.mock import patch
 
 from quant_trading.broker.port import (
     BrokerExecution,
+    BrokerOrder,
     PortClosedError,
 )
 from quant_trading.instruction_broker.port import (
@@ -22,24 +24,25 @@ from quant_trading.instruction_broker.port import (
     WorkingOrder,
 )
 from quant_trading.instructions import command
-from quant_trading.instructions.command import make_pass, record_fact, set_switch
+from quant_trading.instructions.command import make_pass, set_switch
 from quant_trading.instructions.config import InstructionConfig, load_config
 from quant_trading.instructions.files import EASTERN
 from quant_trading.instructions.run import Tools
 from quant_trading.instructions.store import (
     InstructionLedger,
-    Kind,
-    OrderRecord,
     Purpose,
     Switch,
 )
 from quant_trading.orders.planning import Side
-from tests.simulation.instruction_broker import SimulatedInstructions
+from quant_trading.run.cli import main
+from tests.simulation.instruction_broker import SimulatedInstructions, listed, whole
 from tests.simulation.instructions import ACCOUNT, CONFIG, SYMBOL, symbol, write
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from pathlib import Path
+
+    from quant_trading.instructions.records import Kind, OrderRecord
 
 STOCKS = [
     Stock(name, 'NYSE', 'USD', 900 + number)
@@ -75,7 +78,7 @@ class Market(SimulatedInstructions):
         request: Request,
         *,
         wait_seconds: float | None = None,
-        guard: Callable[[], None] | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         """Take an order, unless the process ends around it."""
         crash, self.crash = self.crash, ''
@@ -91,12 +94,12 @@ class Market(SimulatedInstructions):
 
     def row(self, ref: str) -> WorkingOrder:
         """Return the working order with a reference."""
-        return next(row for row in self.working if row.order.order_ref == ref)
+        return next(row for row in self.working if row.order_ref == ref)
 
     @property
     def refs(self) -> list[str]:
         """Return the references of the orders that can trade, shown or not."""
-        return [row.order.order_ref for row in self.working]
+        return [row.order_ref for row in self.working]
 
     def fill(
         self,
@@ -113,7 +116,7 @@ class Market(SimulatedInstructions):
         `told` False keeps the execution back, `moved` False the position.
         """
         working = self.row(ref)
-        order = working.order
+        order = whole(working)
         done = order.filled_quantity or 0
         shares = order.quantity - done if shares is None else shares
         self.numbers += 1
@@ -122,7 +125,7 @@ class Market(SimulatedInstructions):
             execution = BrokerExecution(
                 f'0000.{self.numbers:04}.01',
                 ref,
-                1,
+                order.perm_id,
                 order.order_id,
                 order.client_id,
                 order.contract_id,
@@ -142,13 +145,13 @@ class Market(SimulatedInstructions):
         if done + shares == order.quantity:
             self.completed.append(replace(after, status='Filled'))
         else:
-            self.working.append(WorkingOrder(after, working.why_held))
+            self.working.append(replace(working, order=after))
 
     def end(self, ref: str, status: str = 'Cancelled') -> None:
         """Take a working order off the list, as IB does."""
         working = self.row(ref)
         self.working.remove(working)
-        self.completed.append(replace(working.order, status=status))
+        self.completed.append(replace(whole(working), status=status))
 
     def lose(self, ref: str) -> None:
         """Show an order in no list any more, although it can still trade."""
@@ -160,6 +163,36 @@ class Market(SimulatedInstructions):
         working = self.row(ref)
         self.working.remove(working)
         self.working.append(replace(working, why_held=why))
+
+    def change(self, ref: str, **fields: Any) -> None:
+        """Let IB's list show an order with other values."""
+        working = self.row(ref)
+        self.working.remove(working)
+        self.working.append(replace(working, order=replace(whole(working), **fields)))
+
+    def alter(self, ref: str, **fields: Any) -> None:
+        """Change what IB's list says beside the order itself."""
+        working = self.row(ref)
+        self.working.remove(working)
+        self.working.append(replace(working, **fields))
+
+    def foreign(self, contract: int, ref: str = 'by hand', **fields: Any) -> None:
+        """List an order that somebody else placed."""
+        self.numbers += 1
+        order = BrokerOrder(
+            ref,
+            7000 + self.numbers,
+            3,
+            99,
+            contract,
+            Side.BUY,
+            10,
+            'MOC',
+            'DAY',
+            'Submitted',
+            0,
+        )
+        self.working.append(listed(replace(order, **fields)))
 
     def next_day(self) -> None:
         """Forget the executions and completed orders of the day, as IB's API does."""
@@ -186,8 +219,7 @@ class Desk:
         self.market = Market()
         self.now = at('2026-03-03 08:00')
         self.lines: list[str] = []
-        self.pauses = 0
-        self.on_pause: Callable[[], None] = lambda: None
+        self.market.clock = lambda: self.now
 
     @contextmanager
     def _open(self, config: InstructionConfig) -> Generator[InstructionBroker]:
@@ -199,15 +231,10 @@ class Desk:
         self.market.reconnect()
         yield self.market
 
-    def _pause(self, seconds: float) -> None:
-        self.pauses += 1
-        self.now += timedelta(seconds=seconds)
-        self.on_pause()
-
     @property
     def tools(self) -> Tools:
         """Return what a pass works with."""
-        return Tools(self._open, lambda: self.now, self.lines.append, self._pause)
+        return Tools(self._open, lambda: self.now, self.lines.append)
 
     def begin(self) -> None:
         """Make the first run, with nothing to do."""
@@ -231,16 +258,34 @@ class Desk:
         alarms: list[str] = self.beat['alarm']
         return alarms
 
-    def tell(self, name: str, value: object = None, **more: Any) -> tuple[int, str]:
-        """Record a fact as a person does, by the name of its option."""
-        given = argparse.Namespace(**{name: value or True, 'reason': 'a test', **more})
-        fact = command._fact(given, name)
-        return record_fact(self.config, fact, lambda: self.now)
+    def ask(self, *options: str, when: str | None = None) -> tuple[int, str]:
+        """Give the options a person gives, through the command line."""
+        if when is not None:
+            self.now = at(when)
+        shown = StringIO()
+        self.lines.clear()
+        with patch.object(command, '_now', lambda: self.now):
+            status = main(
+                ['instructions', '--config', str(self.file), *options],
+                never,
+                never,
+                stdin=StringIO(),
+                stdout=shown,
+                open_broker=self._open,
+            )
+        self.lines += shown.getvalue().splitlines()
+        return status, self.lines[-1]
 
     @property
     def beat(self) -> dict[str, Any]:
         """Return the heartbeat."""
         return json.loads(self.config.heartbeat.read_text(encoding='utf-8'))
+
+    @property
+    def wrong(self) -> set[str]:
+        """Return the kinds of what the heartbeat calls wrong."""
+        assert self.beat['status'] == bool(self.beat['issues'])
+        return {issue['kind'] for issue in self.beat['issues']}
 
     @property
     def results(self) -> dict[str, dict[str, Any]]:
@@ -322,7 +367,41 @@ def give(desk: Desk, name: str = 'a1', **changes: Any) -> Path:
     return write(desk.folder, name, **changes)
 
 
-def never(*_: object) -> Never:
+def never(*_: object, **__: object) -> Never:
     """Fail when something is called that must not be."""
     message = 'this must not be called'
     raise AssertionError(message)
+
+
+OPENING, CLOSING = 'pi-a1-o', 'pi-a1-c'
+"""The references of the two orders of the instruction `a1`."""
+
+
+def opened(desk: Desk, side: str = 'buy', closing_: str = 'close', **more: Any) -> None:
+    """Open ten shares at the open of 2026-03-03, to be closed that day."""
+    last = '2026-03-03' if closing_ == 'close' else '2026-03-05'
+    give(desk, **order_pair(side, closing_=closing_, last=last), **more)
+    desk.lend('2026-03-03 09:00')
+    assert desk.run('2026-03-03 09:05') == []
+    desk.market.fill(OPENING, at('2026-03-03 09:30'))
+    assert desk.run('2026-03-03 09:31') == []
+
+
+def closing_out(desk: Desk, side: str = 'buy') -> None:
+    """Open ten shares and have the closing order at IB, verified."""
+    opened(desk, side)
+    assert desk.run('2026-03-03 09:41') == []
+    assert desk.market.refs == [CLOSING]
+
+
+def stays_wrong(desk: Desk, *kinds: str, sent: int) -> None:
+    """Check that an alarm outlives the day, and that no order follows by itself."""
+    assert set(kinds) <= desk.wrong, desk.wrong
+    begun = desk.now
+    desk.run(begun + timedelta(minutes=1))
+    assert desk.wrong
+    for moment in ('2026-03-03 23:30', '2026-03-04 10:00', '2026-03-05 15:45'):
+        if at(moment) > begun:
+            desk.run(moment)
+            assert desk.wrong, moment
+    assert len(desk.market.sent) == sent

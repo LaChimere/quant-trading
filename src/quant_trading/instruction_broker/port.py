@@ -5,14 +5,14 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from typing import Literal, Protocol
-lazy from collections.abc import Callable, Collection
+lazy from collections.abc import Callable
 lazy from datetime import date, datetime
 lazy from decimal import Decimal
 
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import require_shares
 from quant_trading.orders.planning import Side
-lazy from quant_trading.broker.port import BrokerExecution, BrokerOrder, ListedOrder
+lazy from quant_trading.broker.port import BrokerExecution, BrokerOrder
 lazy from quant_trading.run.schedule import exchange_sessions
 
 _SESSIONS = 21
@@ -94,7 +94,7 @@ class Problem:
 
 
 class SessionError(BrokerError):
-    """Nothing this session says or does can be relied on any more. End the pass."""
+    """The connection was lost, or IB said that its data may be. End the pass."""
 
 
 class NotSentError(BrokerError):
@@ -231,11 +231,17 @@ class Reply:
 
 @dataclass(frozen=True, slots=True)
 class WorkingOrder:
-    """One row from the latest open-order request and its hold reason."""
+    """One row from the latest open-order request, placed by anybody."""
 
-    order: BrokerOrder
+    contract_id: int
+    """Zero when IB's row names no usable contract."""
+    order_ref: str
+    order: BrokerOrder | None
+    """None when the row cannot be read whole."""
     why_held: str | None
     """None means no status message. An empty string means IB reported no hold."""
+    deactivated: bool = False
+    """IB keeps the order and does not work it."""
 
 
 class ProbeReader(Protocol):
@@ -285,21 +291,13 @@ class InstructionBroker(ProbeReader, Protocol):
         """Return each execution, commission and fees, and currency. None means missing."""
         ...
 
-    def open_orders(
-        self, contracts: Collection[int] | None = None
-    ) -> list[WorkingOrder]:
-        """Read strict rows for reconciliation. Check status before acting.
+    def open_orders(self) -> list[WorkingOrder]:
+        """Return every open order in the account. Check each row before acting.
 
-        `contracts` leaves out the rows of every other contract unread, so an
-        unusable one there stops nothing.
-
-        Filled and cancelled orders can arrive during a request and are excluded.
-        An Inactive row alone cannot prove rejection.
+        A row that cannot be read is in the list without its order, so it is
+        never taken for no order. Filled and cancelled orders can arrive during
+        a request and are excluded. An Inactive row alone cannot prove rejection.
         """
-        ...
-
-    def listed_orders(self) -> list[ListedOrder]:
-        """Read minimal cancel identities even when an unrelated quantity is unusable."""
         ...
 
     def completed_orders(self) -> list[BrokerOrder]:
@@ -315,20 +313,28 @@ class InstructionBroker(ProbeReader, Protocol):
         request: Request,
         *,
         wait_seconds: float | None = None,
-        guard: Callable[[], None] | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
         """Reject repeated references in this session. The ledger guards across sessions.
 
-        `guard` runs last, after the account check and right before the order
-        leaves. Whatever it raises keeps the order here. Every error raised by
-        this method means that nothing was sent.
+        `guard` runs last, after the account check, and is given the order id.
+        The order leaves right after it, without another look at anything.
+        Whatever it raises keeps the order here. Every error raised by this
+        method means that nothing was sent.
         """
         ...
 
     def cancel(
-        self, order: WorkingOrder | ListedOrder, *, wait_seconds: float | None = None
+        self,
+        order: WorkingOrder,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[int], None] | None = None,
     ) -> Reply:
-        """Use this client's latest list and confirm on a new connection."""
+        """Use this client's latest list and confirm on a new connection.
+
+        `guard` runs as in `place`.
+        """
         ...
 
     def events(self) -> tuple[OrderEvent, ...]:
@@ -347,6 +353,11 @@ class InstructionBroker(ProbeReader, Protocol):
         """
         ...
 
-    def system_errors(self) -> tuple[Problem, ...]:
-        """Return session-wide IB messages separately from order callbacks."""
+    def check(self) -> None:
+        """Raise unless the session has been sound from its first message on.
+
+        `AccountMismatchError` when IB named another account or a live one,
+        `SessionError` when the connection was lost or IB said that data may
+        be. Neither ever passes, and every other method raises them as well.
+        """
         ...

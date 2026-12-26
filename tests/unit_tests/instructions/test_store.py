@@ -17,20 +17,23 @@ from quant_trading.common.records import Fill
 from quant_trading.instruction_broker.port import Timing
 from quant_trading.instructions.files import Instruction, read_instruction
 from quant_trading.instructions.limits import Limits
-from quant_trading.instructions.store import (
-    ClockWentBackError,
+from quant_trading.instructions.records import (
     Commission,
-    InstructionLedger,
-    InstructionLedgerError,
     Issue,
     Kind,
-    MissingLedgerError,
     NewOrder,
-    Offer,
     OrderRecord,
-    Purpose,
     Role,
     Step,
+    Why,
+)
+from quant_trading.instructions.store import (
+    ClockWentBackError,
+    InstructionLedger,
+    InstructionLedgerError,
+    MissingLedgerError,
+    Offer,
+    Purpose,
     Switch,
 )
 from quant_trading.ledger.store import Ledger
@@ -181,17 +184,19 @@ TABLES = (
     'clock',
     'switch',
     'issue',
-    'alarm',
+    'said',
     'instruction',
     'event',
     'sent',
+    'permanent',
     'step',
     'fill',
     'commission',
     'refusal',
 )
-OPENING = NewOrder('pi-a1-o', Role.OPEN, Side.BUY, 10, Timing.OPEN, 901)
+OPENING = NewOrder('pi-a1-o', Role.OPEN, Side.BUY, 10, Timing.OPEN, 901, 41, 5)
 """The opening order of the good file."""
+CLOSING = NewOrder('pi-a1-c', Role.CLOSE, Side.SELL, 10, Timing.CLOSE, 901, 41, 6)
 
 
 def rows(path: Path) -> dict[str, list[object]]:
@@ -208,20 +213,24 @@ def rows(path: Path) -> dict[str, list[object]]:
     [
         *(f'DELETE FROM {name}' for name in TABLES),  # noqa: S608 - names above
         "UPDATE switch SET state = 'off'",
-        "UPDATE alarm SET text = ''",
+        "UPDATE said SET reason = ''",
+        'UPDATE permanent SET perm_id = 2',
         'UPDATE issue SET open = 0',
         "INSERT {how} INTO issue VALUES (1, '', 'k', '', 0, 0)",
         'UPDATE sent SET shares = 1',
-        "UPDATE step SET kind = 'tried'",
+        "UPDATE step SET kind = 'ended'",
         'UPDATE fill SET shares = 1',
         "UPDATE commission SET amount = '0'",
         'UPDATE clock SET era = 2',
         "UPDATE clock SET reason = 'x'",
         "INSERT {how} INTO clock VALUES (0, '2027', '')",
         "INSERT {how} INTO switch VALUES (1, '', 'off', '')",
-        "INSERT {how} INTO alarm VALUES (1, '', '')",
-        "INSERT {how} INTO sent VALUES ('pi-b1-o', 'b1', 'close', 'buy', 1, 'day', 1, '')",
-        "INSERT {how} INTO sent VALUES ('other', 'b1', 'open', 'buy', 1, 'day', 1, '')",
+        "INSERT {how} INTO said VALUES (1, '', '', '', '')",
+        "INSERT {how} INTO sent VALUES ('pi-b1-o', 'b1', 'person', 'buy', 1, 'day', 1, 1, 1, '')",
+        "INSERT {how} INTO sent VALUES ('other', 'b1', 'open', 'buy', 1, 'day', 1, 1, 1, '')",
+        "INSERT {how} INTO sent VALUES ('other', 'b1', 'close', 'buy', 1, 'day', 1, 1, 1, '')",
+        "INSERT {how} INTO permanent VALUES ('pi-b1-o', 8)",
+        "INSERT {how} INTO permanent VALUES ('pi-b1-c', 7)",
         "INSERT {how} INTO step VALUES (1, 'pi-b1-o', '', 'ended', 0, '')",
         "INSERT {how} INTO fill VALUES ('x.01', 'pi-b1-o', 1, '1', '')",
         "INSERT {how} INTO commission VALUES ('x.01', '0', 'USD')",
@@ -252,11 +261,14 @@ def test_the_file_refuses_to_change_remove_or_replace_a_row(
         ledger.refuse('b.json', b'', 'why', START)
         order = replace(OPENING, order_ref='pi-b1-o')
         ledger.decide_opening(second, LIMITS, START, offered=True, order=order)
-        ledger.add_step('pi-b1-o', Step.LISTED, START)
+        closing_order = replace(CLOSING, order_ref='pi-b1-c')
+        assert not ledger.add_closing('b1', closing_order, START, lambda _: '')
+        ledger.name('pi-b1-o', 7)
+        ledger.learn(ledger.orders('b1')[0], Step.LISTED, START)
         ledger.add_fill(fill('x.01', 'pi-b1-o'), Commission(Decimal(1), 'USD'))
         ledger.set_switch(Switch.HALT, 'why', START)
-        ledger.record_alarm('look', START, quiet=SECOND)
-        ledger.raise_issue('k', 'look', START)
+        ledger.say('close', 'b1', 'why', START)
+        ledger.raise_issue('k', START, 'look')
         ledger.finish('b1', 'done', START)
         ledger.decide_opening(first, LIMITS, SEND_BY, offered=True)
     before = rows(path)
@@ -440,23 +452,13 @@ def test_the_opening_order_is_stored_with_its_claim(path: Path):
     """A claim without its order would leave a sent order unknown."""
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
         instruction = add(ledger)
-        lead = timedelta(seconds=30)
-        for now in (SEND_BY - lead, SEND_BY - SECOND):
-            assert (
-                ledger.decide_opening(
-                    instruction, LIMITS, now, offered=True, order=OPENING, lead=lead
-                )
-                is None
-            )
-        assert ledger.orders('a1') == []
-
         event = ledger.decide_opening(
             instruction, LIMITS, SEND_BY - SECOND, offered=True, order=OPENING
         )
 
         assert event is not None
         (order,) = ledger.orders('a1')
-        assert (order.order, order.remaining) == (OPENING, 10)
+        assert (order.order, order.at) == (OPENING, SEND_BY - SECOND)
 
 
 def test_a_switch_stops_a_decision_that_is_under_way(path: Path):
@@ -472,82 +474,163 @@ def test_a_switch_stops_a_decision_that_is_under_way(path: Path):
         assert event is not None
 
 
-def step(
-    ledger: InstructionLedger, kind: Step, shares: int | None = None
-) -> OrderRecord:
-    """Record something of the good file's opening order and return the order."""
-    ledger.add_step('pi-a1-o', kind, START, shares=shares)
-    return ledger.orders('a1')[0]
+def learned(path: Path, *facts: tuple[Step, int | None, str]) -> OrderRecord:
+    """Return the good file's opening order after these facts."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        for number, (kind, shares, note) in enumerate(facts):
+            order = ledger.orders('a1')[0]
+            if kind is Step.CANCEL:
+                # Stands for an execution here.
+                ledger.add_fill(fill(f'x{number}.01', shares=shares or 0), None)
+            else:
+                ledger.learn(order, kind, START, shares=shares, note=note)
+        return ledger.orders('a1')[0]
 
 
-def test_fills_count_once_and_the_larger_number_stands(path: Path):
-    """IB's own count of an order can be ahead of its executions."""
+ENDED, FILLED = (Step.ENDED, 4, 'Cancelled'), (Step.ENDED, 10, 'Filled')
+TRADED = (Step.CANCEL, 4, '')
+LISTED = (Step.LISTED, None, '')
+
+
+@pytest.mark.parametrize(
+    ('facts', 'proven', 'contradicted', 'confirmed', 'possible'),
+    [
+        ([], None, False, 0, 0),
+        ([LISTED], None, False, 0, 0),
+        ([(Step.MISSING, None, '')], None, False, 0, 0),
+        ([(Step.CANCEL, 10, '')], None, False, 10, 10),
+        ([(Step.ENDED, 0, 'Cancelled')], 0, False, 0, 0),
+        ([ENDED], 4, False, 4, 4),
+        ([ENDED, TRADED], 4, False, 4, 4),
+        ([FILLED], 10, False, 10, 10),
+        ([(Step.ENDED, None, 'Cancelled')], None, False, 0, 0),
+        ([(Step.ENDED, None, 'Cancelled'), TRADED], None, False, 4, 4),
+        ([(Step.ENDED, None, 'Filled')], None, False, 0, 0),
+        ([(Step.ENDED, None, 'Filled'), (Step.CANCEL, 10, '')], 10, False, 10, 10),
+        ([(Step.ENDED, None, 'Cancelled'), ENDED], 4, False, 4, 4),
+        ([FILLED, TRADED], None, False, 4, 10),
+        ([(Step.COUNTED, 3, ''), LISTED], None, False, 3, 3),
+        ([ENDED, (Step.CANCEL, 5, '')], None, True, 4, 5),
+        ([ENDED, FILLED], None, True, 4, 10),
+        ([(Step.ENDED, 11, 'Cancelled')], None, True, 11, 11),
+        ([(Step.ENDED, 9, 'Filled')], None, True, 9, 9),
+        ([(Step.COUNTED, 5, ''), ENDED], None, True, 4, 5),
+        ([ENDED, LISTED], None, True, 4, 4),
+        ([LISTED, ENDED], 4, False, 4, 4),
+    ],
+)
+def test_only_records_that_agree_prove_what_an_order_filled(
+    path: Path,
+    facts: list[tuple[Step, int | None, str]],
+    proven: int | None,
+    contradicted: bool,  # noqa: FBT001 - one table row
+    confirmed: int,
+    possible: int,
+):
+    """IB calls it over and gives a count, and nothing else speaks against it."""
+    order = learned(path, *facts)
+
+    assert (order.proven, order.contradicted) == (proven, contradicted)
+    assert (order.confirmed, order.possible) == (confirmed, possible)
+
+
+def test_a_fact_is_recorded_once(path: Path):
+    """A pass a minute would otherwise fill the ledger. A cancel counts each time."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        news = [
+            ledger.learn(ledger.orders('a1')[0], kind, START, shares=shares)
+            for kind, shares in (
+                (Step.LISTED, None),
+                (Step.LISTED, None),
+                (Step.HELD, None),
+                (Step.LISTED, None),
+                (Step.COUNTED, 3),
+                (Step.COUNTED, 3),
+                (Step.CANCEL, None),
+                (Step.CANCEL, None),
+                (Step.ENDED, 3),
+                (Step.ENDED, 3),
+                (Step.LISTED, None),
+            )
+        ]
+        assert news == [
+            True, False, True, True, True, False, True, True, True, False, True
+        ]  # fmt: skip
+
+
+def test_fills_count_once(path: Path):
+    """The same execution with other contents is refused."""
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
         ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
         news = [ledger.add_fill(fill('x.01', shares=4), None) for _ in range(2)]
         assert news == [True, False]
         ledger.add_fill(fill('x.02', shares=4, price='49'), None)
-        assert step(ledger, Step.COUNTED, 3).filled == 4
-        order = step(ledger, Step.COUNTED, 6)
-        assert (order.filled, order.remaining) == (6, 4)
+        (order,) = ledger.orders('a1')
+        assert order.executed == 4
         assert ledger.commissions(order) == [None]
 
         with pytest.raises(InstructionLedgerError, match='reported twice'):
             ledger.add_fill(fill('x.01', shares=5), None)
 
 
-def test_only_proof_ends_an_order_and_only_a_count_settles_it(path: Path):
-    """An order that is seen again can trade again, whoever said it was over."""
+def test_a_closing_order_is_written_in_its_last_check(path: Path):
+    """A refusal leaves nothing behind, and a clock that went back refuses as well."""
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
         ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
-        for kind in (Step.TRIED, Step.ANSWERED, Step.LISTED, Step.HELD, Step.ODD):
-            order = step(ledger, kind)
-            assert (order.over, order.final, order.remaining) == (False, False, 10)
-        order = step(ledger, Step.MISSING)
-        assert (order.over, order.remaining) == (False, 10)
-        step(ledger, Step.CANCEL)
-        order = step(ledger, Step.ENDED)
-        assert (order.over, order.final, order.remaining) == (True, False, 0)
-        order = step(ledger, Step.ENDED, 4)
-        assert (order.over, order.final, order.filled) == (True, True, 4)
-        order = step(ledger, Step.LISTED)
-        assert (order.over, order.final, order.remaining) == (False, False, 6)
+        assert ledger.add_closing('a1', CLOSING, START, lambda _: 'no') == 'no'
+        with pytest.raises(ClockWentBackError):
+            ledger.add_closing('a1', CLOSING, START - SECOND, lambda _: '')
+        assert len(ledger.orders('a1')) == 1
+        assert ledger.add_closing('a1', CLOSING, START, lambda _: '') == ''
+        assert ledger.reasons('a1') == []
 
-        ledger.settle('pi-a1-o', 5, 'seen at IB', START)
-        assert ledger.orders('a1')[0].final
-        with pytest.raises(InstructionLedgerError, match='no such order'):
-            ledger.settle('pi-b1-o', 5, 'seen at IB', START)
-
-
-def test_an_instruction_can_end_open_again_and_end(path: Path):
-    """It ends once each time."""
-    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
-        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
-        ledger.finish('a1', 'done', START)
-        assert ledger.unfinished() == []
+        again = replace(CLOSING, order_ref='pi-a1-d')
         with pytest.raises(sqlite3.IntegrityError):
-            ledger.finish('a1', 'done', START)
-        ledger.add_event('a1', Kind.REOPENED, 'why', START)
+            ledger.add_closing('a1', again, START, lambda _: '')
+        for number in (1, 2):
+            person = replace(CLOSING, order_ref=f'pi-a1-p{number}', role=Role.PERSON)
+            assert ledger.add_closing('a1', person, START, lambda _: '') == ''
+        assert ledger.reasons('a1') == [Why.BY_PERSON]
+
+
+def test_an_instruction_left_to_a_person_ends_only_when_finished(path: Path):
+    """After the end something new can bring it back."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        ledger.leave('a1', Why.NOT_SENT, START)
+        ledger.leave('a1', Why.NOT_SENT, START)
+        ledger.leave('a1', Why.CONTRADICTION, START)
+        assert ledger.reasons('a1') == [Why.NOT_SENT, Why.CONTRADICTION]
+        ledger.finish('a1', 'by a person', START)
+        assert (ledger.reasons('a1'), ledger.unfinished()) == ([], [])
+        with pytest.raises(sqlite3.IntegrityError):
+            ledger.finish('a1', 'by a person', START)
+        ledger.leave('a1', Why.LATE_RECORD, START)
+        assert ledger.reasons('a1') == [Why.LATE_RECORD]
         assert len(ledger.unfinished()) == 1
-        ledger.finish('a1', 'done', START)
+        ledger.finish('a1', 'by a person', START)
         assert ledger.unfinished() == []
 
 
 def test_an_issue_stays_until_it_is_cleared(path: Path):
-    """It keeps the time since when it is wrong, also when its text changes."""
+    """It keeps the time since when it is wrong."""
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
-        ledger.raise_issue('a1/x', 'ten', START)
-        ledger.raise_issue('a1/x', 'ten', START + SECOND)
-        ledger.raise_issue('a1/x', 'nine', START + 2 * SECOND)
-        assert ledger.issues() == {'a1/x': Issue(START, 'nine', for_person=False)}
-        ledger.clear_issue('a1/x', START + 3 * SECOND)
-        ledger.clear_issue('a1/x', START + 4 * SECOND)
-        ledger.raise_issue('a1/x', 'ten', START + 5 * SECOND)
+        assert not ledger.was_raised('x')
+        ledger.raise_issue('x', START, 'ten')
+        ledger.raise_issue('x', START + SECOND, 'nine')
+        assert ledger.issues() == {'x': Issue(START, 'ten', for_person=False)}
+        ledger.clear_issue('x', START + 3 * SECOND)
+        ledger.clear_issue('x', START + 4 * SECOND)
+        assert ledger.was_raised('x')
+        ledger.raise_issue('x', START + 5 * SECOND, for_person=True)
 
-        assert ledger.issue_times('a1/x') == [
+        assert ledger.issue_times('x') == [
             (START, START + 3 * SECOND),
             (START + 5 * SECOND, None),
         ]
+        assert ledger.raised_since(START + SECOND) == [(START + 5 * SECOND, 'x')]
 
 
 def test_a_new_count_of_the_clock_keeps_the_former_one(path: Path):
@@ -563,13 +646,3 @@ def test_a_new_count_of_the_clock_keeps_the_former_one(path: Path):
         with pytest.raises(ClockWentBackError):
             ledger.observe(START - SECOND)
     assert len(rows(path)['clock']) == 2
-
-
-def test_the_same_alarm_is_kept_once_in_a_while(path: Path):
-    """A pass every minute would otherwise fill the ledger."""
-    hour = timedelta(hours=1)
-    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
-        for minutes in (0, 1, 59, 60, 61):
-            ledger.record_alarm('look', START + minutes * hour / 60, quiet=hour)
-
-        assert [at for at, _ in ledger.alarms(START)] == [START, START + hour]

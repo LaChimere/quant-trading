@@ -99,11 +99,15 @@ def _read(path: Path, symbol: str) -> tuple[datetime, dict[str, Any] | None]:
     # True equals 1 in Python.
     if type(schema) is not int or schema != SCHEMA or not isinstance(rows, list):
         _refuse('it is not a list of this kind')
-    found = [
-        cast('dict[str, Any]', row)
-        for row in cast('list[Any]', rows)
-        if isinstance(row, dict) and cast('dict[str, Any]', row).get('symbol') == symbol
-    ]
+    named: list[dict[str, Any]] = []
+    for row in cast('list[Any]', rows):
+        # A row for an unknown stock could be the one for this stock.
+        if not isinstance(row, dict) or not isinstance(
+            cast('dict[str, Any]', row).get('symbol'), str
+        ):
+            _refuse('a row does not name its stock')
+        named.append(cast('dict[str, Any]', row))
+    found = [row for row in named if row['symbol'] == symbol]
     if len(found) > 1:
         _refuse('it names the stock twice')
     return _moment(table.get('generated')), found[0] if found else None
@@ -145,8 +149,7 @@ def read_restriction(path: Path, symbol: str, now: datetime) -> Restriction:
     if not -AHEAD <= now - generated <= RESTRICTED_AGE:
         _refuse('it is too old, or from the future')
     triggered = None if row is None else row.get('triggered_at')
-    return Restriction(
-        generated,
-        listed=row is not None,
-        triggered_at=None if triggered is None else _moment(triggered),
-    )
+    moment = None if triggered is None else _moment(triggered)
+    if moment is not None and moment - now > AHEAD:
+        _refuse('it names a restriction from the future')
+    return Restriction(generated, listed=row is not None, triggered_at=moment)

@@ -23,7 +23,11 @@ from quant_trading.instruction_broker.port import (
 from quant_trading.orders.planning import Side
 from tests.paper_tests import instructions
 from tests.paper_tests.common import Settings
-from tests.simulation.instruction_broker import SimulatedInstructions, SimulatedReply
+from tests.simulation.instruction_broker import (
+    SimulatedInstructions,
+    SimulatedReply,
+    whole,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -105,7 +109,7 @@ def test_simulated_session():
     assert held.events[0].error == Problem(404, 'held')
     (order,) = broker.open_orders()
     assert order.why_held == 'locate'
-    assert order.order.order_id == held.order_id
+    assert whole(order).order_id == held.order_id
     assert broker.cancel(order).events[0].status == 'Cancelled'
     assert not broker.open_orders()
     with pytest.raises(StaleCompletedOrderError):
@@ -146,7 +150,7 @@ def test_simulated_unacknowledged_arrival(failure: str):
     with pytest.raises(BrokerError, match='reference'):
         broker.place(request)
     (order,) = broker.open_orders()
-    assert order.order.order_ref == 'test'
+    assert order.order_ref == 'test'
     broker.pending.append(
         OrderEvent(
             datetime.now(UTC), reply.client_id, reply.order_id, 'PreSubmitted', 'locate'
@@ -175,11 +179,11 @@ def test_simulated_cancel_can_fail(response: SimulatedReply, outcome: Outcome):
     broker = SimulatedInstructions([STOCK])
     broker.place(simulated_request(broker))
     broker.cancel_responses['test'] = response
-    (listed,) = broker.listed_orders()
+    (listed,) = broker.open_orders()
     reply = broker.cancel(listed)
     assert reply.outcome == outcome
     assert reply.transport_error == response.transport_error
-    assert broker.open_orders()[0].order.order_ref == 'test'
+    assert broker.open_orders()[0].order_ref == 'test'
 
 
 def test_simulated_fill_during_cancel():
@@ -189,7 +193,7 @@ def test_simulated_fill_during_cancel():
     broker.cancel_responses['test'] = SimulatedReply(
         (OrderEvent(datetime.now(UTC), 0, 0, 'Filled', filled=Decimal(3)),)
     )
-    broker.cancel(broker.listed_orders()[0])
+    broker.cancel(broker.open_orders()[0])
     assert not broker.open_orders()
     with pytest.raises(StaleCompletedOrderError):
         broker.completed_orders()
@@ -210,7 +214,7 @@ def test_simulated_account_failure_closes_session():
     with pytest.raises(BrokerError, match='account'):
         broker.cancel(order)
     broker.account_matches = True
-    with pytest.raises(BrokerError, match='connected'):
+    with pytest.raises(BrokerError, match='lost'):
         broker.open_orders()
     assert not broker.cancelled
     broker.reconnect()

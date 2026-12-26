@@ -1,35 +1,55 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="title">
-  <title id="title">One paper instruction, from its file to its end</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 400" role="img" aria-labelledby="title">
+  <title id="title">The states of one paper instruction and the evidence that leads from one to the next</title>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#416273"/></marker>
+    <marker id="red" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#a8443b"/></marker>
   </defs>
-  <rect width="860" height="270" fill="#fff"/>
+  <rect width="980" height="400" fill="#fff"/>
   <g fill="#eef5f8" stroke="#416273">
-    <rect x="16" y="85" width="150" height="54" rx="6"/>
-    <rect x="16" y="200" width="150" height="54" rx="6" fill="#fdeceb"/>
-    <rect x="236" y="85" width="150" height="54" rx="6"/>
-    <rect x="476" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
-    <rect x="476" y="108" width="150" height="54" rx="6" fill="#fff5dd"/>
-    <rect x="476" y="200" width="150" height="54" rx="6" fill="#fff5dd"/>
-    <rect x="694" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
+    <rect x="16" y="130" width="140" height="56" rx="6"/>
+    <rect x="226" y="130" width="140" height="56" rx="6"/>
+    <rect x="456" y="130" width="140" height="56" rx="6"/>
+    <rect x="686" y="130" width="140" height="56" rx="6"/>
+    <rect x="16" y="20" width="140" height="56" rx="6" fill="#fff5dd"/>
+    <rect x="456" y="20" width="140" height="56" rx="6" fill="#e4f4ec"/>
+    <rect x="226" y="310" width="600" height="66" rx="6" fill="#fdeceb" stroke="#a8443b"/>
   </g>
   <g fill="none" stroke="#416273" stroke-width="2" marker-end="url(#arrow)">
-    <path d="M166 112H232"/><path d="M91 139V196"/>
-    <path d="M386 100L472 50"/><path d="M386 114L472 132"/><path d="M386 128L472 216"/>
-    <path d="M626 43H690"/>
+    <path d="M156 158H222"/><path d="M366 158H452"/><path d="M596 158H682"/>
+    <path d="M86 130V80"/><path d="M296 130V48H452"/><path d="M756 130V60H600"/>
+    <path d="M900 343V32H600" stroke-dasharray="6 4"/>
+  </g>
+  <path d="M826 343H900" fill="none" stroke="#416273" stroke-width="2" stroke-dasharray="6 4"/>
+  <g fill="none" stroke="#a8443b" stroke-width="2" marker-end="url(#red)">
+    <path d="M296 186V306"/><path d="M526 186V306"/><path d="M756 186V306"/>
   </g>
   <g text-anchor="middle" font-family="sans-serif" fill="#162f3b">
     <g font-size="16" font-weight="bold">
-      <text x="91" y="108">File</text><text x="91" y="223">Refused</text>
-      <text x="311" y="108">Recorded</text><text x="551" y="39">Claimed</text>
-      <text x="551" y="131">Skipped</text><text x="551" y="223">Expired</text>
-      <text x="769" y="39">Finished</text>
+      <text x="86" y="155">Recorded</text><text x="296" y="155">Opening sent</text>
+      <text x="526" y="155">Position held</text><text x="756" y="155">Closing sent</text>
+      <text x="86" y="45">Not opened</text><text x="526" y="45">Finished</text>
+      <text x="526" y="336">Left to a person</text>
     </g>
-    <g font-size="13">
-      <text x="91" y="127">&lt;id&gt;.json</text><text x="91" y="242">not of the form</text>
-      <text x="311" y="127">first content stands</text><text x="551" y="58">due, within limits</text>
-      <text x="551" y="150">over a limit</text><text x="551" y="242">send_by has passed</text>
-      <text x="769" y="58">position is closed</text>
+    <g font-size="12">
+      <text x="86" y="173">file is whole</text><text x="296" y="173">once at most</text>
+      <text x="526" y="173">N shares proven</text><text x="756" y="173">once, N shares</text>
+      <text x="86" y="63">skipped or expired</text><text x="526" y="63">nothing is left</text>
+      <text x="526" y="357">alarm stays, stock frozen, no order follows by itself</text>
+      <text x="189" y="150">last look</text>
+      <text x="409" y="134">ended with a</text><text x="409" y="150">count above 0</text>
+      <text x="639" y="118">all conditions,</text><text x="639" y="134">then the</text><text x="639" y="150">last look</text>
+      <text x="374" y="42">ended with count 0</text>
+      <text x="684" y="54">all N proven filled</text>
     </g>
+    <g font-size="12" fill="#8a332c" text-anchor="start">
+      <text x="304" y="226">not over by the closing</text><text x="304" y="242">auction's last moment,</text><text x="304" y="258">or records disagree</text>
+      <text x="534" y="210">another order,</text><text x="534" y="226">or not closed</text><text x="534" y="242">in time</text>
+      <text x="466" y="94">anything new after it:</text><text x="466" y="110">left to a person</text>
+      <text x="764" y="226">not verified</text><text x="764" y="242">in time, or not</text><text x="764" y="258">all filled</text>
+    </g>
+    <text x="908" y="200" font-size="12" text-anchor="start">a person</text>
+    <text x="908" y="216" font-size="12" text-anchor="start">ends it, and</text>
+    <text x="908" y="232" font-size="12" text-anchor="start">IB shows</text>
+    <text x="908" y="248" font-size="12" text-anchor="start">nothing</text>
   </g>
 </svg>

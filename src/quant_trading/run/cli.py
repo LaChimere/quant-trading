@@ -303,30 +303,26 @@ def _instruction_arguments(command: argparse.ArgumentParser) -> None:
         ('--dry-run', 'check the files and keep a ledger, without a connection to IB'),
         ('--first-run', 'create the ledger for sending, and make a pass'),
         ('--halt', 'open nothing more and cancel openings; closing orders stay'),
-        ('--flatten', 'cancel every order of the instructions and close at the market'),
-        ('--resume', 'end --halt or --flatten, and make a pass'),
+        ('--resume', 'end --halt, and make a pass'),
+        ('--acknowledge', 'end the alarms about the system that a person has seen to'),
         ('--reset-clock', 'count the clock from now on, after it once ran ahead'),
-        ('--acknowledge', 'end the alarms that only a person can end'),
     ):
         command.add_argument(option, action='store_true', help=summary)
     command.add_argument(
-        '--settle',
-        metavar='<order reference>',
-        help='record that an order is over, as somebody saw at IB',
+        '--close',
+        metavar='<instruction id>',
+        help='send one more closing order at the market, after looking at IB',
     )
     command.add_argument(
-        '--filled',
-        type=_shares,
-        metavar='<shares>',
-        help='with --settle: all shares the order filled',
+        '--shares', type=_shares, metavar='<shares>', help='with --close: how many'
     )
     command.add_argument(
         '--finish',
         metavar='<instruction id>',
-        help='record that nothing of an instruction is left at IB',
+        help='end an instruction, if IB shows no order and no share of it',
     )
     command.add_argument(
-        '--reason', default='', help='why; kept in the ledger with what a person says'
+        '--reason', help='why; kept in the ledger with what a person asks for'
     )
 
 

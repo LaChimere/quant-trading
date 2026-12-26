@@ -80,16 +80,14 @@ def options(config: Path, **given: Any) -> argparse.Namespace:
         'dry_run',
         'first_run',
         'halt',
-        'flatten',
         'resume',
         'reset_clock',
         'acknowledge',
     )
-    texts = dict.fromkeys(('settle', 'filled', 'finish'))
+    texts = dict.fromkeys(('close', 'shares', 'finish', 'reason'))
     return argparse.Namespace(
         **{
             'config': config,
-            'reason': '',
             **dict.fromkeys(names, False),
             **texts,
             **given,
@@ -610,15 +608,16 @@ def test_a_folder_in_a_working_copy_is_refused(trial: Trial):
 @pytest.mark.parametrize(
     ('given', 'says'),
     [
-        ({'halt': True, 'flatten': True, 'reason': 'x'}, 'one option at a time'),
+        ({'halt': True, 'resume': True, 'reason': 'x'}, 'one option at a time'),
         ({'dry_run': True, 'first_run': True}, 'one option at a time'),
-        ({'halt': True}, '--reason goes with'),
-        ({'reset_clock': True, 'reason': ' '}, '--reason goes with'),
+        ({'halt': True}, '--halt needs a --reason'),
+        ({'reset_clock': True, 'reason': ' '}, '--reset-clock needs a --reason'),
         ({'reason': 'x'}, '--reason goes with'),
-        ({'settle': 'pi-a1-o', 'reason': 'x'}, '--filled goes with'),
-        ({'finish': 'a1', 'filled': 3, 'reason': 'x'}, '--filled goes with'),
-        ({'settle': 'pi-a1-o', 'filled': 3}, '--reason goes with'),
-        ({'acknowledge': True, 'halt': True, 'reason': 'x'}, 'one option'),
+        ({'close': 'a1', 'reason': 'x'}, '--shares goes with'),
+        ({'close': 'a1', 'shares': 0, 'reason': 'x'}, 'at least 1'),
+        ({'finish': 'a1', 'shares': 3, 'reason': 'x'}, '--shares goes with'),
+        ({'close': 'a1', 'shares': 3}, '--close needs a --reason'),
+        ({'finish': '', 'reason': 'x'}, 'name the instruction'),
         ({}, 'without a broker'),
     ],
 )

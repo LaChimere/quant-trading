@@ -16,6 +16,7 @@ from quant_trading.instructions.config import (
 )
 from quant_trading.instructions.limits import Limits
 from quant_trading.run.config import ConfigError
+from quant_trading.run.lock import lock_path
 from tests.simulation.instructions import ACCOUNT, CONFIG
 
 if TYPE_CHECKING:
@@ -237,8 +238,6 @@ def test_the_closing_times_have_defaults_and_can_be_changed(tmp_path: Path):
     assert load_config(write(tmp_path)).closing == ClosingTimes(
         timedelta(minutes=25),
         timedelta(minutes=11),
-        timedelta(minutes=1),
-        timedelta(minutes=2),
     )
 
     changed = f'{CONFIG}\n[closing]\nclose_auction_from_minutes = 20\n'
@@ -253,11 +252,10 @@ def test_the_closing_times_have_defaults_and_can_be_changed(tmp_path: Path):
         ('close_auction_from = 20', 'unknown keys'),
         ('close_auction_from_minutes = "20"', 'must be a whole number'),
         ('close_auction_from_minutes = 0', 'must be from 1 to 180'),
-        ('day_order_until_minutes = 181', 'must be from 1 to 180'),
+        ('open_auction_from_minutes = 181', 'must be from 1 to 180'),
         ('open_auction_from_minutes = 8', 'before the last moment for the opening'),
         ('close_auction_from_minutes = 161', 'too little time on an early close'),
-        ('day_order_until_minutes = 16', 'after the last moment for the closing'),
-        ('day_order_from_minutes = 179', 'too little time on an early close'),
+        ('day_order_until_minutes = 2', 'unknown keys'),
     ],
 )
 def test_a_wrong_closing_time_is_refused(tmp_path: Path, line: str, says: str):
@@ -271,8 +269,6 @@ def test_a_wrong_closing_time_is_refused(tmp_path: Path, line: str, says: str):
     [
         'open_auction_from_minutes = 9',
         'close_auction_from_minutes = 160',
-        'day_order_until_minutes = 15',
-        'day_order_from_minutes = 178',
     ],
 )
 def test_the_widest_closing_times_leave_a_window(tmp_path: Path, line: str):
@@ -306,20 +302,30 @@ def test_the_lock_folder_may_be_in_a_working_copy_that_ignores_it(tmp_path: Path
         ('out/results.jsonl', f'locks/{ACCOUNT}.lock'),
         ('out/heartbeat.json', 'instructions.toml'),
         ('out/heartbeat.json', 'lists/borrow.json'),
+        ('"locks"', '"out/heartbeat.json"'),
+        ('"locks"', '"state/instructions.sqlite"'),
+        ('out/heartbeat.json', 'out/RESULTS.jsonl'),
+        ('out/heartbeat.json', 'Out/re\u0301sults.jsonl'),
+        ('out/heartbeat.json', 'out/results.jsonl/heartbeat.json'),
+        ('"inbox"', '"out"'),
+        ('"inbox"', '"locks/inbox"'),
+        ('out/heartbeat.json', 'inbox'),
     ],
 )
 def test_a_file_written_whole_never_replaces_another(
     tmp_path: Path, old: str, new: str
 ):
     """The check comes before anything is written, so the files are as they were."""
-    path = write(tmp_path, CONFIG.replace(old, new))
+    text = CONFIG.replace('out/results.jsonl', 'out/r\u00e9sults.jsonl')
+    text = CONFIG if 're\u0301' not in new else text
+    path = write(tmp_path, text.replace(old, new))
     (tmp_path / 'inbox').mkdir()
     instruction = tmp_path / 'inbox' / 'a1.json'
     instruction.write_bytes(b'an instruction')
     before = path.read_bytes()
 
     with pytest.raises(
-        ConfigError, match=r'inside paths\.instructions|the same file as'
+        ConfigError, match=r'inside paths\.instructions|the same file as|is a file'
     ):
         check_paths(path, load_config(path))
 
@@ -329,3 +335,39 @@ def test_a_file_written_whole_never_replaces_another(
         'inbox',
         'instructions.toml',
     ]
+
+
+def test_a_name_in_other_letters_is_the_same_file_where_the_volume_says_so(
+    tmp_path: Path,
+):
+    """On a volume that takes `INBOX` for `inbox` the heartbeat would replace a file."""
+    (tmp_path / 'inbox').mkdir()
+    (tmp_path / 'inbox' / 'a1.json').write_bytes(b'an instruction')
+    path = write(tmp_path, CONFIG.replace('out/heartbeat.json', 'INBOX/a1.json'))
+    if not (tmp_path / 'INBOX').exists():
+        # Two folders here, so nothing is in danger.
+        check_paths(path, load_config(path))
+        return
+    with pytest.raises(ConfigError, match=r'inside paths\.instructions'):
+        check_paths(path, load_config(path))
+
+
+@pytest.mark.parametrize('what', ['lock', 'heartbeat', 'results'])
+def test_a_hard_link_to_an_instruction_is_refused(tmp_path: Path, what: str):
+    """The two names are one file, wherever they are."""
+    path = write(tmp_path)
+    config = load_config(path)
+    config.instructions.mkdir()
+    instruction = config.instructions / 'a1.json'
+    instruction.write_bytes(b'an instruction')
+    check_paths(path, config)
+    place = {
+        'lock': lock_path(config.locks, ACCOUNT),
+        'heartbeat': config.heartbeat,
+        'results': config.results,
+    }[what]
+    place.parent.mkdir()
+    place.hardlink_to(instruction)
+
+    with pytest.raises(ConfigError, match=r'inside paths\.instructions'):
+        check_paths(path, config)

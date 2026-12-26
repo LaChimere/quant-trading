@@ -32,8 +32,8 @@ def write(folder: Path, **changes: Any) -> Path:
 
 
 def test_a_row_is_found_and_a_missing_stock_is_told(tmp_path: Path):
-    """Rows of other stocks may be of any form."""
-    path = write(tmp_path, rows=[{'symbol': 'odd one', 'shares': '>1'}, 'x', ROW])
+    """What the rows of other stocks say besides their name does not matter."""
+    path = write(tmp_path, rows=[{'symbol': 'odd one', 'shares': '>1'}, ROW])
 
     assert read_borrow(path, 'FAKECO') == Borrow(NOW, 300, Decimal('1.25'))
     assert read_borrow(path, 'FAKEXA') == Borrow(NOW, None, None)
@@ -58,6 +58,9 @@ def test_the_restricted_list_names_a_stock_or_not(tmp_path: Path):
         {'generated': '2026-03-03T09:00:00'},
         {'generated': None},
         {'rows': [ROW, ROW]},
+        {'rows': ['x', ROW]},
+        {'rows': [ROW, {'symbo': 'FAKEXA'}]},
+        {'rows': [ROW, {'symbol': 7}]},
         {'rows': [ROW | {'shares': -1}]},
         {'rows': [ROW | {'shares': True}]},
         {'rows': [ROW | {'fee_rate': 'NaN'}]},
