@@ -533,7 +533,8 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 - **Its own ledger.** Instructions do not use the ledger, the targets or the pre-trade checks of the rule. The two never run on one account at the same time; both take the account's run lock.
 - **Opening orders** are held to a limit per order and a limit on all short positions together. Each is sent at most once and never after its time. One whose shares cannot be borrowed is skipped, or cancelled before the cutoff, and recorded.
 - **Closing orders** are the program's own duty. It sends them from the fills it recorded, never for more than the position IB reports. No limit, expiry or stop holds them back.
-- **Submission** goes through ib_async and not through the Nautilus node, because the reason IB gives for holding or refusing an order is part of what is tested. This is an exception to D3 for this command only (owner, 2026-12-26).
+- **Submission** goes through ib_async and not through the Nautilus node, because the reason IB gives for holding or refusing an order is part of what is tested. This is an exception to D3 for this command only (owner, 2026-12-26). The framework requirement in section 2 and the target-based submission path in sections 3 and 4 apply to rebalances. Section 4.11 uses ib_async directly for paper instructions only.
+- **Authorization.** The agent authorizes a scheduled paper instruction source and its limits before enabling it. Each instruction within that authorization may run without a separate prompt.
 - **What the paper account cannot show.** IBKR does not support auction orders on paper accounts and simulates fills from the top of the book ([IBKR FAQ](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733); b). Fills here are evidence of order handling, not of auction prices.
 
 ## 5. Decisions
