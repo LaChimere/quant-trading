@@ -18,7 +18,7 @@ from quant_trading.instructions.files import (
     PRIMARY_EXCHANGES,
     InstructionError,
 )
-from quant_trading.instructions.fills import Reports, evidence
+from quant_trading.instructions.fills import Reports, evidence, latest_fills
 from quant_trading.instructions.journal import (
     RefusalError,
     check_text,
@@ -26,11 +26,18 @@ from quant_trading.instructions.journal import (
     locked,
     require,
 )
-from quant_trading.instructions.orders import CLIENT, Command, checked_time, reference
+from quant_trading.instructions.orders import (
+    CLIENT,
+    Command,
+    checked_time,
+    matches,
+    reference,
+)
 from quant_trading.orders.planning import Side
 from quant_trading.run.config import ConfigError
 lazy from quant_trading.instruction_broker.ib import PaperBroker
-lazy from quant_trading.instruction_broker.port import Execution, Reply
+lazy from quant_trading.instruction_broker.port import Execution, Reply, WorkingOrder
+lazy from quant_trading.instructions.config import InstructionConfig
 lazy from quant_trading.instructions.files import Instruction
 lazy from quant_trading.instructions.journal import Journal, Row
 
@@ -72,7 +79,11 @@ def _parse(args: list[str]) -> tuple[Path, Command, list[Listing]]:
             *related,
         ]:
             symbol, exchange = _listing(stock)
-            if not re.fullmatch(r'[1-9][0-9]*', shares) or len(related) > 1:
+            if (
+                re.search(r'[\x00-\x1f\x7f-\x9f]', reason)
+                or not re.fullmatch(r'[1-9][0-9]*', shares)
+                or len(related) > 1
+            ):
                 raise ValueError
             key = related[0] if related else ''
             if key and (
@@ -158,7 +169,7 @@ def _status(broker: PaperBroker, stocks: list[Listing]) -> Result:
     data['completed'] = (
         None if completed is None else [asdict(row) for row in completed]
     )
-    fills = read('executions', broker.executions)
+    fills = read('executions', lambda: latest_fills(broker.executions()))
     data['executions'] = None if fills is None else [asdict(fill) for fill in fills]
     if fills and any(_missing_fee(fill) for fill in fills):
         missing.append('commissions')
@@ -211,18 +222,63 @@ def _status(broker: PaperBroker, stocks: list[Listing]) -> Result:
     return int(bool(missing)), data
 
 
+def _working_id(order: Row, working: list[WorkingOrder]) -> tuple[int, str]:
+    candidates = [
+        entry.order
+        for entry in working
+        if entry.order.order_ref == order['ref']
+        or (entry.order.client_id, entry.order.order_id)
+        == (order['client_id'], order['order_id'])
+    ]
+    if not candidates:
+        return 0, 'not listed'
+    if len(candidates) != 1:
+        return 0, 'ambiguous working orders'
+    row = candidates[0]
+    if not matches(row, order, row.perm_id):
+        return 0, 'working order mismatch'
+    return row.perm_id, 'working'
+
+
+def _record_leg(
+    journal: Journal,
+    order: Row,
+    reports: Reports,
+    working: list[WorkingOrder],
+    now: datetime,
+) -> Row:
+    known = journal.permanent(order['ref'])
+    perm, source = (known, 'journal') if known else _working_id(order, working)
+    row = evidence(journal, order, reports, now.date(), working_perm=perm)
+    if not known and (
+        row['conflict']
+        or source in {'ambiguous working orders', 'working order mismatch'}
+    ):
+        row['perm_id'] = 0
+        row['confirmed'] = None
+        if row['conflict']:
+            source = 'conflicting evidence'
+    elif not perm and row['perm_id']:
+        source = 'history'
+    row['perm_source'] = source
+    return row
+
+
 def _record(broker: PaperBroker, journal: Journal, item: Instruction) -> Result:
     completed = broker.completed_orders()
-    fills = broker.executions()
+    fills = latest_fills(broker.executions())
+    working = broker.open_orders()
     now = checked_time(broker)
     reports = Reports(completed, fills, broker.events())
     rows: list[Row] = []
-    for action, leg in (('open', item.opening), ('close', item.closing)):
-        ref = reference(item, action)
-        order = journal.attempt(ref)
-        if not order or leg.session != now.date():
+    refs = {reference(item, action) for action in ('open', 'close')}
+    for order in journal.rows:
+        if order['event'] != 'prepare' or order['action'] == 'cancel':
             continue
-        rows.append(evidence(journal, order, reports, now.date()))
+        if order['ref'] not in refs and order.get('related') != item.instruction_id:
+            continue
+        if order['at'].partition('T')[0] == now.date().isoformat():
+            rows.append(_record_leg(journal, order, reports, working, now))
     require(bool(rows), 'no attempted leg today')
     for row in rows:
         journal.append(row)
@@ -263,11 +319,8 @@ def _reply(reply: Reply, command: Command, journal: Journal) -> Result:
                 for event in reply.events
             )
             outcome = 'cancelled' if confirmed else 'unknown'
-        elif (
-            any(event.status == 'PendingCancel' for event in reply.events)
-            and outcome == Outcome.UNKNOWN
-        ):
-            outcome = 'requested'
+        elif outcome == Outcome.FILLED and ids != {perm}:
+            outcome = 'unknown'
         ids.add(perm)
     if reply.transport_error or len(ids) > 1:
         outcome = 'unknown'
@@ -285,9 +338,7 @@ def _reply(reply: Reply, command: Command, journal: Journal) -> Result:
     return (3 if outcome == 'unknown' else 0), row
 
 
-def _run(config_file: Path, command: Command, stocks: list[Listing]) -> Result:
-    config = load_config(config_file)
-    check_paths(config_file, config)
+def _run(config: InstructionConfig, command: Command, stocks: list[Listing]) -> Result:
     journal: Journal | None = None
     try:
         with locked(config.locks, config.account) as journal:
@@ -299,21 +350,35 @@ def _run(config_file: Path, command: Command, stocks: list[Listing]) -> Result:
                 )
                 command.instruction = load_instruction(path)
                 require(
-                    check_text(command.instruction.instruction_id),
+                    check_text(command.instruction.instruction_id, config.account),
                     'private instruction id',
                 )
+            require(
+                check_text(command.related, config.account), 'private instruction id'
+            )
             command.check_local(journal, config)
             connection = Connection(
                 '127.0.0.1', PAPER_PORT, CLIENT, config.account, 5, 5
             )
             with paper_broker(connection) as broker:
                 if command.action == 'status':
-                    return _status(broker, stocks)
-                if command.action == 'record' and command.instruction:
-                    return _record(broker, journal, command.instruction)
-                return _reply(command.send(broker, journal, config), command, journal)
+                    code, result = _status(broker, stocks)
+                elif command.action == 'record' and command.instruction:
+                    code, result = _record(broker, journal, command.instruction)
+                else:
+                    code, result = _reply(
+                        command.send(broker, journal, config), command, journal
+                    )
+                return code, {**result, 'new_journal': journal.created}
     except SnapshotError as error:
-        return 1, {'result': 'not_sent', 'reason': str(error)}
+        return 1, {
+            'result': 'not_sent',
+            'reason': str(error),
+            'new_journal': bool(journal and journal.created),
+            'leg_consumed': bool(
+                journal and journal.prepared and command.action in {'open', 'close'}
+            ),
+        }
     except (
         RefusalError,
         RuntimeError,
@@ -325,29 +390,46 @@ def _run(config_file: Path, command: Command, stocks: list[Listing]) -> Result:
         KeyboardInterrupt,
     ) as error:
         # Do not expose exception text from the transport or a private path.
+        created = bool(journal and journal.created)
         if journal and journal.prepared:
             return 3, {
+                'new_journal': created,
                 'result': 'unknown',
+                'leg_consumed': command.action in {'open', 'close'},
                 'ref': command.ref,
                 'reason': 'interrupted or reply unavailable',
             }
         if isinstance(error, (InstructionError, RefusalError, BrokerError)):
-            return 1, {'result': 'not_sent', 'reason': str(error)}
-        return 1, {'result': 'not_sent', 'reason': 'read or journal failure'}
+            return 1, {
+                'result': 'not_sent',
+                'reason': str(error),
+                'new_journal': created,
+            }
+        return 1, {
+            'result': 'not_sent',
+            'reason': 'read or journal failure',
+            'new_journal': created,
+        }
 
 
 def main(args: list[str]) -> tuple[int, str]:
     """Return one account-free JSON object, even on a usage error."""
     try:
-        invocation = _parse(args)
+        path, command, stocks = _parse(args)
     except TypeError, ValueError:
         return 2, encode({'result': 'usage', 'reason': 'invalid arguments'})
     try:
-        code, row = _run(*invocation)
+        config = load_config(path)
+        check_paths(path, config)
+        code, row = _run(config, command, stocks)
     except ConfigError as error:
-        return 1, encode({'result': 'not_sent', 'reason': str(error)})
+        # A rejected configuration can include arbitrary key names.
+        reason = str(error).partition('unknown keys:')[0]
+        if reason != str(error):
+            reason += 'unknown keys'
+        return 1, encode({'result': 'not_sent', 'reason': reason})
     except OSError, ValueError, TypeError, KeyError, KeyboardInterrupt:
         return 1, encode(
             {'result': 'not_sent', 'reason': 'configuration, file or journal failure'}
         )
-    return code, encode(row)
+    return code, encode(row, config.account)

@@ -395,11 +395,11 @@ All times below are Eastern. Clock checks allow three seconds of skew.
 | Command | Operator action |
 | --- | --- |
 | `status` | Check positions, all clients' working orders, today's completed orders, executions and commissions. Add listings for quotes, halt status and borrow data. |
-| `open` | Check borrow availability and short-sale restrictions separately. Submit once from `not_before` up to but excluding `send_by`. The contract must be flat and free of orders. |
+| `open` | Check borrow availability and short-sale restrictions separately. Submit once from `not_before` up to but excluding `send_by`. The contract must be flat, free of orders and outside `base_contracts`. |
 | `close` | Use the original file on the closing day before `send_by`. First cancel any outstanding opening quantity and confirm cancellation. An exact signed position and consistent cumulative fills are required. A partial fill needs a terminal report. |
-| `reduce` | Inspect `status` first. Give a positive whole quantity up to the position, the opposite side, a nonblank reason and optionally an instruction id for the log. Use `day` during regular hours until 30 seconds before the close, or `close` from the open until 20 minutes before the close. Both cutoffs are exclusive, including early closes. |
+| `reduce` | Inspect `status` first. Give a positive whole quantity up to the position, the opposite side, a nonblank reason without control characters and optionally an instruction id to link the fills. Use `day` during regular hours until 30 seconds before the close, or `close` from the open until 20 minutes before the close. Both cutoffs are exclusive, including early closes. |
 | `cancel` | Use the exact `ref` from a submission. Only one matching working order with a recorded permanent id can be cancelled. Check again on a fresh connection. |
-| `record` | **Run on each fill day before midnight.** IB's execution query covers today only. Repeat for late commissions. A later-day close requires the opening day's saved quantity. A recorded conflict blocks `close`. |
+| `record` | **Run promptly on each fill day.** IB returns executions since midnight. The time zone needs verification. Include an instruction id on `reduce` to record its fills and fees here. For unlinked reductions save the day's `status` output. Repeat for late commissions. A later-day close requires the opening day's saved quantity. A recorded conflict blocks `close`. |
 
 Opening and closing auctions use `MKT/OPG` and `MOC/DAY`, respectively.
 An intraday reduction uses `MKT/DAY`. All placements require a clear book
@@ -421,19 +421,30 @@ costs outside the base list block entry. Equality with `positions` or
 #### Read the result and journal
 
 Each operator command prints one JSON object. Inspect `result` even on exit 0.
+The last status supersedes an earlier acknowledgement. An explicit rejection
+takes priority. If the session fails after dispatch, the result is unknown.
 
 | Exit | Result |
 | --- | --- |
-| 0 | `status` or `record` completed, or IB replied with `accepted`, `held`, `rejected`, `requested` (cancel pending) or `cancelled` (broker confirmed). |
-| 1 | `not_sent` with `reason`, or partial `status` or `record`. Check `incomplete`, `missing_fees`, `conflict` and `confirmed`. |
+| 0 | `status` or `record` completed, or IB reported `accepted`, `held`, `rejected`, `inactive`, `filled`, `requested` (cancel pending) or `cancelled` (broker confirmed). A fill can beat a cancel. |
+| 1 | `not_sent` with `reason`. If `leg_consumed` is true, the synced attempt already prevents resubmission. Also used for partial `status` or `record`. Check `incomplete`, `missing_fees`, `conflict` and `confirmed`. |
 | 2 | `usage` with `reason`. Supply arguments once in the order shown. |
 | 3 | `unknown`. A call may have reached IB. |
 
 On `unknown`, an interrupted command or a missing reply, **do not resubmit**.
 Compare the journal with a fresh `status` and the broker's order and execution
-views. Match permanent id, reference, client and order ids, contract, side,
-quantity and position. A missing row cannot confirm cancellation. Record
+views. If IB replied only with an error, check `events[].code` first.
+Codes such as 387, 203 or 10052 can leave the result `unknown`. Match
+permanent id, reference, client and order ids, contract, side, quantity
+and position. A missing row cannot confirm cancellation. Record
 fills today. Resolve outstanding orders before considering a reduction.
+
+If the reply lacked a permanent id, run `record PATH` that day. It checks
+all clients' working orders. One exact match on reference, client, order id,
+contract, side and quantity can supply the missing id. Look for
+`perm_source: working` and a positive `perm_id` even on exit 1. Then run
+`cancel REF` to request cancellation after a fresh check. If the order
+cannot be matched, the account owner must handle it in the IBKR interface.
 
 - `status` gives `clock_seconds` (Gateway minus local), `positions` keyed by
   contract id, `orders`, `completed`, `executions`, `stocks` and `incomplete`.
@@ -443,9 +454,9 @@ fills today. Resolve outstanding orders before considering a reduction.
   contract id, primary exchange, tick 236 (`shortable`, `shortable_shares`),
   bid, ask, last, close, `halted` and error codes when available.
 - The commands exclusively lock and append to `paths.locks/paper-orders.jsonl`.
-  Preserve it and back it up. A missing file starts a new history. Restore
-  a lost or damaged journal before use. Never switch folders to retry a leg.
-  Each line is JSON. The first line binds the account by digest.
+  Preserve it and back it up. `new_journal: true` means this invocation
+  created a missing file. The first line binds the account by digest.
+  Follow the recovery steps below if the new file was unexpected.
 - `prepare` stores the action, Eastern time, reference, client and order ids.
   A placement includes the contract id, side, shares, timing, instruction
   digest, reference price, reason and related id. A cancel includes the
@@ -456,27 +467,56 @@ fills today. Resolve outstanding orders before considering a reduction.
   `order_id`, `perm_id` (zero if unknown), `action`, `result` and `events`
   with status, hold reason, permanent id, cumulative fills, rejection flag
   and error code. The wait lasts up to two seconds.
-- `record` returns `legs` and `missing_fees`. Each saved leg has `ref`,
-  `day`, `perm_id`, `terminal`, `confirmed` (null if uncertain), `conflict`,
-  new `fills` and `fees` keyed by execution id. Decimal values use strings.
-  Account-like text is redacted. Keep instruction ids free of account numbers.
+- `record` returns `legs` and `missing_fees`. Each entry covers an attempted
+  leg or linked reduction today. It has `ref`, `day`, `perm_id`, `perm_source`
+  (journal, working, history or the reason no id was recovered), `terminal`,
+  `progress` (highest interim cumulative quantity), `confirmed` (null if
+  uncertain), `conflict`, new `fills` and `fees` keyed by execution id.
+  Inactive and intermediate statuses alone cannot confirm a fill. Decimal
+  values use strings. Both output and journal redact the configured account
+  and text matching `D?U[A-Z]?[0-9]{6,}` regardless of case. Keep these
+  patterns out of instruction ids.
+- For corrections, use the highest numeric revision after the final period
+  of each execution id, including its commission. `record` appends a new
+  revision without rewriting earlier lines. Apply the same rule when reading
+  multiple lines. [IBKR execution ids](https://interactivebrokers.github.io/tws-api/classIBApi_1_1Execution.html)
+
+#### Recover a paper journal
+
+1. Stop submissions. Preserve the original and the newest intact backup.
+   For a torn last line, copy only complete, parseable lines to a separate
+   recovery file. Keep the damaged file for reconciliation. Treat the torn
+   line as a possible submission.
+2. Compare the recovery file with today's working and completed orders,
+   executions and positions in IBKR. Check saved command outputs and other
+   local evidence for missing attempts, including refusals absent from IB.
+3. Restore missing `prepare` entries from verified copies and reconcile later
+   replies and fills before using the recovered file. If any attempt cannot
+   be reconstructed, keep its instruction out of use and have the owner
+   resolve outstanding orders in IBKR. Never switch folders to retry a leg.
 
 #### Check the paper Gateway after login
 
-The following acceptance checks require the paper Gateway. Auction
-acceptance, simulated locates, tick availability and timing of terminal
-reports remain unverified for these commands.
+The following acceptance checks require the paper Gateway. Actual auction
+responses, simulated locates, tick availability, the midnight time zone and
+timing of terminal reports remain unverified for these commands.
 
 - [ ] Start with `status`. Check the clock, positions, working orders and
       test listings. Resolve missing data before trading.
-- [ ] Try separate one-share opening and closing auction orders in their
-      windows on different flat contracts. Check acceptance, holds and
-      rejection codes. Stop if the required order type is unavailable.
+- [ ] IBKR lists auction orders as unsupported in paper accounts.
+      Check the actual response to separate one-share opening and closing
+      auction orders on different flat contracts in their windows. Check
+      for a cancellation or rejection after the first acknowledgement.
+      Stop if the required order type is unavailable.
+      [IBKR paper account limitations](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733)
 - [ ] Request cancellation of the working test orders. Verify terminal
       reports, fills and positions with `status`. Run `record` that day.
 - [ ] Try one complete paper short sale and cover. Check the opening fill
       and signed position before `close`. Record each fill day and verify
       the final flat position, fees and absence of working orders.
+- [ ] With a known execution, compare `status` immediately before and after
+      local midnight. Record both instants in Eastern time, the Gateway
+      time zone and which execution ids remain visible.
 
 ### Paper performance
 

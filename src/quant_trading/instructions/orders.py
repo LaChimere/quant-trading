@@ -10,7 +10,7 @@ lazy from pathlib import Path
 from quant_trading.common.checks import EXACT
 from quant_trading.instruction_broker.port import FINISHED, Request, Timing
 from quant_trading.instructions.files import CLOSING_LEAD, EASTERN
-from quant_trading.instructions.fills import Reports, confirmed, records
+from quant_trading.instructions.fills import Reports, confirmed, latest_fills, records
 from quant_trading.instructions.journal import RefusalError, encode, require
 from quant_trading.orders.planning import Side
 from quant_trading.run.schedule import exchange_sessions
@@ -35,7 +35,8 @@ def fingerprint(instruction: Instruction) -> str:
     return sha256(encode(asdict(instruction)).encode()).hexdigest()
 
 
-def _matches(order: BrokerOrder, saved: Row, perm: int) -> bool:
+def matches(order: BrokerOrder, saved: Row, perm: int) -> bool:
+    """Check every saved attribute of one working order."""
     return (
         order.perm_id == perm > 0
         and order.client_id == saved['client_id'] == CLIENT
@@ -68,7 +69,7 @@ def _limits(
         if row.contract_id in config.base_contracts:
             continue
         saved = journal.attempt(row.order_ref)
-        if not saved or not _matches(row, saved, journal.permanent(row.order_ref)):
+        if not saved or not matches(row, saved, journal.permanent(row.order_ref)):
             message = 'unidentified pending order'
             raise RefusalError(message)
         if saved['action'] == 'open':
@@ -134,6 +135,14 @@ class Command:
                 require(journal.attempt(self.ref) is None, 'leg already attempted')
             if self.action == 'open':
                 require(item.value <= config.limits.per_order, 'per-order limit')
+            elif self.action == 'record' and not saved:
+                require(
+                    any(
+                        row.get('related') == item.instruction_id
+                        for row in journal.rows
+                    ),
+                    'missing opening attempt',
+                )
             else:
                 require(saved is not None, 'missing opening attempt')
                 require(
@@ -159,6 +168,8 @@ class Command:
             return self._cancel(broker, journal)
         stock = broker.resolve(self.symbol, self.exchange, 'USD')
         contract = stock.contract_id
+        if self.action == 'open':
+            require(contract not in config.base_contracts, 'base contract')
         item = self.instruction
         completed = broker.completed_orders() if item else []
         fills = broker.executions(wait_seconds=0) if item else []
@@ -171,7 +182,7 @@ class Command:
             'working order on contract',
         )
         if item:
-            reports = Reports(completed, fills, broker.events())
+            reports = Reports(completed, latest_fills(fills), broker.events())
             require(
                 not broker.saw_reference(self.ref),
                 'reference already used',
@@ -223,7 +234,7 @@ class Command:
         rows = [item for item in broker.open_orders() if item.order.perm_id == perm]
         require(len(rows) == 1, 'no unique working order')
         require(
-            bool(saved and _matches(rows[0].order, saved, perm)),
+            bool(saved and matches(rows[0].order, saved, perm)),
             'cancel identity mismatch',
         )
 
@@ -264,22 +275,14 @@ def _closing_size(
         ),
         'opening still working',
     )
-    require(
-        not any(
-            event.status
-            and event.status not in FINISHED
-            and (
-                (perm and event.perm_id == perm)
-                or (
-                    saved
-                    and (event.client_id, event.order_id)
-                    == (saved['client_id'], saved['order_id'])
-                )
-            )
-            for event in reports.statuses
-        ),
-        'opening still working',
-    )
+    for event in reversed(reports.statuses):
+        same = saved and (event.client_id, event.order_id) == (
+            saved['client_id'],
+            saved['order_id'],
+        )
+        if event.status and (same or (perm and event.perm_id == perm)):
+            require(event.status in FINISHED, 'opening still working')
+            break
     size = confirmed(
         journal, saved or {}, reports, item.opening.session, item.closing.session
     )

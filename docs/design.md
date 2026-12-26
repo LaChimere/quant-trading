@@ -535,9 +535,12 @@ submits these orders. The [operator guide](../README.md#paper-instructions)
 gives the file format, limits and acceptance checks.
 
 - `status` reads the account and optional stock data. `record` saves today's
-  executions and commissions and flags conflicting fills.
-- `open` checks the auction window, an unused reference, a flat contract and
-  the per-order and aggregate limits. `close` requires consistent opening
+  executions and commissions for both legs and linked reductions. It counts
+  the latest execution revision and flags conflicting terminal reports.
+  After a lost reply it can recover a permanent id from one exact working
+  order match.
+- `open` checks the auction window, an unused reference, a flat non-base contract
+  and the per-order and aggregate limits. `close` requires consistent opening
   fills and an exact position match. `reduce` takes a reason and at most the
   current position in the opposite direction. All three require a clear
   order book for the contract across all clients.
@@ -550,12 +553,15 @@ instructions only, owner, 2026-12-26). A durable journal entry consumes an
 instruction leg before submission, even on interruption. The separate
 `instructions --dry-run` still uses its own ledger.
 
-A changed snapshot stops submission. Changes in the final gap before IB
-receives the request, malformed messages discarded by the library and
-concurrent trading in the same stock are outside this guarantee. Keep other
+The last status in the reply determines the result unless IB explicitly
+rejects the request or the session fails. A changed snapshot stops submission.
+Changes in the final gap before IB receives the request, malformed messages
+discarded by the library and concurrent trading in the same stock are
+outside this guarantee. Keep other
 traders off the contract. There is no retry, monitoring, alert, heartbeat or
 automatic recovery. A position can stay open until the operator intervenes.
-Paper fills cannot establish auction prices
+IBKR lists auction orders as unsupported on paper accounts. Paper fills
+cannot establish auction prices
 ([IBKR FAQ](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733); b).
 
 ## 5. Decisions

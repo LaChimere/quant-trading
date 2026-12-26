@@ -13,8 +13,13 @@
     <rect x="409" y="18" width="154" height="68" rx="8" fill="#e0f3ec"/>
     <rect x="595" y="18" width="142" height="68" rx="8" fill="#e0f3ec"/>
     <rect x="769" y="18" width="98" height="68" rx="8"/>
-    <path d="M177 52H209 M377 52H409 M563 52H595 M737 52H769 M293 86V130H818V86"
-          fill="none" marker-mid="url(#arrow)" marker-end="url(#arrow)"/>
+    <g fill="none" marker-end="url(#arrow)">
+      <path d="M177 52H209"/>
+      <path d="M377 52H409"/>
+      <path d="M563 52H595"/>
+      <path d="M737 52H769"/>
+      <path d="M293 86V130H818V86"/>
+    </g>
   </g>
   <g font-family="sans-serif" font-size="16" fill="#193346" text-anchor="middle">
     <text x="94" y="46">Lock and check<tspan x="94" dy="22">paper account</tspan></text>

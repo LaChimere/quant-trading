@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ib_async import Order, OrderState
 
-from quant_trading.instructions.journal import Journal, locked
+from quant_trading.instructions.journal import Journal, encode, locked
 from tests.simulation.instructions import ACCOUNT, CONFIG
 from tests.simulation.paper_commands import CONTRACT, OPEN, REDUCE, STOCK, Desk
 
@@ -676,7 +676,8 @@ def test_during_sync(desk: Desk, monkeypatch: pytest.MonkeyPatch):
             desk.ib.wrapper.position(ACCOUNT, CONTRACT, Decimal(1), Decimal(50))
 
     monkeypatch.setattr(Journal, 'append', changed)
-    desk.run('open', str(desk.path), code=1, reason='snapshot changed')
+    result = desk.run('open', str(desk.path), code=1, reason='snapshot changed')
+    assert result['leg_consumed'] is True
     desk.run('open', str(desk.path), code=1, reason='already attempted')
 
 
@@ -737,3 +738,402 @@ def test_reply_write_failure(desk: Desk, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(Journal, 'append', failing)
     assert desk.run('open', str(desk.path), code=3, writes=1)['result'] == 'unknown'
     desk.run('open', str(desk.path), code=1, reason='already attempted')
+
+
+@pytest.mark.parametrize(
+    ('last', 'code', 'expected'),
+    [
+        ('Cancelled', 202, 'cancelled'),
+        ('Cancelled', None, 'cancelled'),
+        ('ApiCancelled', None, 'cancelled'),
+        ('Inactive', 387, 'inactive'),
+        ('Inactive', 201, 'rejected'),
+        ('Submitted', 201, 'rejected'),
+    ],
+)
+def test_last_placement_status(desk: Desk, last: str, code: int | None, expected: str):
+    """A provisional acknowledgement cannot hide the final broker response."""
+    desk.reply = 'PreSubmitted'
+
+    def change(wrapper: Any) -> None:
+        order = desk.placed[-1]
+        if code:
+            wrapper.error(order.orderId, code, 'test', '')
+        desk.status(order, last)
+
+    desk.after.side_effect = change
+    result = desk.run('open', str(desk.path), writes=1)
+    assert result['result'] == expected
+    assert result['events'][-1]['status'] == last
+    assert json.loads(desk.journal.read_text().splitlines()[-1])['result'] == expected
+
+
+def test_locate_released(desk: Desk):
+    """A later explicit empty hold reason supersedes the locate message."""
+    desk.reply = 'PreSubmitted'
+    desk.hold = 'locate'
+
+    def release(wrapper: Any) -> None:
+        wrapper.error(desk.placed[-1].orderId, 404, 'locate', '')
+        desk.hold = ''
+        desk.status(desk.placed[-1], 'Submitted')
+
+    desk.after.side_effect = release
+    assert desk.run('open', str(desk.path), writes=1)['result'] == 'accepted'
+
+
+def test_fill_beats_cancel(desk: Desk):
+    """Report the fill even after an acknowledgement of the cancel request."""
+    desk.working = [desk.open()]
+    desk.reply = 'PendingCancel'
+
+    def fill(_wrapper: Any) -> None:
+        desk.status(desk.placed[-1], 'Filled', 10)
+
+    desk.after.side_effect = fill
+    assert desk.run('cancel', OPEN, writes=1)['result'] == 'filled'
+
+
+@pytest.mark.parametrize(
+    'reason', ['bad\x1binput', 'bad\ninput', 'bad\x7finput', 'bad\x85input']
+)
+def test_control_in_reason(desk: Desk, reason: str):
+    """Reject control characters before creating a journal or connecting."""
+    desk.run(*REDUCE[:-1], reason, code=2)
+    assert not desk.connections
+    assert not desk.journal.exists()
+
+
+def test_broker_controls_and_accounts(desk: Desk):
+    """Escape broker control text only after redaction. The next command can read it."""
+    desk.hold = 'locate\x1b\n\x85 DUZ1234567'
+    result = desk.run('open', str(desk.path), writes=1)
+    assert result['new_journal']
+    assert result['events'][0]['why_held'] == 'locate\x1b\n\x85 [private]'
+    assert not desk.run('status')['new_journal']
+    assert all(json.loads(line) for line in desk.journal.read_text().splitlines())
+
+
+@pytest.mark.parametrize('key', ['aug3-x', 'jul07'])
+def test_short_digits_in_id(desk: Desk, key: str):
+    """Ordinary instruction ids survive redaction and can be cancelled."""
+    desk.data['id'] = key
+    desk.path = desk.path.with_name(key + '.json')
+    desk.working = [desk.open()]
+    desk.reply = 'Cancelled'
+    desk.run('cancel', f'pi-{key}-open', writes=1)
+
+
+def test_configured_short_id_is_always_redacted(desk: Desk):
+    """The configured account takes precedence over the general length rule."""
+    desk.config.write_text(CONFIG.replace(ACCOUNT, 'DU01'))
+    desk.data['id'] = 'du01'
+    desk.path = desk.path.with_name('du01.json')
+    desk.run('open', str(desk.path), code=1, reason='private instruction id')
+    assert not desk.connections
+
+    assert json.loads(encode({'nested': ['du01 and u123456']}, 'DU01')) == {
+        'nested': ['[private] and [private]']
+    }
+
+
+@pytest.mark.parametrize('status', ['Inactive', 'Unrecognized'])
+@pytest.mark.parametrize('size', [0, 4])
+def test_unconfirmed_completion(desk: Desk, status: str, size: int):
+    """A nonterminal completion is uncertain, not a durable contradiction."""
+    desk.filled(size)
+    order, _ = desk.completions[0]
+    desk.completions = [(order, status)]
+    if not size:
+        desk.executions.clear()
+    row = desk.run('record', str(desk.path), code=1)['legs'][0]
+    assert not row['conflict']
+    assert row['confirmed'] is None
+    assert not row['terminal']
+    if size:
+        desk.run('close', str(desk.path), code=1, reason='unconfirmed opening fill')
+        desk.completions = [(order, 'Cancelled')]
+        desk.run('close', str(desk.path), writes=1)
+
+
+@pytest.mark.parametrize(
+    ('counts', 'bad'), [([4, 7], False), ([7, 4], True), ([4, 11], True)]
+)
+def test_inflight_counts(desk: Desk, counts: list[int], *, bad: bool):
+    """Increasing working totals can temporarily exceed the execution list."""
+    desk.filled(4)
+    desk.completions.clear()
+
+    def progress() -> None:
+        for count in counts:
+            desk.status(desk.placed[0], 'Submitted', count)
+
+    desk.before_end.side_effect = progress
+    row = desk.run('record', str(desk.path), code=1)['legs'][0]
+    assert row['confirmed'] is None
+    assert row['conflict'] is bad
+
+
+def test_progress_cannot_exceed_later_terminal(desk: Desk):
+    """A later terminal cannot reduce an already observed cumulative quantity."""
+    desk.filled(4)
+    completed = desk.completions
+    desk.completions = []
+    desk.before_end.side_effect = partial(desk.status, desk.placed[0], 'Submitted', 7)
+    assert not desk.run('record', str(desk.path), code=1)['legs'][0]['conflict']
+    desk.before_end.side_effect = None
+    desk.completions = completed
+    assert desk.run('record', str(desk.path), code=1)['legs'][0]['conflict']
+
+
+@pytest.mark.parametrize('action', ['open', 'close'])
+def test_record_recovers_working_id(desk: Desk, action: str):
+    """Recover exactly one working permanent id and cancel only on a new call."""
+    if action == 'close':
+        desk.filled()
+    desk.reply = ''
+    answer = desk.run(action, str(desk.path), writes=1, code=3)
+    ref = answer['ref']
+    desk.working = [desk.placed[-1]]
+    desk.run('cancel', ref, code=1, reason='missing permanent id')
+    row = desk.run('record', str(desk.path), code=1)['legs'][-1]
+    assert row['perm_id'] == desk.working[0].permId
+    assert row['perm_source'] == 'working'
+    assert row['confirmed'] is None
+    desk.reply = 'Cancelled'
+    assert desk.run('cancel', ref, writes=1)['result'] == 'cancelled'
+
+
+@pytest.mark.parametrize(
+    'fault',
+    [
+        'missing',
+        'duplicate',
+        'orderId',
+        'clientId',
+        'orderRef',
+        'contract',
+        'action',
+        'totalQuantity',
+        'permId',
+    ],
+)
+def test_record_rejects_ambiguous_identity(desk: Desk, fault: str):
+    """A near match cannot supply a permanent id for cancel."""
+    desk.reply = ''
+    desk.run('open', str(desk.path), writes=1, code=3)
+    order = desk.placed[-1]
+    fields: dict[str, Any] = {
+        'orderId': 555,
+        'clientId': 19,
+        'orderRef': 'other',
+        'action': 'SELL',
+        'totalQuantity': Decimal(8),
+        'permId': 0,
+    }
+    desk.working = [order]
+    if fault in fields:
+        desk.working = [replace(order, **{fault: fields[fault]})]
+    if fault == 'contract':
+        desk.working_contract = replace(CONTRACT, conId=902)
+    if fault == 'missing':
+        desk.working.clear()
+    if fault == 'duplicate':
+        desk.working.append(replace(order, orderId=99, permId=456))
+    row = desk.run('record', str(desk.path), code=1)['legs'][0]
+    assert row['perm_id'] == 0
+    assert row['perm_source'] in {
+        'not listed',
+        'working order mismatch',
+        'ambiguous working orders',
+    }
+    desk.run('cancel', OPEN, code=1, reason='missing permanent id')
+
+
+def test_linked_reduction(desk: Desk):
+    """Record today's linked reduction, its fee and the opening separately."""
+    desk.filled()
+    desk.run(*REDUCE, 'a1', writes=1)
+    order = desk.placed[-1]
+    desk.executions.append(
+        replace(
+            desk.executions[0],
+            execId='reduced',
+            orderRef=order.orderRef,
+            orderId=order.orderId,
+            permId=order.permId,
+            side='SLD',
+            shares=Decimal(4),
+            cumQty=Decimal(4),
+        )
+    )
+    answer = desk.run('record', str(desk.path))
+    assert [entry['confirmed'] for entry in answer['legs']] == [10, 4]
+    row = answer['legs'][-1]
+    assert row['ref'] == order.orderRef
+    assert row['fills']['reduced']['quantity'] == 4
+    assert row['fees']['reduced'] == ['0.01', 'USD']
+    assert not desk.run('record', str(desk.path))['legs'][-1]['fills']
+
+
+def test_latest_execution_revision(desk: Desk):
+    """Count the highest numeric version once across records and out-of-order reports."""
+    desk.filled()
+    fill = desk.executions[0]
+    fill.execId = 'example.01.9'
+    desk.run('record', str(desk.path))
+    new = replace(fill, execId='example.01.10', price=Decimal(52))
+    desk.executions.insert(0, new)
+    row = desk.run('record', str(desk.path))['legs'][0]
+    assert row['confirmed'] == 10
+    assert list(row['fills']) == list(row['fees']) == [new.execId]
+    assert row['fills'][new.execId]['price'] == '52'
+    assert len(desk.run('status')['executions']) == 1
+    assert not desk.run('record', str(desk.path))['legs'][0]['fills']
+    desk.run('close', str(desk.path), writes=1)
+
+
+def test_foreign_journal(desk: Desk):
+    """Opening another account's journal must stop before connection."""
+    with locked(desk.journal.parent, ACCOUNT + '1'):
+        pass
+    desk.run('open', str(desk.path), code=1, reason='wrong journal')
+    assert not desk.connections
+
+
+def test_wrong_instruction_folder(desk: Desk):
+    """Even a valid file with the right name must come from the configured folder."""
+    desk.path = desk.path.parent.parent / desk.path.name
+    desk.run('open', str(desk.path), code=1, reason='wrong instruction folder')
+    assert not desk.connections
+
+
+def test_record_from_wrong_day(desk: Desk):
+    """An overnight close needs the opening session's own fill evidence."""
+    desk.data['close'].update(session='2026-03-05', send_by='2026-03-05T15:30:00-05:00')
+    desk.filled()
+    with locked(desk.journal.parent, ACCOUNT) as journal:
+        journal.append(
+            {
+                'event': 'record',
+                'ref': OPEN,
+                'day': '2026-03-04',
+                'confirmed': 10,
+                'conflict': False,
+            }
+        )
+    desk.now += timedelta(days=2)
+    desk.completions.clear()
+    desk.executions.clear()
+    desk.run('close', str(desk.path), code=1, reason='missing opening record')
+
+
+def test_different_terminals_with_equal_totals(desk: Desk):
+    """A filled and a cancelled terminal disagree even with the same share count."""
+    desk.filled()
+    desk.completions.append((replace(desk.completions[0][0]), 'Cancelled'))
+    desk.run('close', str(desk.path), code=1, reason='conflicting fills')
+    assert desk.run('record', str(desk.path), code=1)['legs'][0]['conflict']
+
+
+def test_total_equality(desk: Desk):
+    """Existing cost plus the proposed reference amount can equal the limit."""
+    desk.positions = {902: 40}
+    desk.open()
+
+
+@pytest.mark.parametrize('lost', [502, 504, 507, 509, 1101, 1102, 1300, 2110])
+def test_loss_codes(desk: Desk, lost: int):
+    """A connectivity error invalidates the session with any request number."""
+
+    def interrupt(wrapper: Any) -> None:
+        wrapper.error(0, lost, 'lost', '')
+
+    desk.inject.side_effect = interrupt
+    desk.run('open', str(desk.path), code=1, reason='session invalid')
+
+
+def test_not_before_is_inclusive(desk: Desk):
+    """Allow submission at the first second of the window."""
+    desk.now = desk.now.replace(minute=0)
+    desk.open()
+
+
+@pytest.mark.parametrize(('second', 'writes'), [(29, 1), (30, 0)])
+def test_day_reduction_cutoff(desk: Desk, second: int, writes: int):
+    """Stop exactly thirty seconds before the close."""
+    desk.now = desk.now.replace(hour=15, minute=59, second=second)
+    desk.positions = {901: 5}
+    desk.run(
+        *REDUCE,
+        code=1 - writes,
+        writes=writes,
+        reason='' if writes else 'outside reduction window',
+    )
+
+
+def test_base_contract_refused_even_when_flat(desk: Desk):
+    """An instruction cannot open a position exempt from future limits."""
+    desk.config.write_text('base_contracts = [901]\n' + CONFIG)
+    desk.run('open', str(desk.path), code=1, reason='base contract')
+
+
+def test_base_working_order_exempt(desk: Desk):
+    """An unrelated order on a base contract does not consume a slot."""
+    desk.config.write_text('base_contracts = [902]\n' + CONFIG)
+    desk.working_contract = replace(CONTRACT, conId=902)
+    desk.working = [
+        Order(
+            account=ACCOUNT,
+            clientId=22,
+            orderId=90,
+            permId=99,
+            action='BUY',
+            totalQuantity=Decimal(1),
+        )
+    ]
+    desk.open()
+
+
+@pytest.mark.parametrize('code', [387, 203, 10052])
+def test_error_without_status(desk: Desk, code: int):
+    """Keep the broker code available when no conclusive status follows."""
+    desk.reply = ''
+
+    def report(wrapper: Any) -> None:
+        wrapper.error(desk.placed[-1].orderId, code, 'declined', '')
+
+    desk.after.side_effect = report
+    result = desk.run('open', str(desk.path), writes=1, code=3)
+    assert result['result'] == 'unknown'
+    assert result['events'][0]['code'] == code
+
+
+def test_only_linked_reductions_are_recorded(desk: Desk):
+    """The operator can associate an unscheduled reduction without an opening attempt."""
+    desk.positions = {901: 8}
+    desk.now = desk.now.replace(hour=10)
+    desk.run(*REDUCE, 'a1', writes=1)
+    desk.run(*REDUCE, writes=1)
+    desk.run(*REDUCE, 'b2', writes=1)
+    desk.completions = [
+        (replace(row, filledQuantity=Decimal(4)), 'Filled') for row in desk.placed
+    ]
+    result = desk.run('record', str(desk.path))
+    assert [row['ref'] for row in result['legs']] == [desk.placed[0].orderRef]
+
+
+def test_progress_then_final(desk: Desk):
+    """A proven terminal can follow intermediate totals during the same read."""
+    desk.filled()
+
+    def progress() -> None:
+        desk.status(desk.placed[0], 'Submitted', 4)
+        desk.status(desk.placed[0], 'Submitted', 7)
+        desk.status(desk.placed[0], 'Filled', 10)
+
+    desk.before_end.side_effect = progress
+    row = desk.run('record', str(desk.path))['legs'][0]
+    assert row['confirmed'] == 10
+    assert not row['conflict']
+    desk.run('close', str(desk.path), writes=1)

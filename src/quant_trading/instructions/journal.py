@@ -7,13 +7,13 @@ import re
 import stat
 from contextlib import contextmanager
 from hashlib import sha256
-from typing import Any
+from typing import Any, cast
 lazy from collections.abc import Generator
 lazy from pathlib import Path
 lazy from typing import BinaryIO
 
 type Row = dict[str, Any]
-_ACCOUNT = re.compile(r'D?U[A-Z]?[0-9]+', re.IGNORECASE)
+_ACCOUNT = re.compile(r'D?U[A-Z]?[0-9]{6,}', re.IGNORECASE)
 
 
 class RefusalError(Exception):
@@ -26,16 +26,41 @@ def require(condition: object, reason: str) -> None:
         raise RefusalError(reason)
 
 
-def encode(row: Row) -> str:
-    """Redact account-like text even inside a reference or a broker field."""
-    return _ACCOUNT.sub(
-        '[private]', json.dumps(row, default=str, allow_nan=False, ensure_ascii=False)
-    )
+def _redact(text: str, account: str) -> str:
+    text = _ACCOUNT.sub('[private]', text)
+    if account:
+        return re.sub(re.escape(account), '[private]', text, flags=re.IGNORECASE)
+    return text
 
 
-def check_text(text: str) -> bool:
+def _clean(value: Any, account: str) -> Any:
+    if isinstance(value, str):
+        return _redact(value, account)
+    if isinstance(value, dict):
+        return {
+            _redact(str(key), account): _clean(item, account)
+            for key, item in cast('Row', value).items()
+        }
+    if isinstance(value, list | tuple):
+        return [
+            _clean(item, account) for item in cast('list[Any] | tuple[Any,...]', value)
+        ]
+    if value is None or isinstance(value, int | float):
+        return value
+    return str(value)
+
+
+def encode(row: Row, account: str = '') -> str:
+    """Redact fields before escaping control characters in JSON."""
+    clean = _clean(row, account)
+    line = json.dumps(clean, allow_nan=False)
+    require(json.loads(line) == clean, 'invalid JSON round trip')
+    return line
+
+
+def check_text(text: str, account: str = '') -> bool:
     """Keep references unambiguous after redaction."""
-    return not _ACCOUNT.search(text)
+    return text == _redact(text, account)
 
 
 class Journal:
@@ -43,6 +68,7 @@ class Journal:
 
     def __init__(self, file: BinaryIO, account: str) -> None:
         self.file = file
+        self.account = account
         self.rows: list[Row] = []
         self.prepared: Row | None = None
         owner = sha256(account.encode()).hexdigest()
@@ -55,13 +81,14 @@ class Journal:
             )
             self.rows.append(row)
         header = {'event': 'account', 'owner': owner}
-        if not self.rows:
+        self.created = not self.rows
+        if self.created:
             self.append(header)
         require(self.rows[0] == header, 'wrong journal')
 
     def append(self, row: Row) -> None:
         """Make a whole line durable before returning to the caller."""
-        data = (encode(row) + '\n').encode()
+        data = (encode(row, self.account) + '\n').encode()
         require(self.file.write(data) == len(data), 'short journal write')
         self.file.flush()
         os.fsync(self.file.fileno())
