@@ -34,7 +34,8 @@ src/quant_trading/
 ├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
 ├── ledger/      # the SQLite ledger and its comparison with IB's records
 ├── run/         # the run and settle commands, the run lock and the schedule
-└── submit/      # how approved orders reach IB: the submitter port and the Nautilus node
+├── submit/      # how approved orders reach IB: the submitter port and the Nautilus node
+└── instructions/  # instruction files for the paper account, with a ledger of their own
 tests/
 ├── unit_tests/         # one module at a time, mirroring the packages
 ├── integration_tests/  # several modules together
@@ -281,6 +282,90 @@ Only the owner logs in. Three things make the Gateway ask for it:
   below first and log in to the Gateway afterwards.
 
 A closed port sends no message. Look at `status`, or have something else watch the port.
+
+### Paper instructions
+
+On the paper account the program can take trade instructions from files (design section
+4.11). So far there is only a dry run. It checks the files, applies the times and the limits
+and keeps a ledger, without a connection to IB:
+
+```sh
+uv run --locked python -m quant_trading instructions --config <file> --dry-run
+```
+
+It has a configuration file of its own. Every value is required, `mode` and `port` take no
+other value, and relative paths start at the file's folder. The amounts here are invented:
+
+```toml
+mode = "paper"
+
+[account]
+id = "DU0000000"
+
+[gateway]
+port = 4002
+
+[paths]
+instructions = "instructions"          # the folder with the instruction files
+ledger = "ledger/instructions.sqlite"  # a dry run uses instructions.dry-run.sqlite
+locks = "locks"                        # the same folder as paths.locks of the rule
+
+[limits]
+per_order = "1000"  # US dollars at the reference price
+total = "2500"      # all unfinished instructions together
+positions = 3       # how many may be unfinished
+```
+
+One file holds one instruction and is named after its `id`. Write it under a name that does
+not end in `.json`, rename it when it is whole, and do not change it afterwards:
+
+```json
+{
+  "schema": 1,
+  "id": "a1",
+  "symbol": "FAKECO",
+  "primary_exchange": "NYSE",
+  "currency": "USD",
+  "shares": 10,
+  "reference_price": "50.00",
+  "reference_day": "2026-03-02",
+  "max_notional": "900",
+  "open": {
+    "side": "buy",
+    "session": "2026-03-03",
+    "auction": "open",
+    "not_before": "2026-03-03T09:00:00-05:00",
+    "send_by": "2026-03-03T09:20:00-05:00"
+  },
+  "close": {
+    "side": "sell",
+    "session": "2026-03-05",
+    "auction": "close",
+    "send_by": "2026-03-05T15:30:00-05:00"
+  }
+}
+```
+
+`side` is `buy` or `sell`, and the closing order is on the other side. `auction` is `open`
+or `close`. `id` has 2 to 32 lowercase letters, digits and hyphens, begins and ends with a letter or
+digit, and does not begin with `qt-`, which the rule's orders use. Both `send_by` times
+must be on their session's day, at 09:26 Eastern or earlier for the opening auction and
+at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
+`send_by` must also be after the opening auction.
+
+Each line says what happened to one instruction: `recorded`, `would send`, `skipped`,
+`expired`, `finished`, `refused` or `changed`. The command says each once, except `refused`
+and `changed`, which it repeats with status 1 for as long as the file is there. The last line
+gives the number of orders this pass would send, of instructions still waiting, of positions
+that have not ended, and of files refused or changed.
+
+To withdraw an opening order, remove its file before the pass that would send the order
+reads the folder. Later in that pass it is too late.
+
+Keep the configuration file, the instructions, the ledger and the locks outside every git
+working copy. The command refuses a path inside one, also when git ignores it. It also stops
+when its clock is behind a moment the ledger has seen, and when the ledger file is empty:
+restore that from a backup, since a new one would not know what was already decided.
 
 ### Paper performance
 

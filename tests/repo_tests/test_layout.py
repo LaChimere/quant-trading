@@ -127,12 +127,16 @@ JOINING_MODULES = frozenset(
 )
 """The run command's modules, which join the packages and so may use the ledger."""
 
+INSTRUCTIONS_LEDGER = frozenset({'instructions/command.py', 'instructions/store.py'})
+"""The paper instructions keep a SQLite ledger of their own (design section 4.11)."""
+
 
 def test_only_the_ledger_package_and_the_run_command_know_the_ledger_and_sqlite():
     """Signals, targets, orders and data stay usable without the ledger, as in a backtest.
 
     The run lock, the schedule, the configuration and the reports stay free
-    of it too; only the modules that join everything into a run are exempt.
+    of it too; only the modules that join everything into a run are exempt. The
+    paper instructions may use SQLite for their own ledger, and not the rule's.
     """
     package = ROOT / 'src' / 'quant_trading'
     offenders = sorted(
@@ -141,13 +145,18 @@ def test_only_the_ledger_package_and_the_run_command_know_the_ledger_and_sqlite(
         if 'ledger' not in path.relative_to(package).parts
         and path.relative_to(package).as_posix() not in JOINING_MODULES
         and any(
-            name == 'sqlite3' or name.startswith('quant_trading.ledger')
+            name.startswith('quant_trading.ledger')
+            or (
+                name == 'sqlite3'
+                and path.relative_to(package).as_posix() not in INSTRUCTIONS_LEDGER
+            )
             for name in _imports(path)
         )
     )
 
     assert offenders == []
-    assert all((package / name).is_file() for name in JOINING_MODULES)
+    named = JOINING_MODULES | INSTRUCTIONS_LEDGER
+    assert all((package / name).is_file() for name in named)
 
 
 def test_the_program_never_imports_its_tests():

@@ -24,6 +24,7 @@ lazy from typing import TextIO
 
 from quant_trading.broker.port import BrokerError, PortClosedError
 from quant_trading.common.checks import MAX_SHARES
+from quant_trading.instructions import command as instructions
 from quant_trading.ledger.store import Ledger, PaperJob
 from quant_trading.orders.states import BatchState, OrderState
 from quant_trading.run import kill_cli, paper, scheduled, status, waits
@@ -79,6 +80,7 @@ _INTERRUPTED = {
         'stopped: interrupted; the attempt is recorded, and a later run '
         'settles what was left'
     ),
+    instructions.INSTRUCTIONS: 'stopped: interrupted; nothing was sent',
     ADJUST: (
         'stopped: interrupted; `status` shows whether the difference is still open'
     ),
@@ -266,6 +268,16 @@ def _parser() -> argparse.ArgumentParser:
         status.STATUS, help='show what the ledger and the run lock say of the account'
     )
     shown.add_argument('--config', required=True, type=Path)
+    outside = commands.add_parser(
+        instructions.INSTRUCTIONS,
+        help='carry out instruction files on the paper account; so far only a dry run',
+    )
+    outside.add_argument('--config', required=True, type=Path)
+    outside.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='check the files and keep a ledger, without a connection to IB',
+    )
     for name, summary in (
         (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
         (kill_cli.CANCEL, 'cancel one order of the program'),
@@ -501,6 +513,9 @@ def _command(
     if arguments.command == status.STATUS:
         # It reads the ledger and asks who holds the lock; it needs no port.
         return Ending(*status.command(arguments, console))
+    if arguments.command == instructions.INSTRUCTIONS:
+        # It has a configuration and a ledger of its own (section 4.11).
+        return Ending(*instructions.command(arguments, console.say))
     if arguments.command in kill_cli.COMMANDS:
         # These read the configuration and take the run lock themselves:
         # `kill` ends the run that holds the lock, and waits for nothing.
