@@ -1,35 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="title">
-  <title id="title">One paper instruction, from its file to its end</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 172" role="img" aria-labelledby="title desc">
+  <title id="title">One paper command</title>
+  <desc id="desc">Lock and check the paper session. Read fresh data. Only a permitted write passes through the journal to IB. Exit after one request.</desc>
   <defs>
-    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#416273"/></marker>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+      <path d="M0 0 L6 3 L0 6Z" fill="#384f61"/>
+    </marker>
   </defs>
-  <rect width="860" height="270" fill="#fff"/>
-  <g fill="#eef5f8" stroke="#416273">
-    <rect x="16" y="85" width="150" height="54" rx="6"/>
-    <rect x="16" y="200" width="150" height="54" rx="6" fill="#fdeceb"/>
-    <rect x="236" y="85" width="150" height="54" rx="6"/>
-    <rect x="476" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
-    <rect x="476" y="108" width="150" height="54" rx="6" fill="#fff5dd"/>
-    <rect x="476" y="200" width="150" height="54" rx="6" fill="#fff5dd"/>
-    <rect x="694" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
-  </g>
-  <g fill="none" stroke="#416273" stroke-width="2" marker-end="url(#arrow)">
-    <path d="M166 112H232"/><path d="M91 139V196"/>
-    <path d="M386 100L472 50"/><path d="M386 114L472 132"/><path d="M386 128L472 216"/>
-    <path d="M626 43H690"/>
-  </g>
-  <g text-anchor="middle" font-family="sans-serif" fill="#162f3b">
-    <g font-size="16" font-weight="bold">
-      <text x="91" y="108">File</text><text x="91" y="223">Refused</text>
-      <text x="311" y="108">Recorded</text><text x="551" y="39">Claimed</text>
-      <text x="551" y="131">Skipped</text><text x="551" y="223">Expired</text>
-      <text x="769" y="39">Finished</text>
+  <rect width="880" height="172" fill="#fff"/>
+  <g fill="#eef4f8" stroke="#384f61" stroke-width="1.5">
+    <rect x="12" y="18" width="165" height="68" rx="8"/>
+    <rect x="209" y="18" width="168" height="68" rx="8"/>
+    <rect x="409" y="18" width="154" height="68" rx="8" fill="#e0f3ec"/>
+    <rect x="595" y="18" width="142" height="68" rx="8" fill="#e0f3ec"/>
+    <rect x="769" y="18" width="98" height="68" rx="8"/>
+    <g fill="none" marker-end="url(#arrow)">
+      <path d="M177 52H209"/>
+      <path d="M377 52H409"/>
+      <path d="M563 52H595"/>
+      <path d="M737 52H769"/>
+      <path d="M293 86V130H818V86"/>
     </g>
-    <g font-size="13">
-      <text x="91" y="127">&lt;id&gt;.json</text><text x="91" y="242">not of the form</text>
-      <text x="311" y="127">first content stands</text><text x="551" y="58">due, within limits</text>
-      <text x="551" y="150">over a limit</text><text x="551" y="242">send_by has passed</text>
-      <text x="769" y="58">position is closed</text>
-    </g>
+  </g>
+  <g font-family="sans-serif" font-size="16" fill="#193346" text-anchor="middle">
+    <text x="94" y="46">Lock and check<tspan x="94" dy="22">paper account</tspan></text>
+    <text x="293" y="46">Read and check<tspan x="293" dy="22">current data</tspan></text>
+    <text x="486" y="46">Append intent<tspan x="486" dy="22">and sync to disk</tspan></text>
+    <text x="666" y="46">Send once<tspan x="666" dy="22">and log reply</tspan></text>
+    <text x="818" y="58">Exit</text>
+    <text x="555" y="154">Read-only command or failed check</text>
   </g>
 </svg>

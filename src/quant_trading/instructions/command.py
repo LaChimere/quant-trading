@@ -1,4 +1,4 @@
-"""The `instructions` command (design section 4.11). Only its dry run exists so far.
+"""The `instructions` command (design section 4.11). This entry point handles dry runs.
 
 A dry run does everything up to the point where an order would be sent: it
 checks the files, applies the times and the limits, and keeps a ledger. It
@@ -49,7 +49,10 @@ type Clock = Callable[[], datetime]
 def command(arguments: argparse.Namespace, say: Say) -> tuple[int, str]:
     """Run the command; return its exit status and last line."""
     if not arguments.dry_run:
-        return _USAGE, 'usage: sending instructions is not built yet; use --dry-run'
+        return (
+            _USAGE,
+            'usage: use --dry-run here or python -m quant_trading.instructions for one paper command',
+        )
     try:
         config = load_config(arguments.config)
         check_paths(arguments.config, config)
@@ -88,6 +91,11 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
         return _STOPPED, f'stopped: {type(error).__name__}: {error.strerror}'
     except sqlite3.Error as error:
         return _STOPPED, f'stopped: the ledger cannot be used: {type(error).__name__}'
+
+
+def load_instruction(path: Path) -> Instruction:
+    """Read one named instruction and check its exchange sessions."""
+    return _instruction(path.name, _read(path))
 
 
 def _read(path: Path) -> bytes:

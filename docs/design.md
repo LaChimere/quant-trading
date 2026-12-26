@@ -1,6 +1,6 @@
 # Personal quant signal system: MVP design
 
-> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, the target function of section 4.2, and the snapshot store, the data checks, the rebalance schedule and the moving-average signal (section 4.6, D14), the reads from IB with their simulated stand-in (section 4.8), the order submitter over the Nautilus node with its simulated stand-in (section 4.9), the kill switch's procedures with a simulated canceller (section 4.4), and the run and settle commands that join them (section 4.7), tested end to end against the simulated IB (section 11, layer 2). The yfinance reader of section 4.6 is built as well, so `run` has all its ports for a paper account; a `run` on a live account is refused (section 4.7, as built, 1). The `kill`, `cancel` and `clear` commands (section 4.4), `resolve` and `adjust` (section 4.1), `status` and the scheduled paper tick (section 4.7) and the Flex report (section 4.10) are built as well. Of the paper instructions (section 4.11) the file format, the ledger, the limits and a dry run are built. What has run against the paper Gateway is listed in section 9.1; section 4.10 records the paper Flex checks. Each of these sections lists the readings that the owner has not yet confirmed.
+> Status: agreed with the owner and reviewed on 2026-12-08 and 2026-12-09. The owner decided the review questions O1 to O7 on 2026-12-08 (section 8.2). Implementation has started with the run lock of section 4, the order and batch state model, the recovery table, the fill merge, the ledger file and the reconciliation comparisons of section 4.1, the order formula and pre-trade checks of sections 3 and 4.2, the target function of section 4.2, and the snapshot store, the data checks, the rebalance schedule and the moving-average signal (section 4.6, D14), the reads from IB with their simulated stand-in (section 4.8), the order submitter over the Nautilus node with its simulated stand-in (section 4.9), the kill switch's procedures with a simulated canceller (section 4.4), and the run and settle commands that join them (section 4.7), tested end to end against the simulated IB (section 11, layer 2). The yfinance reader of section 4.6 is built as well, so `run` has all its ports for a paper account; a `run` on a live account is refused (section 4.7, as built, 1). The `kill`, `cancel` and `clear` commands (section 4.4), `resolve` and `adjust` (section 4.1), `status` and the scheduled paper tick (section 4.7) and the Flex report (section 4.10) are built as well. Section 4.11 covers paper instructions and their dry run. What has run against the paper Gateway is listed in section 9.1; section 4.10 records the paper Flex checks. Each of these sections lists the readings that the owner has not yet confirmed.
 > Facts about frameworks, brokers and products are as of the access dates given. This is not investment advice, and tax is out of scope.
 
 ## How to read this document
@@ -527,29 +527,42 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
 
 ### 4.11 Paper instructions
 
-`python -m quant_trading instructions --config <file>` carries out instruction files on the paper account. An instruction names a stock, a share count, an opening order and the closing order that ends the position, each with its auction and a time after which it is not sent. The program does not know why an instruction was written.
+![One paper command, from lock to exit](images/paper-instructions.svg)
 
-- **Paper only.** The port must be 4002, the account id must have the form of a paper account and be the only one the Gateway manages, and the account type must not be a live one. There is no live mode.
-- **Its own ledger.** Instructions do not use the ledger, the targets or the pre-trade checks of the rule. The two never run on one account at the same time; both take the account's run lock.
-- **Opening orders** are held to a limit per order and a limit on all short positions together. Each is sent at most once and never after its time. One whose shares cannot be borrowed is skipped, or cancelled before the cutoff, and recorded.
-- **Closing orders** are the program's own duty. It sends them from the fills it recorded, never for more than the position IB reports. No limit, expiry or stop holds them back.
-- **Submission** goes through ib_async and not through the Nautilus node, because the reason IB gives for holding or refusing an order is part of what is tested. This is an exception to D3 for this command only (owner, 2026-12-26). The framework requirement in section 2 and the target-based submission path in sections 3 and 4 apply to rebalances. Section 4.11 uses ib_async directly for paper instructions only.
-- **Authorization.** The agent authorizes a scheduled paper instruction source and its limits before enabling it. Each instruction within that authorization may run without a separate prompt.
-- **What the paper account cannot show.** IBKR does not support auction orders on paper accounts and simulates fills from the top of the book ([IBKR FAQ](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733); b). Fills here are evidence of order handling, not of auction prices.
+The agent submits paper instructions one order at a time. An external program
+can prepare a file. The agent chooses when to run each command. No scheduler
+submits these orders. The [operator guide](../README.md#paper-instructions)
+gives the file format, limits and acceptance checks.
 
-![One instruction: its file is recorded once, and its opening order is claimed, skipped or expired once and for good](images/paper-instructions.svg)
+- `status` reads the account and optional stock data. `record` saves today's
+  executions and commissions for both legs and linked reductions. It counts
+  the latest execution revision and flags conflicting terminal reports.
+  After a lost reply it can recover a permanent id from one exact working
+  order match.
+- `open` checks the auction window, an unused reference, a flat non-base contract
+  and the per-order and aggregate limits. `close` requires consistent opening
+  fills and an exact position match. `reduce` takes a reason and at most the
+  current position in the opposite direction. All three require a clear
+  order book for the contract across all clients.
+- `cancel` checks one working order against its recorded permanent id and
+  submission details. A request alone does not establish cancellation.
 
-**As built.** Built so far, in `quant_trading.instructions`: the file format, the ledger, the limits and `--dry-run`, which goes through the files without a connection to IB. Without `--dry-run` the command is refused. The reads from IB, the direct orders and the checks of the accounts the Gateway manages and of the account type are built apart from it, in `quant_trading.instruction_broker`; the command does not use them yet. Not built: the closing orders and a stop command. Where the text above is silent, the code does the following. The owner has not confirmed these readings.
+Each command holds the local lock and checks one paper account on port 4002.
+It uses ib_async directly to see holds and refusals (D3 exception for paper
+instructions only, owner, 2026-12-26). A durable journal entry consumes an
+instruction leg before submission, even on interruption. The separate
+`instructions --dry-run` still uses its own ledger.
 
-1. **File.** One JSON file per instruction, `<id>.json`, in the folder the configuration names. The writer renames it to that name when it is whole and does not change it. README, "Paper instructions", shows one. Prices are text, times carry their UTC offset, and a missing key, an unknown one or one given twice refuses the file.
-2. **Times.** Each order's times lie on its session's own day in Eastern time, because a day order sent earlier would take part in that day's auction. The last moment is four minutes before the open and 20 minutes before the close: 09:26 and 15:40 on a regular day, and 12:40 when the exchange closes at 13:00. At `send_by` it is too late. The closing order's `send_by` lies after the opening auction, because its shares come from the opening order's fills.
-3. **Changed or missing file.** The content recorded first stands. The opening order waits until its file is there again with that content, and expires if it does not return. So taking the file away withdraws an opening order, if the file is gone before the pass that would send the order reads the folder. A pass reads the folder once and goes by what it found: a file removed later in the pass still counts, and there is no lock between the writer and the program. Removing a file touches no position.
-4. **Once.** An opening order gets one of three events: `claimed`, `skipped` or `expired`. The ledger file refuses a second one, and refuses to change, remove or replace a row, also for another program that opens it. The claim is stored before anything is sent, so a crash can lose an opening order and cannot repeat it.
-5. **Limits.** They come from the configuration, at the reference prices, and a value equal to a limit passes. The limit on all positions together and the one on their number count every claimed instruction that is not finished, whichever side it opens on. This is stricter than counting short positions alone. The limits are read and the claim is written in one transaction. A second instruction in the same stock is skipped while the first is not finished. What a limit skips is not tried again.
-6. **Dry run.** It takes the account's run lock and keeps a ledger beside the real one, `<name>.dry-run.<suffix>`, so nothing it claims counts as sent. A ledger file also records whether it is for dry runs or for sending and is refused for the other, and so is a configuration whose two ledgers are one file. A dry run has no fills and takes every order as filled in its auction. The status is 1 on every pass that finds a file it refuses or a changed one, and 0 otherwise. A skipped or expired order is said once and does not change the status.
-7. **Configuration.** A file of its own. It names the account's run-lock folder, which must be the one in the rule's configuration, or the two commands do not exclude each other. The program cannot check that. The configuration file, the instruction folder, both ledgers and the lock folder must be outside every git working copy, ignored or not.
-8. **Clock.** The ledger keeps the latest moment it has seen, for every later pass. When the clock is behind it, the pass stops with status 1, decides no opening order and ends no position, until the clock has caught up. Without this, a new instruction could be claimed at a time that had already passed. Only a step back that the program can observe is found. A clock that once ran ahead also stops the openings until its time comes; that must not hold back closing orders when they are built.
-9. **Lost ledger.** An empty ledger file is refused and has to be restored from a backup: the claims it held are gone, and starting afresh could repeat them. A new ledger is written under another name first, so a crash never leaves an empty one. A ledger file that is missing altogether is still taken for a first run; before the command sends orders, that needs a confirmation.
+The last status in the reply determines the result unless IB explicitly
+rejects the request or the session fails. A changed snapshot stops submission.
+Changes in the final gap before IB receives the request, malformed messages
+discarded by the library and concurrent trading in the same stock are
+outside this guarantee. Keep other
+traders off the contract. There is no retry, monitoring, alert, heartbeat or
+automatic recovery. A position can stay open until the operator intervenes.
+IBKR lists auction orders as unsupported on paper accounts. Paper fills
+cannot establish auction prices
+([IBKR FAQ](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733); b).
 
 ## 5. Decisions
 
