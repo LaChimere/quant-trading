@@ -17,7 +17,8 @@ lazy from quant_trading.run.schedule import exchange_sessions
 _SESSIONS = 21
 _REJECTED = 201
 _LOCATING = 404
-FINISHED = frozenset({'Filled', 'Cancelled', 'ApiCancelled'})
+_CANCELLED = frozenset({'Cancelled', 'ApiCancelled'})
+FINISHED = _CANCELLED | {'Filled'}
 
 
 def wait_budget(seconds: float) -> float:
@@ -170,6 +171,8 @@ class Outcome(StrEnum):
     ACCEPTED = 'accepted'
     HELD = 'held'
     REJECTED = 'rejected'
+    ENDED = 'ended'
+    """IB cancelled the order. Shares it filled before that still count."""
 
 
 def _outcome(events: tuple[OrderEvent, ...], *, cancelling: bool) -> Outcome:
@@ -177,11 +180,13 @@ def _outcome(events: tuple[OrderEvent, ...], *, cancelling: bool) -> Outcome:
     if cancelling:
         if codes & {10147, 10148}:
             return Outcome.REJECTED
-        if any(event.status in {'Cancelled', 'ApiCancelled'} for event in events):
+        if any(event.status in _CANCELLED for event in events):
             return Outcome.ACCEPTED
         return Outcome.UNKNOWN
     if _REJECTED in codes or any(event.reject_reason for event in events):
         return Outcome.REJECTED
+    if any(event.status in _CANCELLED for event in events):
+        return Outcome.ENDED
     if _LOCATING in codes or any(event.why_held for event in events):
         return Outcome.HELD
     if any(event.status in {'Submitted', 'PreSubmitted', 'Filled'} for event in events):
@@ -310,7 +315,11 @@ class InstructionBroker(ProbeReader, Protocol):
         ...
 
     def wait_events(self, seconds: float) -> tuple[OrderEvent, ...]:
-        """Run the event loop for this interval and return new order messages."""
+        """Run the event loop for this interval and return new order messages.
+
+        Raise `BrokerError` when the session has ended: no message can come
+        then, and an empty answer would read as silence.
+        """
         ...
 
     def system_errors(self) -> tuple[Problem, ...]:

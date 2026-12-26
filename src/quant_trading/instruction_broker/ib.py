@@ -352,8 +352,12 @@ class _PaperBroker:
         return tuple(self._messages.events)
 
     def wait_events(self, seconds: float) -> tuple[OrderEvent, ...]:
+        budget = wait_budget(seconds)
+        if not self._ib.isConnected():
+            message = 'not connected to IB; no order message can arrive'
+            raise BrokerError(message)
         start = len(self._messages.events)
-        _read(lambda: self._ib.sleep(wait_budget(seconds)))
+        _read(lambda: self._ib.sleep(budget))
         return tuple(self._messages.events[start:])
 
     def system_errors(self) -> tuple[Problem, ...]:

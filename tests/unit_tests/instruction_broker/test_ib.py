@@ -245,7 +245,7 @@ def test_wire_order(gateway: Gateway, timing: Timing, kind: str, tif: str, side:
 
     def respond(timeout: float) -> bool:
         assert timeout > 0
-        gateway.status(gateway.last, 'Submitted')
+        gateway.status(replace(gateway.last, clientId=CLIENT), 'Submitted')
         return True
 
     gateway.wait.side_effect = respond
@@ -297,7 +297,7 @@ def test_error_hold_and_late_status(gateway: Gateway):
             'locate',
             1,
         )
-        gateway.status(gateway.last, 'Submitted')
+        gateway.status(replace(gateway.last, clientId=CLIENT), 'Submitted')
         assert broker.events()[-1].why_held == ''
         assert broker.events()[-1].status == 'Submitted'
 
@@ -779,6 +779,73 @@ def test_wait_events_drives_late_callbacks(gateway: Gateway):
         assert held.why_held == 'locate'
         assert broker.events() == (*reply.events, error, held)
         assert broker.wait_events(0) == ()
+
+
+def test_wait_events_needs_a_connection(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """Silence after a lost connection must not read as no news."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        assert broker.wait_events(0) == ()
+        monkeypatch.setattr(gateway.ib, 'isConnected', lambda: False)
+        with pytest.raises(BrokerError, match='not connected'):
+            broker.wait_events(0)
+
+
+@pytest.mark.parametrize('last', ['Cancelled', 'ApiCancelled'])
+def test_an_order_cancelled_at_once_is_not_accepted(gateway: Gateway, last: str):
+    """IB can accept an order and cancel it in the same batch of messages."""
+
+    def respond(timeout: float) -> bool:
+        assert timeout > 0
+        order = gateway.last
+        gateway.status(order, 'PreSubmitted', 'locate')
+        gateway.status(order, last)
+        gateway.ib.wrapper.error(order.orderId, 202, 'cancelled', '')
+        return True
+
+    gateway.wait.side_effect = respond
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        assert broker.place(REQUEST).outcome == Outcome.ENDED
+
+
+def test_an_order_that_left_the_list_does_not_come_back(gateway: Gateway):
+    """Each list holds only what its own request returned."""
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        assert len(broker.open_orders()) == 1
+        gateway.rows = []
+        assert broker.open_orders() == []
+        assert broker.listed_orders() == []
+
+
+def test_a_superseded_row_of_another_account_is_refused(gateway: Gateway):
+    """The later row of the same order does not hide it."""
+    foreign = replace(listed(), account=ACCOUNT + '1')
+    gateway.rows = [foreign, listed()]
+    with (
+        paper_broker(CONNECTION, gateway=gateway.ib) as broker,
+        pytest.raises(BrokerError),
+    ):
+        broker.open_orders()
+
+
+def test_a_status_before_a_transport_failure_leaves_the_outcome_unknown(
+    gateway: Gateway,
+):
+    """The order may or may not have arrived whole."""
+
+    def fail(*_: object) -> None:
+        gateway.status(replace(gateway.last, clientId=CLIENT), 'Submitted')
+        raise ConnectionError
+
+    gateway.place.side_effect = fail
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        reply = broker.place(REQUEST)
+    assert reply.events
+    assert reply.outcome == Outcome.UNKNOWN
 
 
 def test_system_errors_and_reconnected_order(gateway: Gateway):
