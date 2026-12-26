@@ -20,13 +20,13 @@
       <text x="646" y="83">Alarm</text><text x="778" y="83">Market order</text>
     </g>
     <g font-size="13">
-      <text x="273" y="102">listed at every pass, or replaced</text><text x="518" y="102">with an alarm</text>
+      <text x="273" y="102">replaced only when proven over</text><text x="518" y="102">with an alarm</text>
       <text x="646" y="102">nothing can be sent</text><text x="778" y="102">every session</text>
       <text x="40" y="164">09:30</text><text x="40" y="180">open</text><text x="96" y="164">09:41</text>
       <text x="453" y="164">15:40</text><text x="583" y="164">15:58</text><text x="640" y="164">16:00</text><text x="640" y="180">close</text>
       <text x="709" y="164">09:31</text><text x="718" y="180">next session</text>
     </g>
-    <text x="430" y="30" font-size="15">What is sent while no closing order is working for the shares that are left</text>
+    <text x="430" y="30" font-size="15">What is sent for shares that are left and that no other closing order can still trade</text>
     <text x="430" y="212" font-size="13">On an early close the times before the close move with it. The configuration can change them.</text>
   </g>
 </svg>

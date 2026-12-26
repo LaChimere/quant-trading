@@ -297,18 +297,35 @@ uv run --locked python -m quant_trading instructions --config <file>
 |---|---|
 | none | One pass |
 | `--dry-run` | Check the files, the times and the limits on a ledger of its own, without a connection |
-| `--first-run` | Create the ledger for sending. Only for an account from which no instruction was ever sent |
+| `--first-run` | Create the ledger for sending **and make a pass, which can send orders**. Only for an account from which no instruction was ever sent |
 | `--halt --reason "why"` | Open nothing more and cancel opening orders. Closing orders stay and are still sent |
 | `--flatten --reason "why"` | Cancel every order of the instructions and close the positions at the market, during a session |
-| `--resume --reason "why"` | End `--halt` or `--flatten` |
-| `--reset-clock --reason "why"` | Count the clock from now on. Only after it ran ahead and is right again: compare it with another clock first |
+| `--resume --reason "why"` | End `--halt` or `--flatten` **and make a pass, which can send orders** that are due |
+| `--settle <order reference> --filled <shares> --reason "why"` | Record that an order is over and how many shares it filled in all |
+| `--finish <instruction id> --reason "why"` | Record that nothing of an instruction is left at IB |
+| `--acknowledge --reason "why"` | End the alarms that only a person can end: IB named another account |
+| `--reset-clock --reason "why"` | Count the clock from now on |
+
+The last four send nothing and make no pass. **Before `--first-run` and `--resume`, look at
+the files in the instruction folder:** what is due goes out.
+
+Use the last four only for what you have seen at IB:
+
+- `--settle`, when an alarm says that IB shows an order nowhere, or has not said how many
+  shares it filled. Look the order up in IB's order and trade records first. With a wrong
+  number the program can close too much or too little.
+- `--finish`, when IB shows no order and no share of the instruction any more, for instance
+  after you traded the rest by hand.
+- `--reset-clock`, when the clock once ran ahead and is right again. Compare it with another
+  clock. After a real step back it would let an order go out too late.
 
 | Exit status | Meaning |
 |---|---|
 | 0 | Nobody is needed |
-| 1 | An alarm; the heartbeat says which |
+| 1 | Something is wrong; the heartbeat says what. It stays 1 until that is resolved |
 | 2 | Wrong options or configuration; no heartbeat is written |
-| 3 | Another process holds the account's run lock, such as the pass before; nothing was done |
+| 3 | Another process holds the account's run lock, such as the pass before. No pass was made. `--halt`, `--flatten` and `--resume` have still been recorded |
+| 4 | An alarm could not be kept or no heartbeat was written; the last line says why |
 
 **Before the first pass that sends:** stop the rule's scheduled agent (`launchctl bootout`,
 above), because the rule stops at a position or an order that is not its own. Turn off the
@@ -333,7 +350,7 @@ request_seconds = 10
 [paths]
 instructions = "instructions"          # the folder with the instruction files
 ledger = "ledger/instructions.sqlite"  # a dry run uses instructions.dry-run.sqlite
-locks = "locks"                        # the same folder as paths.locks of the rule
+locks = "locks"                        # the folder paths.locks of the rule leads to
 results = "results.jsonl"
 heartbeat = "heartbeat.json"
 borrow_list = "borrow.json"
@@ -387,14 +404,17 @@ or `close`. `id` has 2 to 32 lowercase letters, digits and hyphens, begins and e
 digit, and does not begin with `qt-`, which the rule's orders use. Both `send_by` times
 must be on their session's day, at 09:26 Eastern or earlier for the opening auction and
 at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
-`send_by` must also be after the opening auction.
+`send_by` must also be after the opening auction. For the closing order it is the plan: when it is
+missed, the order still goes out, and the results say so.
 
 To withdraw an opening order, remove its file before the pass that would send the order
 reads the folder. Later in that pass it is too late.
 
 **The two lists.** An order that sells first is sent only when the borrow list shows three
-times its shares and is at most 30 minutes old. The restricted list only marks the result.
-Whoever writes them replaces each file in one step. `fee_rate` is the yearly rate in percent:
+times its shares and is at most 30 minutes old when the order leaves. The restricted list
+only marks the result; older than a day it leaves the mark open. Whoever writes them replaces
+each file in one step. A key given twice, or a time more than two minutes ahead, refuses the
+list. `fee_rate` is the yearly rate in percent and may be left out:
 
 ```json
 {"schema": 1, "generated": "2026-03-03T09:00:00-05:00",
@@ -407,27 +427,33 @@ Whoever writes them replaces each file in one step. `fee_rate` is the yearly rat
 ```
 
 **The heartbeat** is replaced by every pass that held the lock. Somebody is needed when
-`alarm` is not empty, when `at` is several minutes old, or when the file cannot be read:
+`alarm` is not empty, when `at` is several minutes old or in the future, or when the file
+cannot be read:
 
 | Key | Content |
 |---|---|
 | `at`, `started_at` | When the pass ended and began, Eastern |
-| `status` | The exit status, 0 or 1 |
-| `alarm` | What this pass found, one text each; empty when nobody is needed |
+| `status` | 0, or 1 while anything is wrong |
+| `alarm` | Everything that is wrong, one text each, and what went wrong in this pass alone |
+| `issues` | What stays wrong until it is resolved: `key`, `since`, `text`, and `for_person` when only `--acknowledge` ends it |
 | `recent_alarms` | The alarms of the last 24 hours with their times, each at most once an hour |
 | `gateway` | `connected`, `not needed`, `failed`, or what the port did |
 | `clock` | `ok` or `behind` |
 | `switch` | `off`, `halt` or `flatten` |
-| `sent`, `cancelled` | Orders sent and cancels requested in this pass |
+| `sent`, `cancels_requested` | Orders sent and cancels asked for in this pass |
 | `waiting`, `unfinished` | How many openings are undecided, and the ids that are not finished |
 
-`recent_alarms`, `switch`, `waiting` and `unfinished` are missing when the ledger could not
-be opened. The results file has one line of JSON for each instruction that was decided on;
-design section 4.11 says what is in it. Both files hold positions: keep them private.
+`issues`, `recent_alarms`, `switch`, `waiting` and `unfinished` are missing when the ledger
+could not be opened. The results file has one line of JSON for each instruction that was
+decided on; design section 4.11 says what is in it. Both files hold positions: keep them
+private.
 
 Keep the configuration file and everything it names outside every git working copy. The
-command refuses a path inside one, also when git ignores it. When it says that the ledger is
-missing or empty, restore it from a backup: a new one would not know what was already sent.
+command refuses a path inside one, also when git ignores it. Only `paths.locks` may lie in
+one, as the rule's does; git has to ignore it there, because a lock file is named after the
+account. No file may lie in the instruction folder but the instructions. When the command says
+that the ledger is missing or empty, restore it from a backup: a new one would not know what
+was already sent.
 
 ### Paper performance
 
