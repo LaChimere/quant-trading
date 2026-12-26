@@ -10,7 +10,12 @@ from quant_trading.broker.ib import Connection
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import require_shares
 from quant_trading.instruction_broker.ib import SnapshotError, paper_broker
-from quant_trading.instruction_broker.port import Outcome, Timing
+from quant_trading.instruction_broker.port import (
+    Outcome,
+    SessionError,
+    SessionFault,
+    Timing,
+)
 from quant_trading.instructions.command import load_instruction
 from quant_trading.instructions.config import PAPER_PORT, check_paths, load_config
 from quant_trading.instructions.files import (
@@ -295,6 +300,11 @@ def _record(broker: PaperBroker, journal: Journal, item: Instruction) -> Result:
     }
 
 
+def _fault(fault: SessionFault | None) -> Row:
+    """Name what ended the session in a field of its own, beside `reason`."""
+    return {} if fault is None else {'session_fault': str(fault)}
+
+
 def _reply(reply: Reply, command: Command, journal: Journal) -> Result:
     events = [
         {
@@ -335,7 +345,7 @@ def _reply(reply: Reply, command: Command, journal: Journal) -> Result:
         'events': events,
     }
     journal.append(row)
-    return (3 if outcome == 'unknown' else 0), row
+    return (3 if outcome == 'unknown' else 0), {**row, **_fault(reply.session_fault)}
 
 
 def _run(config: InstructionConfig, command: Command, stocks: list[Listing]) -> Result:
@@ -378,6 +388,7 @@ def _run(config: InstructionConfig, command: Command, stocks: list[Listing]) -> 
             'leg_consumed': bool(
                 journal and journal.prepared and command.action in {'open', 'close'}
             ),
+            **_fault(error.fault),
         }
     except (
         RefusalError,
@@ -404,6 +415,7 @@ def _run(config: InstructionConfig, command: Command, stocks: list[Listing]) -> 
                 'result': 'not_sent',
                 'reason': str(error),
                 'new_journal': created,
+                **_fault(error.fault if isinstance(error, SessionError) else None),
             }
         return 1, {
             'result': 'not_sent',

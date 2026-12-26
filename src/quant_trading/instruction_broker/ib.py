@@ -40,6 +40,8 @@ from quant_trading.instruction_broker.port import (
     Problem,
     ReadError,
     Reply,
+    SessionError,
+    SessionFault,
     Stock,
     Timing,
     WorkingOrder,
@@ -82,11 +84,21 @@ def paper_broker(
     messages = Messages(connection.client_id, connection.account)
     reads = IbBroker(connection, gateway=ib, inspect_summary=messages.check_summary)
     with messages.observe(ib):
-        reads.connect()
+        try:
+            reads.connect()
+        except BrokerError as error:
+            raise _explained(error, messages) from None
         try:
             yield PaperBroker(connection, ib, reads, messages)
         finally:
             reads.disconnect()
+
+
+def _explained(error: BrokerError, messages: Messages) -> BrokerError:
+    """Attach what the account check saw. A lost connection has its own message."""
+    if isinstance(error, SessionError) or messages.fault in {None, SessionFault.CLOSED}:
+        return error
+    return SessionError(str(error), messages.fault)
 
 
 def _read[T](request: Callable[[], T]) -> T:
@@ -113,7 +125,7 @@ def _tick(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
 
 
-class SnapshotError(BrokerError):
+class SnapshotError(SessionError):
     """The account or order snapshot changed before dispatch."""
 
 
@@ -140,9 +152,10 @@ class PaperBroker:
         """Recheck before each write. A mismatch invalidates the session."""
         try:
             return self._verified_type()
-        except BrokerError:
+        except BrokerError as error:
+            explained = _explained(error, self._messages)
             self._reads.disconnect()
-            raise
+            raise explained from None
 
     def _verified_type(self) -> str:
         kind = self._reads.account_summary().account_type
@@ -159,7 +172,7 @@ class PaperBroker:
         """Refuse even transient foreign rows or a recovered connection."""
         if self._messages.invalid or not self._ib.isConnected():
             message = 'paper session invalid'
-            raise SnapshotError(message)
+            raise SnapshotError(message, self._messages.fault or SessionFault.CLOSED)
 
     def check_snapshot(self) -> None:
         """Reject updates received after the corresponding end marker."""
@@ -478,7 +491,7 @@ class PaperBroker:
             self.check_snapshot()
         start = len(messages.events)
         messages.own_ids.add(order.orderId)
-        failure = ''
+        failure, fault = '', None
         try:
             send()
             # The operator exits after this call. Allow a hold or rejection
@@ -495,12 +508,14 @@ class PaperBroker:
             failure = type(error).__name__
         if messages.invalid or not self._ib.isConnected():
             failure = 'paper session invalid'
+            fault = messages.fault or SessionFault.CLOSED
         return Reply(
             order.orderRef,
             self._connection.client_id,
             order.orderId,
             messages.since(start, order.orderId),
             failure,
+            fault,
             cancelling=cancelling,
         )
 

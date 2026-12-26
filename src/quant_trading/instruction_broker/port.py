@@ -91,6 +91,33 @@ class Problem:
     advanced: str = ''
 
 
+class SessionFault(StrEnum):
+    """What ended a paper session. Fixed phrases, safe to print."""
+
+    NO_ACCOUNT = 'the Gateway reports no account'
+    NOT_PAPER = 'the session has an account that is not a paper account'
+    NOT_CONFIGURED = 'the configured account is not in this session'
+    EXTRA_ACCOUNT = 'the session has more than the configured account'
+    UNNAMED_RECORD = 'IB sent a record that names no account'
+    OTHER_RECORD = (
+        'IB sent a record that names something other than the configured account'
+    )
+    TYPE_MISSING = 'IB reports no account type'
+    TYPE_LIVE = 'IB reports a live account type'
+    SERVER_LOST = 'the Gateway reported that it lost its connection to IB'
+    SERVER_RESTORED = 'the Gateway reported that its connection to IB was restored'
+    API_ERROR = 'the API connection to the Gateway failed'
+    CLOSED = 'the API connection to the Gateway closed'
+
+
+class SessionError(BrokerError):
+    """A session check failed. The fault is known when the session itself ended."""
+
+    def __init__(self, message: str, fault: SessionFault | None = None) -> None:
+        super().__init__(message)
+        self.fault = fault
+
+
 class ReadError(BrokerError):
     """A request IB refused. Only the code is safe to print."""
 
@@ -227,6 +254,7 @@ class Reply:
     order_id: int
     events: tuple[OrderEvent, ...]
     transport_error: str = ''
+    session_fault: SessionFault | None = None
     cancelling: bool = False
     outcome: Outcome = field(init=False, default=Outcome.UNKNOWN)
 

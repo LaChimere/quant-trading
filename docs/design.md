@@ -557,8 +557,15 @@ instructions only, owner, 2026-12-26). A durable journal entry consumes an
 instruction leg before submission, even on interruption. The separate
 `instructions --dry-run` still uses its own ledger.
 
+When an account check fails or the session ends, `session_fault` beside `reason` names the
+first cause in a fixed phrase, never an account id. `result`, `reason` and the
+exit codes do not depend on it.
+
 The last status in the reply determines the result unless IB explicitly
-rejects the request or the session fails. A changed snapshot stops submission.
+rejects the request or the session fails. An order can get error 404, which
+means that IB is locating shares, and then appear among the working orders
+without a hold reason. The command then reports `accepted`, so check with
+`status` whether the order is held. A changed snapshot stops submission.
 Changes in the final gap before IB receives the request, malformed messages
 discarded by the library and concurrent trading in the same stock are
 outside this guarantee. Keep other

@@ -10,12 +10,16 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ib_async import Order, OrderState
 
+from quant_trading.instruction_broker.port import SessionFault
 from quant_trading.instructions.journal import Journal, encode, locked
 from tests.simulation.instructions import ACCOUNT, CONFIG
 from tests.simulation.paper_commands import CONTRACT, OPEN, REDUCE, STOCK, Desk
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+LIVE = 'U' + '0' * 7
+"""An invented id of the live form."""
 
 
 @pytest.fixture
@@ -128,11 +132,115 @@ def test_config_blocks_before_connect(desk: Desk, old: str, new: str, reason: st
     assert not desk.connections
 
 
-@pytest.mark.parametrize('accounts', [[], [ACCOUNT + '1'], [ACCOUNT, ACCOUNT + '1']])
-def test_handshake(desk: Desk, accounts: list[str]):
-    """Reject any other set of managed accounts."""
+@pytest.mark.parametrize(
+    ('accounts', 'fault'),
+    [
+        ([], SessionFault.NO_ACCOUNT),
+        ([LIVE], SessionFault.NOT_PAPER),
+        ([ACCOUNT, LIVE], SessionFault.NOT_PAPER),
+        ([ACCOUNT + '1'], SessionFault.NOT_CONFIGURED),
+        ([ACCOUNT, ACCOUNT + '1'], SessionFault.EXTRA_ACCOUNT),
+    ],
+)
+def test_handshake(desk: Desk, accounts: list[str], fault: SessionFault):
+    """Reject any other set of managed accounts and say what is wrong with it."""
     desk.accounts = accounts
-    desk.run('open', str(desk.path), code=1, reason='configured')
+    for args in (('open', str(desk.path)), ('status',)):
+        result = desk.run(*args, code=1, reason='not exactly the configured one')
+        assert result['session_fault'] == fault
+        assert LIVE not in str(result)
+
+
+@pytest.mark.parametrize('accounts', [[], [ACCOUNT]])
+def test_unanswered_handshake(desk: Desk, accounts: list[str]):
+    """Keep the timeout's reason, and add that no account came if that was seen."""
+    desk.accounts = accounts
+    desk.unanswered = True
+    result = desk.run('status', code=1, reason='cannot connect to IB (TimeoutError)')
+    assert result.get('session_fault') == (
+        None if accounts else SessionFault.NO_ACCOUNT
+    )
+
+
+@pytest.mark.parametrize(
+    ('kind', 'fault'),
+    [('LIVE', SessionFault.TYPE_LIVE), (' ', SessionFault.TYPE_MISSING)],
+)
+def test_account_type_fault(desk: Desk, kind: str, fault: SessionFault):
+    """Tell a live account type from a missing one."""
+    desk.kind = kind
+    result = desk.run('status', code=1, reason='missing or live account type')
+    assert result['session_fault'] == fault
+
+
+FAULTS: list[tuple[SessionFault, str, tuple[Any, ...]]] = [
+    (SessionFault.NO_ACCOUNT, 'managedAccounts', ('',)),
+    (SessionFault.NOT_PAPER, 'managedAccounts', (f'{ACCOUNT},{LIVE}',)),
+    (SessionFault.NOT_CONFIGURED, 'managedAccounts', (f'{ACCOUNT}1',)),
+    (SessionFault.EXTRA_ACCOUNT, 'managedAccounts', (f'{ACCOUNT},{ACCOUNT}1',)),
+    (SessionFault.UNNAMED_RECORD, 'updateAccountValue', ('Other', '0', 'USD', '')),
+    (SessionFault.OTHER_RECORD, 'updateAccountValue', ('Other', '0', 'USD', LIVE)),
+    (SessionFault.TYPE_MISSING, 'updateAccountValue', ('AccountType', '', '', ACCOUNT)),
+    (
+        SessionFault.TYPE_LIVE,
+        'updateAccountValue',
+        ('AccountType', 'LIVE', '', ACCOUNT),
+    ),
+    (SessionFault.SERVER_LOST, 'error', (-1, 1100, ACCOUNT, '')),
+    (SessionFault.SERVER_LOST, 'error', (-1, 2110, ACCOUNT, '')),
+    (SessionFault.SERVER_RESTORED, 'error', (-1, 1101, ACCOUNT, '')),
+    (SessionFault.SERVER_RESTORED, 'error', (-1, 1102, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 502, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 504, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 507, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 509, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 1300, ACCOUNT, '')),
+    (SessionFault.CLOSED, 'closed', ()),
+]
+
+
+def test_every_fault_has_a_case():
+    """A new kind of fault needs a case below."""
+    assert {fault for fault, _, _ in FAULTS} == set(SessionFault)
+
+
+@pytest.mark.parametrize(('fault', 'callback', 'values'), FAULTS)
+def test_session_fault(
+    desk: Desk, fault: SessionFault, callback: str, values: tuple[Any, ...]
+):
+    """Name the first cause beside the unchanged reason, without an account id."""
+
+    def end_session() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if callback != 'closed':
+            getattr(wrapper, callback)(*values)
+        # A disconnect that follows is an effect and must not hide the cause.
+        wrapper.ib.disconnectedEvent.emit()
+
+    desk.before_end.side_effect = end_session
+    result = desk.run('status', code=1)
+    assert result == {
+        'result': 'not_sent',
+        'reason': 'paper session invalid',
+        'new_journal': True,
+        'leg_consumed': False,
+        'session_fault': fault,
+    }
+    assert ACCOUNT not in str(result)
+    assert LIVE not in str(result)
+
+
+def test_session_fault_after_dispatch(desk: Desk):
+    """Show the cause of an unknown result, and keep the journal's rows as they were."""
+
+    def lose(wrapper: Any) -> None:
+        wrapper.error(-1, 1100, ACCOUNT, '')
+
+    desk.after.side_effect = lose
+    result = desk.run('open', str(desk.path), code=3, writes=1)
+    assert result['result'] == 'unknown'
+    assert result['session_fault'] == SessionFault.SERVER_LOST
+    assert 'session_fault' not in desk.journal.read_text()
 
 
 @pytest.mark.parametrize(
@@ -445,7 +553,8 @@ def test_final_read(desk: Desk, command: str, change: str):
         if change in {'position', 'order', 'execution'}
         else 'session invalid'
     )
-    desk.run(*args, code=1, reason=reason)
+    result = desk.run(*args, code=1, reason=reason)
+    assert ('session_fault' in result) == (reason == 'session invalid')
 
 
 @pytest.mark.parametrize('action', ['open', 'close'])

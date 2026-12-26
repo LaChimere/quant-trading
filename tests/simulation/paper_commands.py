@@ -67,6 +67,7 @@ class Desk:
         patch.setattr(operator, 'datetime', self.clock)
         patch.setattr(ib, 'IB', self.gateway)
         self.accounts = [ACCOUNT]
+        self.unanswered = False
         self.kind = 'INDIVIDUAL'
         self.details = [ContractDetails(contract=CONTRACT, stockType='COMMON')]
         self.positions: dict[int, int] = {}
@@ -98,7 +99,7 @@ class Desk:
         wrapper = gateway.wrapper
         wrapper.accounts = self.accounts
         wrapper.clientId = orders.CLIENT
-        gateway.connect = Mock(return_value=gateway)
+        gateway.connect = Mock(side_effect=self._connect)
         gateway.disconnect = Mock()
         client.isReady = Mock(return_value=True)
         client.getReqId = Mock(side_effect=self.ids)
@@ -131,6 +132,14 @@ class Desk:
         client.cancelOrder = Mock(side_effect=self._cancel)
         gateway.waitOnUpdate = self.wait
         return gateway
+
+    def _connect(self, *_args: object, **_options: object) -> None:
+        """Name the accounts as the Gateway's greeting does."""
+        self.ib.wrapper.managedAccounts(','.join(self.accounts))
+        if self.unanswered:
+            library: Any = self.ib
+            library.disconnectedEvent.emit()
+            raise TimeoutError
 
     def _summary(self, number: int, _group: str, _tags: str) -> None:
         wrapper = self.ib.wrapper
