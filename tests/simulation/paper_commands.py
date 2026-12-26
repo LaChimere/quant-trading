@@ -67,7 +67,8 @@ class Desk:
         patch.setattr(operator, 'datetime', self.clock)
         patch.setattr(ib, 'IB', self.gateway)
         self.accounts = [ACCOUNT]
-        self.kind = 'INDIVIDUAL'
+        self.unanswered = False
+        self.kind: str | None = 'INDIVIDUAL'
         self.details = [ContractDetails(contract=CONTRACT, stockType='COMMON')]
         self.positions: dict[int, int] = {}
         self.working: list[Order] = []
@@ -98,7 +99,7 @@ class Desk:
         wrapper = gateway.wrapper
         wrapper.accounts = self.accounts
         wrapper.clientId = orders.CLIENT
-        gateway.connect = Mock(return_value=gateway)
+        gateway.connect = Mock(side_effect=self._connect)
         gateway.disconnect = Mock()
         client.isReady = Mock(return_value=True)
         client.getReqId = Mock(side_effect=self.ids)
@@ -132,13 +133,22 @@ class Desk:
         gateway.waitOnUpdate = self.wait
         return gateway
 
+    def _connect(self, *_args: object, **_options: object) -> None:
+        """Name the accounts as the Gateway's greeting does."""
+        self.ib.wrapper.managedAccounts(','.join(self.accounts))
+        if self.unanswered:
+            library: Any = self.ib
+            library.disconnectedEvent.emit()
+            raise TimeoutError
+
     def _summary(self, number: int, _group: str, _tags: str) -> None:
         wrapper = self.ib.wrapper
         if self.summary.call_count == 2:
             self.inject(wrapper)
         for tag in ('NetLiquidation', 'TotalCashValue'):
             wrapper.accountSummary(number, ACCOUNT, tag, '0', 'USD')
-        wrapper.accountSummary(number, ACCOUNT, 'AccountType', self.kind, '')
+        if self.kind is not None:
+            wrapper.accountSummary(number, ACCOUNT, 'AccountType', self.kind, '')
         for currency in self.totals:
             for tag in ('CashBalance', 'NetLiquidationByCurrency', 'AccountOrGroup'):
                 wrapper.accountSummary(number, 'All', f'$LEDGER-{tag}', '7', currency)

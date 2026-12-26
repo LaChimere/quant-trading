@@ -1,6 +1,6 @@
 """Exercise the actual ib_async client with a disconnected transport."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -32,9 +32,11 @@ from quant_trading.instruction_broker.events import Messages
 from quant_trading.instruction_broker.ib import paper_broker
 from quant_trading.instruction_broker.port import (
     Availability,
+    OrderEvent,
     Outcome,
     Problem,
     ReadError,
+    Reply,
     Request,
     Stock,
     Timing,
@@ -443,6 +445,15 @@ def test_transport_loss_and_silence_are_unknown(gateway: Gateway):
     assert not lost.events
     assert not silent.events
     assert gateway.place.call_count == 2
+
+
+def test_reply_keeps_its_positional_arguments():
+    """The session fault is named, so older positional calls keep their meaning."""
+    event = OrderEvent(datetime.now(UTC), CLIENT, 1, 'PendingCancel')
+    reply = Reply('ref', CLIENT, 1, (event,), '', True)  # noqa: FBT003 - the order is the point
+    assert reply.outcome == Outcome.REQUESTED
+    assert reply.session_fault is None
+    assert [field.name for field in fields(Reply) if field.kw_only] == ['session_fault']
 
 
 def listed(client: int = CLIENT) -> Order:

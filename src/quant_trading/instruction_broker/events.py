@@ -4,6 +4,7 @@ In ib_async 3.1 a warning can replace the status with ValidationError and a
 cancel can set Cancelled locally. Neither is an orderStatus message from IB.
 """
 
+import re
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -21,7 +22,34 @@ lazy from ib_async import (
     Trade,
 )
 
-from quant_trading.instruction_broker.port import OrderEvent, Problem
+from quant_trading.instruction_broker.port import OrderEvent, Problem, SessionFault
+
+_PAPER_ACCOUNT = re.compile(r'DU[A-Z]?[0-9]+')
+_LOSS_CODES = {
+    502: SessionFault.API_ERROR,
+    504: SessionFault.API_ERROR,
+    507: SessionFault.API_ERROR,
+    509: SessionFault.API_ERROR,
+    1100: SessionFault.SERVER_LOST,
+    1101: SessionFault.SERVER_RESTORED,
+    1102: SessionFault.SERVER_RESTORED,
+    1300: SessionFault.API_ERROR,
+    2110: SessionFault.SERVER_LOST,
+}
+
+
+def _managed_fault(names: list[str], account: str) -> SessionFault | None:
+    """Compare the session's accounts with the only one it may have."""
+    if names == [account]:
+        return None
+    if not names:
+        return SessionFault.NO_ACCOUNT
+    if not all(_PAPER_ACCOUNT.fullmatch(name) for name in names):
+        return SessionFault.NOT_PAPER
+    if account not in names:
+        return SessionFault.NOT_CONFIGURED
+    return SessionFault.EXTRA_ACCOUNT
+
 
 _TOTALS = 'All'
 _LEDGER = '$LEDGER-'
@@ -33,7 +61,7 @@ class Messages:
     def __init__(self, client_id: int, account: str) -> None:
         self.client_id = client_id
         self.account = account
-        self.invalid = False
+        self.fault: SessionFault | None = None
         self.changed = False
         self.finished: set[str] = set()
         self.references: set[str] = set()
@@ -44,12 +72,28 @@ class Messages:
         self.updates: list[Trade | OrderStatus] = []
         self.system_errors: list[Problem] = []
 
+    @property
+    def invalid(self) -> bool:
+        """Tell whether anything has ended the session."""
+        return self.fault is not None
+
+    def _fail(self, fault: SessionFault) -> None:
+        """Keep the first cause. What follows it, such as a disconnect, is an effect."""
+        if self.fault is None:
+            self.fault = fault
+
     def check(self, account: str, tag: str = '', value: str = '') -> None:
         """Check every account row before any subscription filters."""
-        if account != self.account or (
-            tag == 'AccountType' and (not value.strip() or 'LIVE' in value.upper())
-        ):
-            self.invalid = True
+        if account != self.account:
+            self._fail(
+                SessionFault.OTHER_RECORD
+                if account.strip()
+                else SessionFault.UNNAMED_RECORD
+            )
+        elif tag == 'AccountType' and not value.strip():
+            self._fail(SessionFault.TYPE_MISSING)
+        elif tag == 'AccountType' and 'LIVE' in value.upper():
+            self._fail(SessionFault.TYPE_LIVE)
 
     def check_summary(self, account: str, tag: str, value: str) -> None:
         """Check one account-summary row, ignoring IB's totals by currency.
@@ -65,7 +109,7 @@ class Messages:
 
     def lost(self) -> None:
         """Remember the loss even after a reconnect."""
-        self.invalid = True
+        self._fail(SessionFault.CLOSED)
 
     def _update(self, section: str) -> None:
         # End callbacks can share a network packet with the next live update.
@@ -86,8 +130,9 @@ class Messages:
             stack.callback(setattr, wrapper, name, original)
 
         def managed(names: str) -> None:
-            if list(filter(None, names.split(','))) != [self.account]:
-                self.invalid = True
+            fault = _managed_fault(list(filter(None, names.split(','))), self.account)
+            if fault is not None:
+                self._fail(fault)
 
         def position(account: str, *_: object) -> None:
             self.check(account)
@@ -251,8 +296,8 @@ class Messages:
             advancedOrderRejectJson: str,  # noqa: N803 - ib_async callback name
             errorTime: int = 0,  # noqa: N803 - ib_async callback name
         ) -> None:
-            if errorCode in {502, 504, 507, 509, 1100, 1101, 1102, 1300, 2110}:
-                self.lost()
+            if errorCode in _LOSS_CODES:
+                self._fail(_LOSS_CODES[errorCode])
             if reqId == -1:
                 self.system_errors.append(
                     Problem(errorCode, errorString, advancedOrderRejectJson)

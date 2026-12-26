@@ -429,7 +429,12 @@ takes priority. If the session fails after dispatch, the result is unknown.
 | 0 | `status` or `record` completed, or IB reported `accepted`, `held`, `rejected`, `inactive`, `filled`, `requested` (cancel pending) or `cancelled` (broker confirmed). A fill can beat a cancel. |
 | 1 | `not_sent` with `reason`. If `leg_consumed` is true, the synced attempt already prevents resubmission. Also used for partial `status` or `record`. Check `incomplete`, `missing_fees`, `conflict` and `confirmed`. |
 | 2 | `usage` with `reason`. Supply arguments once in the order shown. |
-| 3 | `unknown`. A call may have reached IB. |
+| 3 | `unknown`. A call may have reached IB. `reason` may be missing. |
+
+`session_fault` is optional, with exit 1 or 3. It names the first event the
+program saw that made the session invalid, for example that the configured
+account is not in this session. A lost connection can also end a command
+without it. Then use `reason` if there is one.
 
 On `unknown`, an interrupted command or a missing reply, **do not resubmit**.
 Compare the journal with a fresh `status` and the broker's order and execution
