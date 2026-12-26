@@ -55,14 +55,20 @@ class Kind(StrEnum):
     """The opening order is not sent, for the reason in the note."""
     EXPIRED = 'expired'
     """The opening order's time passed before it was sent."""
-    GONE = 'gone'
-    """IB shows no position although the recorded fills leave one."""
+    AGREED = 'agreed'
+    """From here on IB's position is the one the recorded fills leave."""
+    DIFFERED = 'differed'
+    """From here on it is another."""
     LATE = 'late'
     """The position was still there after its closing session."""
     PRICES = 'prices'
     """The daily open and close of a session it traded in."""
+    SOUGHT = 'sought'
+    """Commissions or prices that were missing were asked for."""
     FINISHED = 'finished'
     """Nothing of a claimed instruction is left to do."""
+    REOPENED = 'reopened'
+    """Something came to light after the end, so it is looked after again."""
 
 
 class Role(StrEnum):
@@ -75,22 +81,29 @@ class Role(StrEnum):
 class Step(StrEnum):
     """What was learned of one order."""
 
-    ACCEPTED = 'accepted'
+    TRIED = 'tried'
+    """Every check has passed and the order is handed to the connection."""
+    NOT_SENT = 'not sent'
+    """It is certain that it did not leave."""
+    ANSWERED = 'answered'
+    """The first answer, as the note says. It does not prove a working order."""
+    LISTED = 'listed'
+    """IB's list shows it as it was sent, free to trade."""
     HELD = 'held'
     """IB keeps it back, as while it looks for shares to borrow."""
+    ODD = 'odd'
+    """IB lists it in a state, or as an order, that protects nothing."""
+    MISSING = 'missing'
+    """IB shows it nowhere. That proves nothing: it may still trade."""
     REJECTED = 'rejected'
-    UNKNOWN = 'unknown'
-    """No answer that tells whether it is working."""
     CANCEL = 'cancel'
     """A cancel was requested, which is not yet a cancelled order."""
     COUNTED = 'counted'
-    """IB's own record of the order, or the position, shows this many shares filled."""
-    MISSING = 'missing'
-    """A new connection shows it nowhere."""
-    EXCESS = 'excess'
-    """It would trade more shares than are left to close."""
+    """IB's own record of the order says that so many shares are filled."""
     ENDED = 'ended'
-    """It can trade no more."""
+    """IB says that it trades no more; with the final count, if IB gave one."""
+    SETTLED = 'settled'
+    """A person looked it up: it trades no more and filled so many shares."""
 
 
 class Switch(StrEnum):
@@ -110,9 +123,11 @@ def _listed(values: type[StrEnum]) -> str:
 
 _OPENING = "'claimed', 'skipped', 'expired'"
 _EVENT_TAKEN = (
-    'event_id = NEW.event_id OR (instruction_id = NEW.instruction_id AND '
+    'event_id = NEW.event_id OR (instruction_id = NEW.instruction_id AND '  # noqa: S608 - constants
     f'(kind IN ({_OPENING}) AND NEW.kind IN ({_OPENING}) '
-    "OR kind = 'finished' AND NEW.kind = 'finished'))"
+    "OR kind = 'finished' AND NEW.kind = 'finished' AND NOT EXISTS ("
+    'SELECT 1 FROM event AS later WHERE later.event_id > event.event_id '
+    "AND later.instruction_id = event.instruction_id AND later.kind = 'reopened')))"
 )
 _TABLES = (
     f"""CREATE TABLE ledger (
@@ -129,6 +144,14 @@ _TABLES = (
     at TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ({_listed(Switch)})),
     reason TEXT NOT NULL
+) STRICT""",
+    """CREATE TABLE issue (
+    issue_id INTEGER PRIMARY KEY CHECK (issue_id > 0),
+    at TEXT NOT NULL,
+    key TEXT NOT NULL,
+    text TEXT NOT NULL,
+    for_person INTEGER NOT NULL CHECK (for_person IN (0, 1)),
+    open INTEGER NOT NULL CHECK (open IN (0, 1))
 ) STRICT""",
     """CREATE TABLE alarm (
     alarm_id INTEGER PRIMARY KEY CHECK (alarm_id > 0),
@@ -150,8 +173,6 @@ _TABLES = (
 ) STRICT""",
     f"""CREATE UNIQUE INDEX one_opening ON event (instruction_id)
     WHERE kind IN ({_OPENING})""",
-    """CREATE UNIQUE INDEX one_end ON event (instruction_id)
-    WHERE kind = 'finished'""",
     f"""CREATE TABLE sent (
     order_ref TEXT PRIMARY KEY,
     instruction_id TEXT NOT NULL REFERENCES instruction,
@@ -196,6 +217,7 @@ _TAKEN = {
     'ledger': 'true',
     'clock': 'era >= NEW.era',
     'switch': 'switch_id = NEW.switch_id',
+    'issue': 'issue_id = NEW.issue_id',
     'alarm': 'alarm_id = NEW.alarm_id',
     'instruction': 'instruction_id = NEW.instruction_id',
     'event': _EVENT_TAKEN,
@@ -310,27 +332,69 @@ class OrderRecord:
     @property
     def filled(self) -> int:
         """Return the shares filled, by the executions or by IB's count if that is more."""
-        counted = [step.shares or 0 for step in self.steps if step.kind is Step.COUNTED]
+        counted = [step.shares or 0 for step in self.steps]
         return max(sum(fill.quantity for fill in self.fills), *counted, 0)
 
     @property
-    def ended(self) -> datetime | None:
-        """Return when it was found that the order can trade no more."""
-        return self.first(Step.ENDED)
+    def _end(self) -> StepRecord | None:
+        """Return the latest proof that it trades no more, unless it was seen again."""
+        for step in reversed(self.steps):
+            if step.kind in _ENDS:
+                return step
+            if step.kind in _ALIVE:
+                return None
+        return None
+
+    @property
+    def over(self) -> bool:
+        """Tell whether it is proven that the order trades no more."""
+        return self._end is not None or self.filled >= self.order.shares
+
+    @property
+    def over_since(self) -> datetime | None:
+        """Return when the proof was found."""
+        end = self._end
+        return None if end is None else end.at
+
+    @property
+    def final(self) -> bool:
+        """Tell whether it is proven as well how many shares it filled."""
+        end = self._end
+        return self.filled >= self.order.shares or (
+            end is not None and end.shares is not None
+        )
 
     @property
     def remaining(self) -> int:
-        """Return the shares it can still trade."""
-        return 0 if self.ended else max(self.order.shares - self.filled, 0)
+        """Return the shares it can still trade, for all that is known."""
+        return 0 if self.over else self.order.shares - self.filled
 
     @property
-    def last(self) -> StepRecord | None:
-        """Return the latest thing learned."""
-        return self.steps[-1] if self.steps else None
+    def state(self) -> Step | None:
+        """Return the last thing learned of whether it is working."""
+        return next(
+            (s.kind for s in reversed(self.steps) if s.kind in _ENDS | _ALIVE | _DOUBT),
+            None,
+        )
 
     def first(self, *kinds: Step) -> datetime | None:
         """Return when one of these was first learned."""
         return next((step.at for step in self.steps if step.kind in kinds), None)
+
+
+_ENDS = frozenset({Step.NOT_SENT, Step.REJECTED, Step.ENDED, Step.SETTLED})
+_ALIVE = frozenset({Step.LISTED, Step.HELD, Step.ODD})
+_DOUBT = frozenset({Step.ANSWERED, Step.MISSING})
+
+
+@dataclass(frozen=True, slots=True)
+class Issue:
+    """Something that is wrong until a later pass, or a person, finds it in order."""
+
+    since: datetime
+    text: str
+    for_person: bool
+    """Only a person can say that it is over."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +583,64 @@ class InstructionLedger:
                 (_moment(at), state, reason),
             )
 
+    def raise_issue(
+        self, key: str, text: str, at: datetime, *, for_person: bool = False
+    ) -> None:
+        """Keep something wrong until it is cleared. Raising it again changes nothing."""
+        with self._transaction():
+            known = self._issues().get(key)
+            if known is None or known.text != text:
+                self._add_issue(key, text, at, for_person=for_person, is_open=True)
+
+    def clear_issue(self, key: str, at: datetime) -> None:
+        """Record that it was found in order."""
+        with self._transaction():
+            known = self._issues().get(key)
+            if known is not None:
+                self._add_issue(
+                    key, known.text, at, for_person=known.for_person, is_open=False
+                )
+
+    def _add_issue(
+        self, key: str, text: str, at: datetime, *, for_person: bool, is_open: bool
+    ) -> None:
+        self._db.execute(
+            'INSERT INTO issue (at, key, text, for_person, open) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (_moment(at), key, text, int(for_person), int(is_open)),
+        )
+
+    def _issues(self) -> dict[str, Issue]:
+        found: dict[str, Issue] = {}
+        rows = self._db.execute(
+            'SELECT key, at, text, for_person, open FROM issue ORDER BY issue_id'
+        )
+        for key, at, text, for_person, is_open in rows:
+            before = found.pop(key, None)
+            if is_open:
+                since = before.since if before else datetime.fromisoformat(at)
+                found[key] = Issue(since, text, bool(for_person))
+        return found
+
+    def issues(self) -> dict[str, Issue]:
+        """Return what is wrong at present, by key."""
+        return self._issues()
+
+    def issue_times(self, key: str) -> list[tuple[datetime, datetime | None]]:
+        """Return from when to when an issue was open; the last end can be missing."""
+        rows = self._db.execute(
+            'SELECT at, open FROM issue WHERE key = ? ORDER BY issue_id', (key,)
+        )
+        spans: list[tuple[datetime, datetime | None]] = []
+        for at, is_open in rows:
+            moment = datetime.fromisoformat(at)
+            running = bool(spans) and spans[-1][1] is None
+            if is_open and not running:
+                spans.append((moment, None))
+            elif not is_open and running:
+                spans[-1] = (spans[-1][0], moment)
+        return spans
+
     def record_alarm(self, text: str, at: datetime, *, quiet: timedelta) -> None:
         """Keep an alarm, unless the same one was kept within `quiet` before."""
         with self._transaction():
@@ -608,12 +730,13 @@ class InstructionLedger:
         return sorted(found, key=lambda item: item.opening.send_by)
 
     def unfinished(self) -> list[Instruction]:
-        """Return the claimed instructions that are not finished."""
+        """Return the claimed instructions that are not finished, or were reopened."""
         return self._select(
             'EXISTS (SELECT 1 FROM event AS e WHERE '
             "e.instruction_id = i.instruction_id AND e.kind = 'claimed') "
-            'AND NOT EXISTS (SELECT 1 FROM event AS e WHERE '
-            "e.instruction_id = i.instruction_id AND e.kind = 'finished')"
+            'AND COALESCE((SELECT e.kind FROM event AS e WHERE '
+            "e.instruction_id = i.instruction_id AND e.kind IN ('finished', 'reopened') "
+            "ORDER BY e.event_id DESC LIMIT 1), '') <> 'finished'"
         )
 
     def decided(self) -> list[Instruction]:
@@ -633,6 +756,7 @@ class InstructionLedger:
         order: NewOrder | None = None,
         objection: str = '',
         checked: str = '',
+        claim: str = '',
         lead: timedelta = timedelta(0),
     ) -> Event | None:
         """Decide on the opening order at `now`, once and for good.
@@ -644,7 +768,7 @@ class InstructionLedger:
         send it. The clock and the limits are checked and the claim written in
         one transaction, together with the order. Only the caller that gets
         `claimed` may send that order. `objection` is a reason to skip that
-        the ledger does not know; `checked` is kept with the decision.
+        the ledger does not know; `checked` and `claim` are kept with the decision.
         """
         key = instruction.instruction_id
         send_by = instruction.opening.send_by
@@ -670,7 +794,7 @@ class InstructionLedger:
                 return self._add(key, now, Kind.SKIPPED, reason)
             if order is not None:
                 self._add_order(key, order, now)
-            return self._add(key, now, Kind.CLAIMED, '')
+            return self._add(key, now, Kind.CLAIMED, claim)
 
     def _add_order(self, instruction_id: str, order: NewOrder, at: datetime) -> None:
         self._db.execute(
@@ -709,8 +833,8 @@ class InstructionLedger:
                 (order_ref, _moment(at), kind, shares, note),
             )
 
-    def add_fill(self, fill: Fill, commission: Commission | None) -> None:
-        """Record an execution and its commission, each once, whichever comes first.
+    def add_fill(self, fill: Fill, commission: Commission | None) -> bool:
+        """Record an execution and its commission, each once; tell whether it is new.
 
         An execution reported again with other contents is refused, and so is
         one that cannot be a revision of those before it. A fill that got in
@@ -741,6 +865,7 @@ class InstructionLedger:
                     'INSERT INTO commission VALUES (?, ?, ?)',
                     (key, str(commission.amount), commission.currency),
                 )
+        return known is None
 
     def _fills(self, order_ref: str, contract_id: int) -> list[Fill]:
         """Return every revision of an order's executions."""
@@ -815,11 +940,43 @@ class InstructionLedger:
         with self._transaction():
             self._add(instruction_id, at, kind, note)
 
+    def check_opening(self, instruction: Instruction, now: datetime) -> str:
+        """Say why a claimed opening order must not leave at `now`, after all.
+
+        This is the last look before it does. The clock is recorded with it.
+        """
+        with self._transaction():
+            self._see(now)
+        if self.switch() is not Switch.OFF:
+            return 'a person stopped the openings'
+        if now >= instruction.opening.send_by:
+            return 'its time has passed'
+        return ''
+
+    def settle(self, order_ref: str, shares: int, reason: str, at: datetime) -> None:
+        """Record what a person found out about an order: over, with so many shares."""
+        key = self.order_refs().get(order_ref)
+        if key is None:
+            message = 'the ledger has no such order'
+            raise InstructionLedgerError(message)
+        order = next(o for o in self.orders(key) if o.order.order_ref == order_ref)
+        if order.final:
+            message = 'that order is settled already'
+            raise InstructionLedgerError(message)
+        if not order.filled <= shares <= order.order.shares:
+            message = (
+                f'the order filled at least {order.filled} and at most '
+                f'{order.order.shares} shares'
+            )
+            raise InstructionLedgerError(message)
+        self.add_step(order_ref, Step.SETTLED, at, shares=shares, note=reason)
+
     def finish(self, instruction_id: str, note: str, at: datetime) -> Event:
         """Record that nothing of a claimed instruction is left to do."""
         with self._transaction():
-            if not any(e.kind is Kind.CLAIMED for e in self.events(instruction_id)):
-                message = f'{instruction_id} was not claimed'
+            kinds = [event.kind for event in self.events(instruction_id)]
+            if Kind.CLAIMED not in kinds:
+                message = 'that instruction was not claimed'
                 raise InstructionLedgerError(message)
             return self._add(instruction_id, at, Kind.FINISHED, note)
 

@@ -76,9 +76,24 @@ class Trial:
 
 def options(config: Path, **given: Any) -> argparse.Namespace:
     """Return the command's options as the command line gives them."""
-    names = ('dry_run', 'first_run', 'halt', 'flatten', 'resume', 'reset_clock')
+    names = (
+        'dry_run',
+        'first_run',
+        'halt',
+        'flatten',
+        'resume',
+        'reset_clock',
+        'acknowledge',
+    )
+    texts = dict.fromkeys(('settle', 'filled', 'finish'))
     return argparse.Namespace(
-        **{'config': config, 'reason': '', **dict.fromkeys(names, False), **given}
+        **{
+            'config': config,
+            'reason': '',
+            **dict.fromkeys(names, False),
+            **texts,
+            **given,
+        }
     )
 
 
@@ -176,7 +191,7 @@ def test_a_time_that_overflows_stops_no_other_file(trial: Trial):
     status, lines = trial.at(DUE)
 
     assert status == 1
-    assert lines[0].startswith("refused: 'a1.json': close.send_by is not a time")
+    assert lines[0].startswith('refused: a1.json: close.send_by is not a time')
     assert trial.kinds('z1') == [Kind.CLAIMED]
 
 
@@ -191,9 +206,7 @@ def test_an_order_that_could_only_be_closed_before_it_opens_is_refused(trial: Tr
     status, (line,) = trial.at(DUE)
 
     assert status == 1
-    assert line == (
-        "refused: 'a1.json': close.send_by must be after the opening auction"
-    )
+    assert line == ('refused: a1.json: close.send_by must be after the opening auction')
 
 
 def run_at(trial: Trial, *readings: datetime) -> tuple[int, str, list[str]]:
@@ -284,13 +297,13 @@ def test_a_bad_file_is_refused_on_every_pass_and_stops_no_other(trial: Trial):
 
     assert status == 1
     assert [line.split(': ')[1] for line in lines if line.startswith('refused')] == [
-        "'bad.json'",
-        "'closed.json'",
-        "'folder.json'",
-        "'huge.json'",
-        "'late.json'",
-        "'link.json'",
-        "'sunday.json'",
+        'bad.json',
+        'closed.json',
+        'folder.json',
+        'huge.json',
+        'late.json',
+        'link.json',
+        'sunday.json',
     ]
     assert trial.kinds('good') == [Kind.CLAIMED]
     assert trial.at(DUE)[0] == 1
@@ -602,6 +615,10 @@ def test_a_folder_in_a_working_copy_is_refused(trial: Trial):
         ({'halt': True}, '--reason goes with'),
         ({'reset_clock': True, 'reason': ' '}, '--reason goes with'),
         ({'reason': 'x'}, '--reason goes with'),
+        ({'settle': 'pi-a1-o', 'reason': 'x'}, '--filled goes with'),
+        ({'finish': 'a1', 'filled': 3, 'reason': 'x'}, '--filled goes with'),
+        ({'settle': 'pi-a1-o', 'filled': 3}, '--reason goes with'),
+        ({'acknowledge': True, 'halt': True, 'reason': 'x'}, 'one option'),
         ({}, 'without a broker'),
     ],
 )

@@ -41,6 +41,12 @@ def market_order_allowed(now: datetime, times: ClosingTimes) -> bool:
     )
 
 
+def looks_from(session: Session, times: ClosingTimes) -> datetime:
+    """Return from when on a day open business is looked at."""
+    early = max(timedelta(minutes=60), times.open_auction_from + timedelta(minutes=5))
+    return session.opens - early
+
+
 def closing_start(leg: Leg, times: ClosingTimes) -> datetime:
     """Return from when on a position needs its closing order."""
     session = _session(leg)
@@ -65,8 +71,9 @@ def closing_cutoff(leg: Leg) -> datetime:
 def closing_timing(leg: Leg, now: datetime, times: ClosingTimes) -> Timing | None:
     """Return what a closing order sent at `now` is for, or None while none is sent.
 
-    The file's `send_by` does not count here: it says when the order was meant
-    to be out, and a position that is still open needs one all the same.
+    The file's `send_by` is the plan, and the results say whether it was kept.
+    It does not count here: a position that is still open after it needs an
+    order all the same, for the auction as long as that is possible.
     """
     if now < closing_start(leg, times):
         return None

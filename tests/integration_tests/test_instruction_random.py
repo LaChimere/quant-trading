@@ -2,12 +2,16 @@
 
 Orders fill whole, in part or not at all, answers and orders get lost, the
 Gateway goes away, processes end around a send, clocks jump and a person stops
-and resumes. After every pass, what the simulated IB holds is compared with a
-count kept here, not with the program's own.
+and resumes. Orders that can trade vanish from IB's lists and come back. The
+simulated IB keeps the truth apart from what it tells the program, and after
+every pass the truth is checked: whatever can still trade there must not be able
+to turn a position around.
 """
 
 import contextlib
 import random
+import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -16,7 +20,6 @@ import pytest
 from quant_trading.instruction_broker.port import OrderEvent, Problem
 from quant_trading.instructions.files import EASTERN, read_instruction
 from quant_trading.instructions.store import Switch
-from quant_trading.instructions.timing import closing_start
 from quant_trading.run.schedule import exchange_sessions
 from tests.simulation.instruction_broker import SimulatedReply
 from tests.simulation.instruction_desk import (
@@ -32,6 +35,8 @@ from tests.simulation.instructions import symbol
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from quant_trading.instruction_broker.port import WorkingOrder
+    from quant_trading.instructions.files import Instruction
     from quant_trading.run.schedule import Session
 
 SESSIONS = exchange_sessions(
@@ -111,10 +116,10 @@ class Week:
             for ref in (f'pi-n{name}-o', *(f'pi-n{name}-c{n}' for n in range(1, 60))):
                 if self.chance(0.15):
                     rejected = OrderEvent(
-                        datetime.now(UTC), 17, 1, error=Problem(201, 'x')
+                        datetime.now(UTC), 41, 1, error=Problem(201, 'x')
                     )
                     held = OrderEvent(
-                        datetime.now(UTC), 17, 1, 'PreSubmitted', 'locate'
+                        datetime.now(UTC), 41, 1, 'PreSubmitted', 'locate'
                     )
                     market.responses[ref] = self.pick.choice(
                         [
@@ -127,15 +132,14 @@ class Week:
         market.crash = self.pick.choice(['', '', '', '', '', '', 'before', 'after'])
 
     def trade(self, session: Session) -> None:
-        """Fill what is working, as the time of day allows."""
+        """Fill what can trade, shown or not, as the time of day allows."""
         market, now = self.desk.market, self.desk.now
         self.catch_up()
         for row in list(market.working):
             order = row.order
-            auction = {
-                'OPG': session.opens,
-                'MOC': session.closes,
-            }.get(order.time_in_force if order.order_type == 'MKT' else 'MOC')
+            auction = {'OPG': session.opens, 'MOC': session.closes}.get(
+                order.time_in_force if order.order_type == 'MKT' else 'MOC'
+            )
             if auction is None:
                 if not session.opens <= now < session.closes:
                     continue
@@ -143,69 +147,136 @@ class Week:
                 continue
             ref = order.order_ref
             if row.why_held:
-                market.end(ref)
+                self.end(ref)
             elif self.chance(0.8):
                 self.fill(ref)
             elif self.chance(0.6) and order.quantity > 1 and not order.filled_quantity:
                 self.fill(ref, 1)
                 if self.chance(0.5):
-                    market.end(ref)
+                    self.end(ref)
             elif self.chance(0.5):
-                market.end(ref)
+                self.end(ref)
+
+    def end(self, ref: str) -> None:
+        """End an order. IB may not say how many shares it filled."""
+        market = self.desk.market
+        if self.chance(0.3):
+            row = market.row(ref)
+            market.working.remove(row)
+            blank = replace(row.order, filled_quantity=None)
+            market.working.append(replace(row, order=blank))
+        market.end(ref)
+
+    def hide(self) -> None:
+        """Leave orders that can still trade out of IB's lists, or show them again."""
+        market = self.desk.market
+        for ref in market.refs:
+            if ref in market.hidden:
+                if self.chance(0.4):
+                    market.hidden.discard(ref)
+            elif self.chance(0.06):
+                market.hidden.add(ref)
 
     def step(self) -> None:
         """Make a pass, which may end in the middle, and check the account."""
         market = self.desk.market
         market.port = 'refused the connection' if self.chance(0.08) else ''
+        whole = False
         with contextlib.suppress(Crash):
             self.desk.run()
-            self.check()
+            whole = True
         market.crash = ''
+        self.check(attended=whole)
 
-    def check(self) -> None:
-        """Compare the simulated account with what may be there."""
-        desk, market = self.desk, self.desk.market
+    def true_position(self, contract: int) -> int:
+        """Return the shares really held, positive on the side they were opened."""
+        held = self.desk.market.holdings.get(contract, 0)
+        held += sum(shares for number, shares in self.lag if number == contract)
+        return held * self.signs.get(contract, 1)
+
+    def check(self, *, attended: bool = True) -> None:
+        """Compare what can happen at the simulated IB with what may."""
+        market = self.desk.market
         for request in market.sent[self.sent :]:
             if request.order_ref.endswith('-o'):
-                sign = 1 if request.side == 'buy' else -1
                 contract = request.stock.contract_id
                 assert not market.holdings.get(contract), 'opened on top of a position'
-                self.signs[contract] = sign
+                self.signs[contract] = 1 if request.side == 'buy' else -1
         self.sent = len(market.sent)
         refs = [request.order_ref for request in market.sent]
         assert len(refs) == len(set(refs)), 'an order was sent twice'
-        for contract in market.holdings:
-            held = market.holdings[contract] + sum(
-                n for c, n in self.lag if c == contract
+        for contract in self.signs:
+            held = self.true_position(contract)
+            closing = [
+                row
+                for row in market.working
+                if row.order.contract_id == contract and '-c' in row.order.order_ref
+            ]
+            can_trade = sum(
+                row.order.quantity - market.truth.get(row.order.order_ref, 0)
+                for row in closing
             )
-            assert held * self.signs.get(contract, 1) >= 0, 'the other side'
-            if held:
-                self.check_attended(contract, abs(held))
-        assert desk.beat['alarm'] == [] or desk.beat['status'] == 1
+            assert held >= can_trade, 'orders at IB can turn the position around'
+            if attended and (held or closing):
+                shown = [r for r in closing if r.order.order_ref not in market.hidden]
+                self.check_attended(contract, held, shown)
 
-    def check_attended(self, contract: int, held: int) -> None:
-        """Require that a position waits for its time, is being closed, or is an alarm."""
-        market, now = self.desk.market, self.desk.now
-        name = next(stock.symbol for stock in STOCKS if stock.contract_id == contract)
-        working = sum(
+    def check_attended(
+        self, contract: int, held: int, shown: list[WorkingOrder]
+    ) -> None:
+        """Require that a position waits for its time, is being closed, or is an alarm.
+
+        Only an alarm that names one of the stock's own instructions counts.
+        """
+        protected = sum(
             row.order.quantity - (row.order.filled_quantity or 0)
-            for row in market.working
-            if row.order.contract_id == contract and '-c' in row.order.order_ref
+            for row in shown
+            if not row.why_held and row.order.status == 'Submitted'
         )
-        assert working <= held, 'closing orders could turn the position around'
-        if working == held or self.desk.beat['alarm']:
+        if held and protected == held:
             return
-        files = [
-            read_instruction(path.read_bytes())
-            for path in (self.desk.folder / 'inbox').iterdir()
+        name = next(stock.symbol for stock in STOCKS if stock.contract_id == contract)
+        own = [
+            item
+            for item in map(
+                read_instruction,
+                (p.read_bytes() for p in (self.desk.folder / 'inbox').iterdir()),
+            )
+            if item.symbol == name
         ]
-        known = set(self.desk.beat['unfinished'])
-        assert any(
-            item.symbol == name
-            and item.instruction_id in known
-            and now < closing_start(item.closing, self.desk.config.closing)
-            for item in files
-        ), f'{name}: {held} shares are unattended'
+        beat = self.desk.beat
+        named = set(re.findall(r'\bn\d+\b', ' '.join(beat['alarm'])))
+        if named & {item.instruction_id for item in own}:
+            return
+        waiting = [
+            item
+            for item in own
+            if item.instruction_id in beat['unfinished']
+            and self.desk.now < self.closing_begins(item)
+        ]
+        assert waiting, f'{name}: {held} shares are unattended'
+
+    @staticmethod
+    def closing_begins(item: Instruction) -> datetime:
+        """Return when a closing order should be out, counted here on its own."""
+        opens = next(s.opens for s in SESSIONS if s.day == item.closing.session)
+        early = item.closing.auction == 'open'
+        return opens + timedelta(minutes=-25 if early else 11)
+
+    def answer_questions(self) -> None:
+        """Look every open question up at IB, as a person would, and record it."""
+        market = self.desk.market
+        with self.desk.ledger() as ledger:
+            orders = [
+                order
+                for item in ledger.unfinished()
+                for order in ledger.orders(item.instruction_id)
+            ]
+        for order in orders:
+            ref = order.order.order_ref
+            if not order.final and ref not in market.refs:
+                filled = market.truth.get(ref, 0)
+                assert self.desk.tell('settle', ref, filled=filled)[0] == 0
 
     def times(self, session: Session) -> list[datetime]:
         """Return the moments of a day's passes: often around the auctions."""
@@ -235,9 +306,12 @@ class Week:
                 if quiet:
                     self.desk.market.responses = {}
                     self.desk.market.port = ''
+                    self.desk.market.hidden.clear()
+                    self.answer_questions()
                     self.desk.run()
                     self.check()
                     continue
+                self.hide()
                 self.answer()
                 if self.chance(0.02):
                     self.desk.now -= timedelta(minutes=self.pick.choice([1, 45]))
@@ -252,9 +326,19 @@ class Week:
                     with self.desk.ledger() as ledger:
                         ledger.set_switch(Switch.OFF, 'a test', self.desk.now)
                 self.step()
-            self.catch_up()
-            self.desk.market.next_day()
-            self.desk.market.working.clear()
+            self.end_day(session)
+
+    def end_day(self, session: Session) -> None:
+        """Let every order end with its day; one pass may still see that."""
+        self.catch_up()
+        for ref in self.desk.market.refs:
+            self.end(ref)
+        if self.chance(0.7):
+            self.desk.now = session.closes + timedelta(hours=6)
+            self.desk.run()
+            self.check()
+        self.desk.market.hidden.clear()
+        self.desk.market.next_day()
 
 
 @pytest.mark.parametrize('seed', range(12))
@@ -266,3 +350,4 @@ def test_no_position_turns_around_or_is_left_unattended(tmp_path: Path, seed: in
 
     assert week.sent
     assert not any(week.desk.market.holdings.values())
+    assert week.desk.beat['unfinished'] == []

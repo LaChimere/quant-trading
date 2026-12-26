@@ -1,5 +1,6 @@
 """Run the `instructions` command against a simulated IB with a clock and fills to order."""
 
+import argparse
 import json
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -20,7 +21,8 @@ from quant_trading.instruction_broker.port import (
     Stock,
     WorkingOrder,
 )
-from quant_trading.instructions.command import make_pass, reset_clock, set_switch
+from quant_trading.instructions import command
+from quant_trading.instructions.command import make_pass, record_fact, set_switch
 from quant_trading.instructions.config import InstructionConfig, load_config
 from quant_trading.instructions.files import EASTERN
 from quant_trading.instructions.run import Tools
@@ -54,22 +56,33 @@ class Market(SimulatedInstructions):
 
     def __init__(self) -> None:
         """Start with an empty account."""
-        super().__init__(STOCKS)
+        super().__init__(STOCKS, client_id=41)
         self.port = ''
         self.sessions = 0
         self.crash = ''
         """`before` or `after` the next order reaches IB."""
         self.numbers = 0
+        self.truth: dict[str, int] = {}
+        """The shares each order filled, whatever the program is told."""
+        self.before_guard: Callable[[], None] = lambda: None
+        """Runs after the account check of an order and before its last look."""
         self.late: list[OrderEvent] = []
         """Messages that follow the first answer to the next order."""
 
     @override
-    def place(self, request: Request, *, wait_seconds: float | None = None) -> Reply:
+    def place(
+        self,
+        request: Request,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[], None] | None = None,
+    ) -> Reply:
         """Take an order, unless the process ends around it."""
         crash, self.crash = self.crash, ''
         if crash == 'before':
             raise Crash
-        reply = super().place(request, wait_seconds=wait_seconds)
+        self.before_guard()
+        reply = super().place(request, wait_seconds=wait_seconds, guard=guard)
         self.pending += self.late
         self.late = []
         if crash == 'after':
@@ -82,7 +95,7 @@ class Market(SimulatedInstructions):
 
     @property
     def refs(self) -> list[str]:
-        """Return the references of the working orders."""
+        """Return the references of the orders that can trade, shown or not."""
         return [row.order.order_ref for row in self.working]
 
     def fill(
@@ -104,6 +117,7 @@ class Market(SimulatedInstructions):
         done = order.filled_quantity or 0
         shares = order.quantity - done if shares is None else shares
         self.numbers += 1
+        self.truth[ref] = self.truth.get(ref, 0) + shares
         if told:
             execution = BrokerExecution(
                 f'0000.{self.numbers:04}.01',
@@ -137,8 +151,9 @@ class Market(SimulatedInstructions):
         self.completed.append(replace(working.order, status=status))
 
     def lose(self, ref: str) -> None:
-        """Forget an order, so that no list shows it."""
-        self.working.remove(self.row(ref))
+        """Show an order in no list any more, although it can still trade."""
+        self.row(ref)
+        self.hidden.add(ref)
 
     def hold(self, ref: str, why: str = 'locate') -> None:
         """Keep a working order back."""
@@ -216,9 +231,11 @@ class Desk:
         alarms: list[str] = self.beat['alarm']
         return alarms
 
-    def reset_clock(self) -> tuple[int, str]:
-        """Start a new count of the clock."""
-        return reset_clock(self.config, 'a test', lambda: self.now)
+    def tell(self, name: str, value: object = None, **more: Any) -> tuple[int, str]:
+        """Record a fact as a person does, by the name of its option."""
+        given = argparse.Namespace(**{name: value or True, 'reason': 'a test', **more})
+        fact = command._fact(given, name)
+        return record_fact(self.config, fact, lambda: self.now)
 
     @property
     def beat(self) -> dict[str, Any]:

@@ -301,15 +301,32 @@ def _instruction_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument('--config', required=True, type=Path)
     for option, summary in (
         ('--dry-run', 'check the files and keep a ledger, without a connection to IB'),
-        ('--first-run', 'create the ledger for sending, which must not exist yet'),
+        ('--first-run', 'create the ledger for sending, and make a pass'),
         ('--halt', 'open nothing more and cancel openings; closing orders stay'),
         ('--flatten', 'cancel every order of the instructions and close at the market'),
-        ('--resume', 'end --halt or --flatten'),
+        ('--resume', 'end --halt or --flatten, and make a pass'),
         ('--reset-clock', 'count the clock from now on, after it once ran ahead'),
+        ('--acknowledge', 'end the alarms that only a person can end'),
     ):
         command.add_argument(option, action='store_true', help=summary)
     command.add_argument(
-        '--reason', default='', help='why; kept in the ledger with the last four'
+        '--settle',
+        metavar='<order reference>',
+        help='record that an order is over, as somebody saw at IB',
+    )
+    command.add_argument(
+        '--filled',
+        type=_shares,
+        metavar='<shares>',
+        help='with --settle: all shares the order filled',
+    )
+    command.add_argument(
+        '--finish',
+        metavar='<instruction id>',
+        help='record that nothing of an instruction is left at IB',
+    )
+    command.add_argument(
+        '--reason', default='', help='why; kept in the ledger with what a person says'
     )
 
 
@@ -1038,7 +1055,8 @@ def main(
     0 for sent, for nothing to do and for a run that only settled; 1 for
     stopped by a check, a failure, a rejection, an order still resting or the
     kill switch; 2 for wrong usage or configuration. The paper instructions also
-    end with 3, when another process has the account. The last line shown says
+    end with 3, when another process has the account, and with 4, when an alarm
+    could not be kept. The last line shown says
     how the run ended; after `kill` and `cancel` a warning about the paths
     may follow it.
     """

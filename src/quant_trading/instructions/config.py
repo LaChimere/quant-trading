@@ -14,8 +14,10 @@ from typing import Any, cast
 lazy from collections.abc import Mapping
 lazy from pathlib import Path
 
+from quant_trading.instructions.files import CLOSING_LEAD, OPENING_LEAD
 from quant_trading.instructions.limits import Limits
-from quant_trading.run.config import ConfigError
+from quant_trading.run.config import ConfigError, unignored_inside_a_working_copy
+from quant_trading.run.lock import lock_path
 
 PAPER_PORT = 4002
 """The paper Gateway's port. No other is accepted, whatever listens there."""
@@ -26,6 +28,11 @@ _HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9.:-]{0,252}[A-Za-z0-9])?')
 
 _MAX_SECONDS = 60
 _MAX_MINUTES = 180
+_SHORTEST_SESSION = timedelta(hours=3, minutes=30)
+"""An early close at 13:00."""
+_LEAST_WINDOW = timedelta(minutes=30)
+"""Every kind of closing order must have at least about this long to go out."""
+_LEAST_START = timedelta(minutes=5)
 _ROOT = {'mode': str, 'account': dict, 'gateway': dict, 'paths': dict, 'limits': dict}
 _GATEWAY = {
     'host': str,
@@ -194,7 +201,7 @@ def _closing(value: object) -> ClosingTimes:
     given = cast('dict[str, Any]', value)
     names = {f'{field.name}_minutes': field.name for field in fields(ClosingTimes)}
     table = _table('closing', given, dict.fromkeys(given.keys() & names.keys(), int))
-    return ClosingTimes(
+    times = ClosingTimes(
         **{
             names[key]: timedelta(
                 minutes=_whole(f'closing.{key}', minutes, maximum=_MAX_MINUTES)
@@ -202,6 +209,33 @@ def _closing(value: object) -> ClosingTimes:
             for key, minutes in table.items()
         }
     )
+    _check_windows(times)
+    return times
+
+
+def _check_windows(times: ClosingTimes) -> None:
+    """Refuse closing times that together leave no time to send an order.
+
+    They are checked against an early close, the shortest day there is.
+    """
+    windows = {
+        'open_auction_from_minutes leaves no time before the last moment for the '
+        'opening auction': times.open_auction_from - OPENING_LEAD >= _LEAST_START,
+        'close_auction_from_minutes leaves too little time on an early close': (
+            _SHORTEST_SESSION - CLOSING_LEAD - times.close_auction_from >= _LEAST_WINDOW
+        ),
+        'day_order_from_minutes and day_order_until_minutes leave too little time on '
+        'an early close': (
+            _SHORTEST_SESSION - times.day_order_from - times.day_order_until
+            >= _LEAST_WINDOW
+        ),
+        'day_order_until_minutes leaves no market order after the last moment for the '
+        'closing auction': times.day_order_until + _LEAST_START <= CLOSING_LEAD,
+    }
+    for problem, holds in windows.items():
+        if not holds:
+            message = f'closing: {problem}'
+            raise ConfigError(message)
 
 
 def _path(key: str, text: str, base: Path) -> Path:
@@ -257,6 +291,12 @@ def _same_file(one: Path, other: Path) -> bool:
 def check_paths(config_file: Path, config: InstructionConfig) -> None:
     """Refuse every path in a git working copy, and one file for two purposes.
 
+    The heartbeat and the results are replaced whole, so a path that leads to
+    another file would destroy it. Nothing has been written when this is called.
+    The lock folder alone may be in a working copy, because the rule's is and both
+    must use the same one. Git has to ignore it there: a lock file holds only a
+    process id, but its name is the account id.
+
     The repository is public. What git ignores can change with one line, so
     the ignore rules are not asked.
     """
@@ -264,7 +304,6 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
         'the configuration file': [config_file],
         'paths.instructions': [config.instructions],
         'paths.ledger': [config.ledger, config.dry_run_ledger],
-        'paths.locks': [config.locks],
         'paths.results': [config.results],
         'paths.heartbeat': [config.heartbeat],
         'paths.borrow_list': [config.borrow_list],
@@ -277,10 +316,24 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
                 'when git ignores it'
             )
             raise ConfigError(message)
+    if unignored_inside_a_working_copy(lock_path(config.locks, config.account)):
+        message = (
+            'paths.locks is inside a git working copy that does not ignore it; a '
+            'lock file is named after the account'
+        )
+        raise ConfigError(message)
     files = {
         'the configuration file': config_file,
         'paths.ledger': config.ledger,
         'the ledger of dry runs': config.dry_run_ledger,
+        **{
+            f'the journal of {name}': path.with_name(f'{path.name}-journal')
+            for name, path in (
+                ('paths.ledger', config.ledger),
+                ('the ledger of dry runs', config.dry_run_ledger),
+            )
+        },
+        "the account's lock file": lock_path(config.locks, config.account),
         'paths.results': config.results,
         'paths.heartbeat': config.heartbeat,
         'paths.borrow_list': config.borrow_list,
@@ -289,4 +342,12 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
     for (one, path), (other, second) in combinations(files.items(), 2):
         if _same_file(path, second):
             message = f'{other} is the same file as {one}'
+            raise ConfigError(message)
+    inbox = config.instructions.resolve()
+    for name, path in files.items():
+        if path.resolve().is_relative_to(inbox):
+            message = (
+                f'{name} is inside paths.instructions, which is for instruction '
+                'files alone'
+            )
             raise ConfigError(message)

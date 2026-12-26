@@ -6,15 +6,17 @@ last pass ran and what needs a person.
 """
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
-lazy from datetime import date, datetime
+lazy from collections.abc import Callable
+lazy from datetime import date
 lazy from pathlib import Path
 
 from quant_trading.instructions.files import EASTERN, Auction, Instruction, Leg
 from quant_trading.instructions.lists import BORROW_MULTIPLE
 from quant_trading.instructions.store import (
+    Event,
     InstructionLedger,
     Kind,
     OrderRecord,
@@ -49,16 +51,47 @@ def _slippage(price: Decimal, reference: Decimal, side: Side) -> str:
 
 
 def _held_seconds(order: OrderRecord) -> float | None:
-    """Return how long IB kept the order back before anything else was learned."""
+    """Return how long IB kept the order back, until it was seen otherwise."""
     start = order.first(Step.HELD)
     after = (
         step.at
         for step in order.steps
         if start is not None
         and step.at >= start
-        and step.kind in {Step.ACCEPTED, Step.REJECTED, Step.ENDED}
+        and step.kind in {Step.LISTED, Step.REJECTED, Step.ENDED, Step.SETTLED}
     )
     return _seconds(start, next(after, None))
+
+
+def _outcome(order: OrderRecord) -> str:
+    """Say in one word what became of an order, as far as that is proven."""
+    if order.filled >= order.order.shares:
+        return 'filled'
+    if not order.final:
+        return 'unresolved'
+    if order.state is Step.NOT_SENT:
+        return 'not sent'
+    if order.state is Step.REJECTED:
+        return 'rejected'
+    return 'partly filled' if order.filled else 'ended'
+
+
+def _reached(order: OrderRecord) -> bool | None:
+    """Tell whether the order reached IB, or None when that is not proven."""
+    if order.first(Step.LISTED, Step.HELD) or order.fills or order.filled:
+        return True
+    if order.state is Step.NOT_SENT or order.first(Step.TRIED) is None:
+        # Without a try the process ended before the order could leave.
+        return False
+    return None if not order.final else order.state is Step.ENDED
+
+
+def _in_time(order: OrderRecord, until: datetime) -> bool | None:
+    """Tell whether the order reached IB in time, or None when that is not proven."""
+    tried, reached = order.first(Step.TRIED), _reached(order)
+    if reached is False or (tried is not None and tried >= until):
+        return False
+    return reached
 
 
 def _order(
@@ -89,14 +122,15 @@ def _order(
         'side': order.order.side.value,
         'shares': order.order.shares,
         'timing': order.order.timing.value,
-        'sent_at': _time(order.at),
-        'answered_at': _time(
-            order.first(Step.ACCEPTED, Step.HELD, Step.REJECTED, Step.ENDED)
-        ),
+        'written_at': _time(order.at),
+        'tried_at': _time(order.first(Step.TRIED)),
+        'answered_at': _time(order.first(Step.ANSWERED, Step.REJECTED)),
+        'listed_at': _time(order.first(Step.LISTED, Step.HELD)),
+        'outcome': _outcome(order),
         'held': order.first(Step.HELD) is not None,
         'held_seconds': _held_seconds(order),
         'filled': order.filled,
-        'ended_at': _time(order.ended),
+        'over_at': _time(order.over_since),
         'steps': [
             {
                 'at': _time(s.at),
@@ -141,7 +175,7 @@ def _borrow_fee(
 
 
 def _live(
-    instruction: Instruction, checked: dict[str, Any], *, on_time: bool
+    instruction: Instruction, checked: dict[str, Any], *, on_time: bool | None
 ) -> bool | None:
     """Judge whether a live account could have opened it, or None when not known."""
     if instruction.opening.side is not Side.SELL:
@@ -149,9 +183,83 @@ def _live(
     shares = _part(checked, 'list').get('shares')
     restricted = _part(checked, 'restricted').get('listed')
     enough = shares is not None and shares >= BORROW_MULTIPLE * instruction.shares
-    if not on_time or not enough:
+    if on_time is False or not enough or restricted:
         return False
-    return None if restricted is None else not restricted
+    return None if on_time is None or restricted is None else True
+
+
+def _waited(ledger: InstructionLedger, first: datetime, last: datetime) -> float:
+    """Return the seconds between two moments in which IB could not be asked."""
+    spans = [
+        (max(start, first), min(end or last, last))
+        for key in ('gateway/closed', 'gateway/failed')
+        for start, end in ledger.issue_times(key)
+    ]
+    return sum(max((end - start).total_seconds(), 0.0) for start, end in spans)
+
+
+def _missing(
+    ledger: InstructionLedger, orders: list[OrderRecord], prices: set[str]
+) -> list[str]:
+    """Name what the record of the fills still lacks."""
+    lacks: list[str] = []
+    if any(order.filled > sum(f.quantity for f in order.fills) for order in orders):
+        lacks.append('executions')
+    if any(cost is None for order in orders for cost in ledger.commissions(order)):
+        lacks.append('commissions')
+    days = {
+        fill.at.astimezone(EASTERN).date().isoformat()
+        for order in orders
+        for fill in order.fills
+    }
+    if days - prices:
+        lacks.append('prices')
+    return lacks
+
+
+def _timing(
+    ledger: InstructionLedger,
+    instruction: Instruction,
+    orders: list[OrderRecord],
+    claim: Event | None,
+) -> dict[str, Any]:
+    """Say when each thing was meant to happen, when it did, and what was in time.
+
+    None means that it is not proven either way.
+    """
+    opening = next((o for o in orders if o.order.role is Role.OPEN), None)
+    closings = [o for o in orders if o.order.role is Role.CLOSE]
+    auction = closing_cutoff(instruction.closing)
+    wanted = 'open' if instruction.closing.auction is Auction.OPEN else 'close'
+    meant = [o for o in closings if o.order.timing.value == wanted]
+    triggered = json.loads(claim.note)['triggered_at'] if claim and claim.note else None
+    until = None if opening is None else (opening.first(Step.TRIED) or opening.at)
+    late = any(e.kind is Kind.LATE for e in ledger.events(instruction.instruction_id))
+
+    def closed_by(moment: datetime) -> bool | None:
+        if not closings:
+            return None
+        found = [_in_time(order, moment) for order in meant]
+        return True if True in found else (None if None in found else False)
+
+    return {
+        'planned_at': _time(instruction.not_before),
+        'triggered_at': (
+            _time(datetime.fromisoformat(triggered)) if triggered else None
+        ),
+        'claimed_at': _time(claim.at) if claim else None,
+        'waited_seconds': _seconds(instruction.not_before, until),
+        'gateway_waited_seconds': (
+            None if until is None else _waited(ledger, instruction.not_before, until)
+        ),
+        'open_in_time': (
+            # Without an order it was skipped or expired.
+            opening is not None and _in_time(opening, instruction.opening.send_by)
+        ),
+        'close_as_planned': closed_by(instruction.closing.send_by),
+        'close_in_auction_time': closed_by(auction),
+        'late': late,
+    }
 
 
 def _leg(leg: Leg) -> dict[str, str]:
@@ -175,17 +283,9 @@ def _result(ledger: InstructionLedger, instruction: Instruction) -> dict[str, An
         if event.kind is Kind.PRICES:
             note = json.loads(event.note)
             prices[note['day']] = note
-    opened = [order for order in orders if order.order.role is Role.OPEN]
-    closing = [order for order in orders if order.order.role is Role.CLOSE]
-    sent = opened[0] if opened else None
-    in_time = sent is not None and sent.at < instruction.opening.send_by
-    wanted = 'open' if instruction.closing.auction is Auction.OPEN else 'close'
-    closed_in_time = bool(closing) and all(
-        order.order.timing.value == wanted
-        and order.at < closing_cutoff(instruction.closing)
-        for order in closing
-    )
-    finish = kinds.get(Kind.FINISHED)
+    timing = _timing(ledger, instruction, orders, kinds.get(Kind.CLAIMED))
+    unfinished = {item.instruction_id for item in ledger.unfinished()}
+    finish = None if key in unfinished else kinds.get(Kind.FINISHED)
     return {
         'schema': SCHEMA,
         'id': key,
@@ -206,22 +306,17 @@ def _result(ledger: InstructionLedger, instruction: Instruction) -> dict[str, An
         'borrow_fee_estimate': _borrow_fee(instruction, orders, checked),
         'orders': [_order(ledger, order, prices) for order in orders],
         'prices': prices,
-        'timing': {
-            'not_before': _time(instruction.not_before),
-            'waited_seconds': _seconds(
-                instruction.not_before, sent.at if sent else None
-            ),
-            'open_in_time': in_time,
-            'close_in_time': closed_in_time if closing else None,
-            'late': Kind.LATE in kinds,
-        },
-        'live_possible': _live(instruction, checked, on_time=in_time),
+        'missing': _missing(ledger, orders, set(prices)),
+        'timing': timing,
+        'live_possible': _live(instruction, checked, on_time=timing['open_in_time']),
     }
 
 
-def write_results(path: Path, ledger: InstructionLedger) -> None:
+def write_results(
+    path: Path, ledger: InstructionLedger, clean: Callable[[str], str]
+) -> None:
     """Write every decided instruction, in one step, when anything changed."""
-    lines = [json.dumps(_result(ledger, item)) for item in ledger.decided()]
+    lines = [clean(json.dumps(_result(ledger, item))) for item in ledger.decided()]
     text = '\n'.join(lines)
     try:
         same = path.read_text(encoding='utf-8') == f'{text}\n'
@@ -232,34 +327,54 @@ def write_results(path: Path, ledger: InstructionLedger) -> None:
         replace_file(path, text)
 
 
+def alarms_of(report: PassReport, ledger: InstructionLedger | None) -> list[str]:
+    """Return what needs a person: all that is still wrong, and what just happened."""
+    still = [] if ledger is None else [i.text for i in ledger.issues().values()]
+    return [*still, *(text for text in report.events if text not in still)]
+
+
 def write_heartbeat(
     path: Path,
     report: PassReport,
     ledger: InstructionLedger | None,
+    clean: Callable[[str], str],
     *,
     started: datetime,
     ended: datetime,
-    status: int,
-) -> None:
-    """Say that a pass ran and what it found. `alarm` is empty when nobody is needed."""
+) -> int:
+    """Say that a pass ran and what it found; return its status.
+
+    `alarm` is empty when nobody is needed.
+    """
+    alarms = alarms_of(report, ledger)
     beat: dict[str, Any] = {
         'schema': SCHEMA,
         'at': _time(ended),
         'started_at': _time(started),
-        'status': status,
-        'alarm': report.alarms,
+        'status': int(bool(alarms)),
+        'alarm': alarms,
         'gateway': report.gateway,
         'clock': report.clock,
         'sent': report.sent,
-        'cancelled': report.cancelled,
+        'cancels_requested': report.cancelled,
     }
     if ledger is not None:
         beat['switch'] = ledger.switch().value
         beat['waiting'] = len(ledger.undecided())
         beat['unfinished'] = [item.instruction_id for item in ledger.unfinished()]
+        beat['issues'] = [
+            {
+                'key': key,
+                'since': _time(issue.since),
+                'text': issue.text,
+                'for_person': issue.for_person,
+            }
+            for key, issue in ledger.issues().items()
+        ]
         beat['recent_alarms'] = [
             {'at': _time(at), 'text': text}
             for at, text in ledger.alarms(ended - _RECENT)
         ]
     path.parent.mkdir(parents=True, exist_ok=True)
-    replace_file(path, json.dumps(beat, indent=1))
+    replace_file(path, clean(json.dumps(beat, indent=1)))
+    return int(bool(alarms))

@@ -138,7 +138,6 @@ PLACES = {
     'lists/restricted': 'paths.restricted_list',
     'inbox': 'paths.instructions',
     'state': 'paths.ledger',
-    'locks': 'paths.locks',
 }
 
 
@@ -255,9 +254,78 @@ def test_the_closing_times_have_defaults_and_can_be_changed(tmp_path: Path):
         ('close_auction_from_minutes = "20"', 'must be a whole number'),
         ('close_auction_from_minutes = 0', 'must be from 1 to 180'),
         ('day_order_until_minutes = 181', 'must be from 1 to 180'),
+        ('open_auction_from_minutes = 8', 'before the last moment for the opening'),
+        ('close_auction_from_minutes = 161', 'too little time on an early close'),
+        ('day_order_until_minutes = 16', 'after the last moment for the closing'),
+        ('day_order_from_minutes = 179', 'too little time on an early close'),
     ],
 )
 def test_a_wrong_closing_time_is_refused(tmp_path: Path, line: str, says: str):
     """An unknown name would otherwise leave the default in place unseen."""
     with pytest.raises(ConfigError, match=says):
         load_config(write(tmp_path, f'{CONFIG}\n[closing]\n{line}\n'))
+
+
+@pytest.mark.parametrize(
+    'line',
+    [
+        'open_auction_from_minutes = 9',
+        'close_auction_from_minutes = 160',
+        'day_order_until_minutes = 15',
+        'day_order_from_minutes = 178',
+    ],
+)
+def test_the_widest_closing_times_leave_a_window(tmp_path: Path, line: str):
+    """They hold on an early close, which is the shortest day."""
+    load_config(write(tmp_path, f'{CONFIG}\n[closing]\n{line}\n'))
+
+
+def test_the_lock_folder_may_be_in_a_working_copy_that_ignores_it(tmp_path: Path):
+    """It is the rule's, and both need the same. A lock file is named after the account."""
+    inside, outside = tmp_path / 'copy', tmp_path / 'private'
+    init(inside)
+    outside.mkdir()
+    path = write(outside, CONFIG.replace('"locks"', f'"{inside.as_posix()}/locks"'))
+
+    check_paths(path, load_config(path))
+
+    (inside / '.gitignore').write_text('other', encoding='utf-8')
+    with pytest.raises(ConfigError, match=r'paths\.locks .* does not ignore it'):
+        check_paths(path, load_config(path))
+
+
+@pytest.mark.parametrize(
+    ('old', 'new'),
+    [
+        ('out/heartbeat.json', 'inbox/a1.json'),
+        ('out/results.jsonl', 'inbox/deep/results.jsonl'),
+        ('lists/borrow.json', 'inbox/borrow.json'),
+        ('state/instructions.sqlite', 'inbox/instructions.sqlite'),
+        ('"locks"', '"inbox"'),
+        ('out/heartbeat.json', 'state/instructions.sqlite-journal'),
+        ('out/results.jsonl', f'locks/{ACCOUNT}.lock'),
+        ('out/heartbeat.json', 'instructions.toml'),
+        ('out/heartbeat.json', 'lists/borrow.json'),
+    ],
+)
+def test_a_file_written_whole_never_replaces_another(
+    tmp_path: Path, old: str, new: str
+):
+    """The check comes before anything is written, so the files are as they were."""
+    path = write(tmp_path, CONFIG.replace(old, new))
+    (tmp_path / 'inbox').mkdir()
+    instruction = tmp_path / 'inbox' / 'a1.json'
+    instruction.write_bytes(b'an instruction')
+    before = path.read_bytes()
+
+    with pytest.raises(
+        ConfigError, match=r'inside paths\.instructions|the same file as'
+    ):
+        check_paths(path, load_config(path))
+
+    assert instruction.read_bytes() == b'an instruction'
+    assert path.read_bytes() == before
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        'inbox',
+        'instructions.toml',
+    ]

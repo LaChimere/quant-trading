@@ -22,10 +22,12 @@ from quant_trading.instructions.store import (
     Commission,
     InstructionLedger,
     InstructionLedgerError,
+    Issue,
     Kind,
     MissingLedgerError,
     NewOrder,
     Offer,
+    OrderRecord,
     Purpose,
     Role,
     Step,
@@ -178,6 +180,7 @@ TABLES = (
     'ledger',
     'clock',
     'switch',
+    'issue',
     'alarm',
     'instruction',
     'event',
@@ -206,8 +209,10 @@ def rows(path: Path) -> dict[str, list[object]]:
         *(f'DELETE FROM {name}' for name in TABLES),  # noqa: S608 - names above
         "UPDATE switch SET state = 'off'",
         "UPDATE alarm SET text = ''",
+        'UPDATE issue SET open = 0',
+        "INSERT {how} INTO issue VALUES (1, '', 'k', '', 0, 0)",
         'UPDATE sent SET shares = 1',
-        "UPDATE step SET kind = 'missing'",
+        "UPDATE step SET kind = 'tried'",
         'UPDATE fill SET shares = 1',
         "UPDATE commission SET amount = '0'",
         'UPDATE clock SET era = 2',
@@ -247,10 +252,11 @@ def test_the_file_refuses_to_change_remove_or_replace_a_row(
         ledger.refuse('b.json', b'', 'why', START)
         order = replace(OPENING, order_ref='pi-b1-o')
         ledger.decide_opening(second, LIMITS, START, offered=True, order=order)
-        ledger.add_step('pi-b1-o', Step.ACCEPTED, START)
+        ledger.add_step('pi-b1-o', Step.LISTED, START)
         ledger.add_fill(fill('x.01', 'pi-b1-o'), Commission(Decimal(1), 'USD'))
         ledger.set_switch(Switch.HALT, 'why', START)
         ledger.record_alarm('look', START, quiet=SECOND)
+        ledger.raise_issue('k', 'look', START)
         ledger.finish('b1', 'done', START)
         ledger.decide_opening(first, LIMITS, SEND_BY, offered=True)
     before = rows(path)
@@ -466,24 +472,82 @@ def test_a_switch_stops_a_decision_that_is_under_way(path: Path):
         assert event is not None
 
 
+def step(
+    ledger: InstructionLedger, kind: Step, shares: int | None = None
+) -> OrderRecord:
+    """Record something of the good file's opening order and return the order."""
+    ledger.add_step('pi-a1-o', kind, START, shares=shares)
+    return ledger.orders('a1')[0]
+
+
 def test_fills_count_once_and_the_larger_number_stands(path: Path):
     """IB's own count of an order can be ahead of its executions."""
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
         ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
-        for _ in range(2):
-            ledger.add_fill(fill('x.01', shares=4), None)
+        news = [ledger.add_fill(fill('x.01', shares=4), None) for _ in range(2)]
+        assert news == [True, False]
         ledger.add_fill(fill('x.02', shares=4, price='49'), None)
-        ledger.add_step('pi-a1-o', Step.COUNTED, START, shares=3)
-        assert ledger.orders('a1')[0].filled == 4
-        ledger.add_step('pi-a1-o', Step.COUNTED, START, shares=6)
-        (order,) = ledger.orders('a1')
+        assert step(ledger, Step.COUNTED, 3).filled == 4
+        order = step(ledger, Step.COUNTED, 6)
         assert (order.filled, order.remaining) == (6, 4)
         assert ledger.commissions(order) == [None]
 
         with pytest.raises(InstructionLedgerError, match='reported twice'):
             ledger.add_fill(fill('x.01', shares=5), None)
-        ledger.add_step('pi-a1-o', Step.ENDED, START)
-        assert ledger.orders('a1')[0].remaining == 0
+
+
+def test_only_proof_ends_an_order_and_only_a_count_settles_it(path: Path):
+    """An order that is seen again can trade again, whoever said it was over."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        for kind in (Step.TRIED, Step.ANSWERED, Step.LISTED, Step.HELD, Step.ODD):
+            order = step(ledger, kind)
+            assert (order.over, order.final, order.remaining) == (False, False, 10)
+        order = step(ledger, Step.MISSING)
+        assert (order.over, order.remaining) == (False, 10)
+        step(ledger, Step.CANCEL)
+        order = step(ledger, Step.ENDED)
+        assert (order.over, order.final, order.remaining) == (True, False, 0)
+        order = step(ledger, Step.ENDED, 4)
+        assert (order.over, order.final, order.filled) == (True, True, 4)
+        order = step(ledger, Step.LISTED)
+        assert (order.over, order.final, order.remaining) == (False, False, 6)
+
+        ledger.settle('pi-a1-o', 5, 'seen at IB', START)
+        assert ledger.orders('a1')[0].final
+        with pytest.raises(InstructionLedgerError, match='no such order'):
+            ledger.settle('pi-b1-o', 5, 'seen at IB', START)
+
+
+def test_an_instruction_can_end_open_again_and_end(path: Path):
+    """It ends once each time."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        ledger.finish('a1', 'done', START)
+        assert ledger.unfinished() == []
+        with pytest.raises(sqlite3.IntegrityError):
+            ledger.finish('a1', 'done', START)
+        ledger.add_event('a1', Kind.REOPENED, 'why', START)
+        assert len(ledger.unfinished()) == 1
+        ledger.finish('a1', 'done', START)
+        assert ledger.unfinished() == []
+
+
+def test_an_issue_stays_until_it_is_cleared(path: Path):
+    """It keeps the time since when it is wrong, also when its text changes."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.raise_issue('a1/x', 'ten', START)
+        ledger.raise_issue('a1/x', 'ten', START + SECOND)
+        ledger.raise_issue('a1/x', 'nine', START + 2 * SECOND)
+        assert ledger.issues() == {'a1/x': Issue(START, 'nine', for_person=False)}
+        ledger.clear_issue('a1/x', START + 3 * SECOND)
+        ledger.clear_issue('a1/x', START + 4 * SECOND)
+        ledger.raise_issue('a1/x', 'ten', START + 5 * SECOND)
+
+        assert ledger.issue_times('a1/x') == [
+            (START, START + 3 * SECOND),
+            (START + 5 * SECOND, None),
+        ]
 
 
 def test_a_new_count_of_the_clock_keeps_the_former_one(path: Path):

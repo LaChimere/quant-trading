@@ -1,10 +1,11 @@
 """Take instruction files from their folder into the ledger (design section 4.11)."""
 
+import hashlib
+import re
 lazy from collections.abc import Callable
 lazy from datetime import datetime
 lazy from pathlib import Path
 
-from quant_trading.common.checks import show
 from quant_trading.instructions.files import (
     MAX_BYTES,
     SUFFIX,
@@ -54,8 +55,27 @@ def describe(instruction: Instruction) -> str:
     )
 
 
+_PLAIN = re.compile(r'[a-z0-9-]{1,40}\.json')
+
+
+def alias(kind: str, text: str) -> str:
+    """Name something from outside without repeating it: it can hold anything."""
+    return f'{kind} #{hashlib.sha256(text.encode(errors="replace")).hexdigest()[:8]}'
+
+
+def clean(text: str, account: str) -> str:
+    """Take the account id out of a text, whatever brought it there."""
+    return re.sub(re.escape(account), '[account]', text, flags=re.IGNORECASE)
+
+
+def names_account(text: str, account: str) -> bool:
+    """Tell whether a text holds the account id, in capitals or not."""
+    return account.casefold() in text.casefold()
+
+
 def take_files(
     folder: Path,
+    account: str,
     ledger: InstructionLedger,
     now: Callable[[], datetime],
     say: Callable[[str], None],
@@ -74,8 +94,14 @@ def take_files(
         try:
             raw = _read(path)
             instruction = _instruction(path.name, raw)
+            if names_account(instruction.instruction_id, account):
+                message = 'its id names the account'
+                raise InstructionError(message)  # noqa: TRY301 - refused like any other
         except InstructionError as error:
-            name = show(path.name)
+            plain = _PLAIN.fullmatch(path.name) and not names_account(
+                path.name, account
+            )
+            name = path.name if plain else alias('file', path.name)
             ledger.refuse(name, raw, str(error), now())
             problems.append(f'refused: {name}: {error}')
             say(problems[-1])

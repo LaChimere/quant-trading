@@ -40,19 +40,20 @@ def test_a_row_is_found_and_a_missing_stock_is_told(tmp_path: Path):
 
 
 def test_the_restricted_list_names_a_stock_or_not(tmp_path: Path):
-    """When it was triggered is kept as it was written."""
-    path = write(tmp_path, rows=[{'symbol': 'FAKECO', 'triggered_at': '10:00'}])
+    """When it was triggered is a moment, and nothing else is taken for one."""
+    path = write(tmp_path, rows=[{'symbol': 'FAKECO', 'triggered_at': NOW.isoformat()}])
 
-    found, other = (read_restriction(path, name) for name in ('FAKECO', 'FAKEXA'))
+    found, other = (read_restriction(path, name, NOW) for name in ('FAKECO', 'FAKEXA'))
 
-    assert (found.listed, found.triggered_at) == (True, '10:00')
-    assert (other.listed, other.triggered_at) == (False, '')
+    assert (found.listed, found.triggered_at) == (True, NOW)
+    assert (other.listed, other.triggered_at) == (False, None)
 
 
 @pytest.mark.parametrize(
     'changes',
     [
         {'schema': 2},
+        {'schema': True},
         {'rows': {}},
         {'generated': '2026-03-03T09:00:00'},
         {'generated': None},
@@ -77,7 +78,7 @@ def test_a_file_that_is_no_list_is_refused(tmp_path: Path, content: bytes):
     path.write_bytes(content)
 
     with pytest.raises(ListError):
-        read_restriction(path, 'FAKECO')
+        read_restriction(path, 'FAKECO', NOW)
 
 
 @pytest.mark.parametrize(
@@ -85,8 +86,8 @@ def test_a_file_that_is_no_list_is_refused(tmp_path: Path, content: bytes):
     [
         (timedelta(minutes=30), 30, ''),
         (timedelta(minutes=30, seconds=1), 30, 'too old'),
-        (timedelta(minutes=-30), 30, ''),
-        (timedelta(minutes=-31), 30, 'from the future'),
+        (timedelta(minutes=-2), 30, ''),
+        (timedelta(minutes=-2, seconds=-1), 30, 'from the future'),
         (timedelta(0), 29, 'too few'),
         (timedelta(0), None, 'not on the borrow list'),
     ],
@@ -99,3 +100,37 @@ def test_shares_must_be_there_three_times_and_lately(
 
     assert says in refusal
     assert bool(says) == bool(refusal)
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        '{"schema": 1, "schema": 1, "generated": "T", "rows": []}',
+        '{"schema": 1, "generated": "T", "rows": [{"symbol": "FAKECO", "a": 0, "a": 3}]}',
+    ],
+)
+def test_a_key_given_twice_is_refused(tmp_path: Path, content: str):
+    """Python would keep the last one and say nothing."""
+    path = tmp_path / 'list.json'
+    path.write_text(content.replace('"T"', f'"{NOW.isoformat()}"'), encoding='utf-8')
+
+    with pytest.raises(ListError, match='a key twice'):
+        read_borrow(path, 'FAKECO')
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        {'generated': '2000-01-01T00:00:00+00:00'},
+        {'generated': (NOW + timedelta(minutes=3)).isoformat()},
+        {'generated': (NOW - timedelta(hours=24, seconds=1)).isoformat()},
+        {'rows': [{'symbol': 'FAKECO', 'triggered_at': 'DU0000000'}]},
+        {'rows': [{'symbol': 'FAKECO', 'triggered_at': '2026-03-03T09:00:00'}]},
+    ],
+)
+def test_a_restricted_list_that_says_nothing_about_now_is_refused(
+    tmp_path: Path, changes: dict[str, Any]
+):
+    """The result then leaves open whether the stock was restricted."""
+    with pytest.raises(ListError):
+        read_restriction(write(tmp_path, **changes), 'FAKECO', NOW)

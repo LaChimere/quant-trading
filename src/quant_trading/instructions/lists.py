@@ -22,6 +22,10 @@ BORROW_MULTIPLE = 3
 """The list has to show this many times the shares of the order."""
 BORROW_AGE = timedelta(minutes=30)
 """An older borrow list says nothing about now."""
+RESTRICTED_AGE = timedelta(hours=24)
+"""An older restricted list leaves it unknown whether a stock is on it."""
+AHEAD = timedelta(minutes=2)
+"""Two clocks may differ by this much. A list from later than that is wrong."""
 _RATE = re.compile(r'[0-9]{1,6}(\.[0-9]{1,6})?')
 
 
@@ -46,7 +50,7 @@ class Restriction:
 
     generated: datetime
     listed: bool
-    triggered_at: str
+    triggered_at: datetime | None
 
 
 def _refuse(message: str) -> NoReturn:
@@ -64,12 +68,26 @@ def _moment(value: object) -> datetime:
     _refuse('its time is not a time with a UTC offset')
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object, refusing a key given twice: Python would keep the last."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        _refuse('it gives a key twice')
+    return fields
+
+
 def _read(path: Path, symbol: str) -> tuple[datetime, dict[str, Any] | None]:
     """Return when a list was generated and its row for a stock."""
     try:
         with path.open('rb') as file:
             raw = file.read(MAX_BYTES + 1)
-        values = json.loads(raw) if len(raw) <= MAX_BYTES else None
+        values = (
+            json.loads(raw, object_pairs_hook=_unique)
+            if len(raw) <= MAX_BYTES
+            else None
+        )
+    except ListError:
+        raise
     except (OSError, ValueError, RecursionError) as error:
         message = f'it cannot be read ({type(error).__name__})'
         raise ListError(message) from error
@@ -77,7 +95,9 @@ def _read(path: Path, symbol: str) -> tuple[datetime, dict[str, Any] | None]:
         _refuse('it is not a list of this kind')
     table = cast('dict[str, Any]', values)
     rows = table.get('rows')
-    if table.get('schema') != SCHEMA or not isinstance(rows, list):
+    schema = table.get('schema')
+    # True equals 1 in Python.
+    if type(schema) is not int or schema != SCHEMA or not isinstance(rows, list):
         _refuse('it is not a list of this kind')
     found = [
         cast('dict[str, Any]', row)
@@ -107,7 +127,7 @@ def borrow_refusal(borrow: Borrow, shares: int, now: datetime) -> str:
     age = now - borrow.generated
     if age > BORROW_AGE:
         return 'the borrow list is too old'
-    if age < -BORROW_AGE:
+    if age < -AHEAD:
         return 'the borrow list is from the future'
     if borrow.shares is None:
         return 'the stock is not on the borrow list'
@@ -116,12 +136,17 @@ def borrow_refusal(borrow: Borrow, shares: int, now: datetime) -> str:
     return ''
 
 
-def read_restriction(path: Path, symbol: str) -> Restriction:
-    """Return whether the restricted list names a stock, or raise `ListError`."""
+def read_restriction(path: Path, symbol: str, now: datetime) -> Restriction:
+    """Return whether the restricted list names a stock, or raise `ListError`.
+
+    A list that is too old, or from the future, does not say.
+    """
     generated, row = _read(path, symbol)
-    triggered = '' if row is None else row.get('triggered_at', '')
+    if not -AHEAD <= now - generated <= RESTRICTED_AGE:
+        _refuse('it is too old, or from the future')
+    triggered = None if row is None else row.get('triggered_at')
     return Restriction(
         generated,
         listed=row is not None,
-        triggered_at=triggered if isinstance(triggered, str) else '',
+        triggered_at=None if triggered is None else _moment(triggered),
     )

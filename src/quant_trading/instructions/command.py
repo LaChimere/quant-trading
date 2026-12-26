@@ -4,13 +4,14 @@ Without another option it makes one pass: it takes in the files, sends what is
 due and looks after what is open. A timer calls it every minute. A dry run does
 everything up to the point where an order would be sent, on a ledger of its own
 and without a connection. The other options are for a person: they stop or
-resume the openings, close everything, or start a new count of the clock.
+resume the openings, close everything, start a new count of the clock, or record
+what somebody found out at IB about an order or an instruction.
 """
 
 import sqlite3
 import time
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 lazy import argparse
 lazy from collections.abc import Callable
 
@@ -20,14 +21,17 @@ from quant_trading.instructions.config import (
     load_config,
 )
 from quant_trading.instructions.files import InstructionError, auction_time
-from quant_trading.instructions.intake import describe, take_files
-from quant_trading.instructions.results import write_heartbeat, write_results
+from quant_trading.instructions.intake import clean, describe, take_files
+from quant_trading.instructions.results import (
+    write_heartbeat,
+    write_results,
+)
 from quant_trading.instructions.run import (
     Executor,
     OpenBroker,
     PassReport,
     Tools,
-    record_alarms,
+    finish_by_person,
 )
 from quant_trading.instructions.store import (
     InstructionLedger,
@@ -44,20 +48,29 @@ INSTRUCTIONS = 'instructions'
 SWITCHES = {'halt': Switch.HALT, 'flatten': Switch.FLATTEN, 'resume': Switch.OFF}
 """The options that change what the command does until further notice."""
 RESET_CLOCK = 'reset_clock'
+SETTLE = 'settle'
+FINISH = 'finish'
+ACKNOWLEDGE = 'acknowledge'
+FACTS = (RESET_CLOCK, SETTLE, FINISH, ACKNOWLEDGE)
+"""The options that record what a person found out, and make no pass."""
 _STOPPED = 1
 _USAGE = 2
 BUSY = 3
 """Another process holds the account's run lock; nothing was done."""
+UNRECORDED = 4
+"""An alarm could not be kept, or no heartbeat was written. The last line says why."""
+_RESULTS = 'results/unwritten'
 _LOCK_WAIT_SECONDS = 300.0
 """A person's command waits for the pass that is under way."""
 
 type Say = Callable[[str], None]
 type Clock = Callable[[], datetime]
+type Fact = Callable[[InstructionLedger, datetime], str]
 
 
 def _asked(arguments: argparse.Namespace) -> list[str]:
     """Return the options for a person that were given."""
-    return [name for name in (*SWITCHES, RESET_CLOCK) if getattr(arguments, name)]
+    return [name for name in (*SWITCHES, *FACTS) if getattr(arguments, name)]
 
 
 def _usage(arguments: argparse.Namespace) -> str:
@@ -66,7 +79,9 @@ def _usage(arguments: argparse.Namespace) -> str:
     if len(asked) + arguments.dry_run + arguments.first_run > 1:
         return 'give one option at a time'
     if bool(asked) != bool(arguments.reason.strip()):
-        return '--reason goes with --halt, --flatten, --resume and --reset-clock'
+        return '--reason goes with every option but --dry-run and --first-run'
+    if (arguments.filled is None) != (arguments.settle is None):
+        return '--filled goes with --settle: the shares the order filled in all'
     return ''
 
 
@@ -89,9 +104,41 @@ def command(
     asked = _asked(arguments)
     if not asked:
         return make_pass(config, tools, first_run=arguments.first_run)
-    if asked[0] == RESET_CLOCK:
-        return reset_clock(config, arguments.reason, _now)
-    return set_switch(config, SWITCHES[asked[0]], arguments.reason, tools)
+    if asked[0] in SWITCHES:
+        return set_switch(config, SWITCHES[asked[0]], arguments.reason, tools)
+    return record_fact(config, _fact(arguments, asked[0]), _now)
+
+
+def _fact(arguments: argparse.Namespace, name: str) -> Fact:
+    """Return what the ledger is to be told; it answers with a line."""
+    reason: str = arguments.reason
+
+    def reset(ledger: InstructionLedger, now: datetime) -> str:
+        former = ledger.reset_clock(now, reason)
+        return f'the clock counts from now on; {eastern(former)} was given up'
+
+    def settle(ledger: InstructionLedger, now: datetime) -> str:
+        ledger.settle(arguments.settle, arguments.filled, reason, now)
+        return f'recorded: {arguments.settle} is over with {arguments.filled} shares'
+
+    def finish(ledger: InstructionLedger, now: datetime) -> str:
+        finish_by_person(ledger, arguments.finish, reason, now)
+        return f'recorded: {arguments.finish} is finished'
+
+    def acknowledge(ledger: InstructionLedger, now: datetime) -> str:
+        found = [key for key, issue in ledger.issues().items() if issue.for_person]
+        for key in found:
+            ledger.clear_issue(key, now)
+        ledger.record_alarm(f'acknowledged: {reason}', now, quiet=timedelta(0))
+        return f'recorded: {len(found)} alarms are acknowledged'
+
+    facts = {
+        RESET_CLOCK: reset,
+        SETTLE: settle,
+        FINISH: finish,
+        ACKNOWLEDGE: acknowledge,
+    }
+    return facts[name]
 
 
 def _now() -> datetime:
@@ -128,10 +175,11 @@ def make_pass(
 ) -> tuple[int, str]:
     """Make one pass under the account's run lock and write the heartbeat.
 
-    The status is 0 when nobody is needed, 1 with an alarm, and `BUSY` when
-    another process holds the lock. That process writes the heartbeat then.
+    The status is 0 when nobody is needed, 1 while anything is wrong, `BUSY`
+    when another process holds the lock and writes the heartbeat, and
+    `UNRECORDED` when what went wrong could not be kept.
     """
-    started, report = tools.clock(), PassReport()
+    started = tools.clock()
     try:
         config.locks.mkdir(parents=True, exist_ok=True)
         lock = RunLock.acquire(
@@ -140,23 +188,46 @@ def make_pass(
     except RunLockHeldError:
         return BUSY, "another process holds the account's run lock; nothing was done"
     except OSError as error:
-        return _STOPPED, f'stopped: {_failure(error)}'
+        return UNRECORDED, f'stopped: {_failure(error)}'
     with lock:
-        ledger = None
         try:
             ledger = _open_ledger(config, first_run=first_run)
+        except (InstructionLedgerError, OSError, sqlite3.Error) as error:
+            report = PassReport(events=[f'the pass stopped: {_failure(error)}'])
+            return _end(config, tools, report, None, started, [])
+        with closing(ledger):
             executor = Executor(config, ledger, tools)
-            report = executor.report
-            executor.run()
-            write_results(config.results, ledger)
-            record_alarms(ledger, report, tools.clock())
-        except Exception as error:  # noqa: BLE001 - whatever it is, a person has to know
-            report.alarms.append(f'the pass stopped: {_failure(error)}')
+            try:
+                executor.run()
+                executor.checked.add('pass')
+            except Exception as error:  # noqa: BLE001 - whatever it is, a person has to know
+                text = f'the pass stopped: {_failure(error)}'
+                executor.is_wrong('pass/stopped', text)
+            lost = _keep(executor)
+            return _end(config, tools, executor.report, ledger, started, lost)
+
+
+def _keep(executor: Executor) -> list[str]:
+    """Keep the alarms before anything else can fail, then write the results.
+
+    Return what could not be kept.
+    """
+    config, ledger = executor.config, executor.ledger
+    for text, _ in executor.wrong.values():
+        executor.tools.say(f'alarm: {text}')
+    try:
+        executor.keep_issues()
+        now = executor.tools.clock()
         try:
-            return _end(config, tools, report, ledger, started)
-        finally:
-            if ledger is not None:
-                ledger.close()
+            write_results(config.results, ledger, executor.clean)
+            ledger.clear_issue(_RESULTS, now)
+        except (OSError, ValueError) as error:
+            text = f'the results cannot be written: {_failure(error)}'
+            ledger.raise_issue(_RESULTS, text, now)
+            ledger.record_alarm(text, now, quiet=timedelta(hours=1))
+    except (ValueError, sqlite3.Error) as error:
+        return [f'the alarms cannot be kept: {_failure(error)}']
+    return []
 
 
 def _end(
@@ -165,26 +236,29 @@ def _end(
     report: PassReport,
     ledger: InstructionLedger | None,
     started: datetime,
+    lost: list[str],
 ) -> tuple[int, str]:
     """Write the heartbeat and return the status and the last line."""
-    status = int(bool(report.alarms))
+    report.events += lost
     try:
-        write_heartbeat(
+        status = write_heartbeat(
             config.heartbeat,
             report,
             ledger,
+            lambda text: clean(text, config.account),
             started=started,
             ended=tools.clock(),
-            status=status,
         )
-    except (OSError, sqlite3.Error) as error:
-        return _STOPPED, f'stopped: no heartbeat was written: {_failure(error)}'
+    except (OSError, ValueError, sqlite3.Error) as error:
+        return UNRECORDED, f'stopped: no heartbeat was written: {_failure(error)}'
+    if lost:
+        return UNRECORDED, f'stopped: {lost[0]}'
     if ledger is None:
-        return status, report.alarms[-1]
+        return status, report.events[-1]
     return status, (
         f'pass: sent: {report.sent}; cancels requested: {report.cancelled}; waiting: '
         f'{len(ledger.undecided())}; unfinished: {len(ledger.unfinished())}; '
-        f'gateway: {report.gateway}; alarms: {len(report.alarms)}'
+        f'gateway: {report.gateway}; wrong: {len(ledger.issues())}'
     )
 
 
@@ -205,10 +279,8 @@ def set_switch(
     return make_pass(config, tools, wait_seconds=_LOCK_WAIT_SECONDS)
 
 
-def reset_clock(
-    config: InstructionConfig, reason: str, clock: Clock
-) -> tuple[int, str]:
-    """Let the ledger count the clock from now on again."""
+def record_fact(config: InstructionConfig, fact: Fact, clock: Clock) -> tuple[int, str]:
+    """Record what a person found out. This makes no pass and sends nothing."""
     try:
         with (
             RunLock.acquire(
@@ -217,12 +289,12 @@ def reset_clock(
             ),
             closing(_open_ledger(config)) as ledger,
         ):
-            former = ledger.reset_clock(clock(), reason)
+            line = fact(ledger, clock())
     except RunLockHeldError:
         return BUSY, "another process holds the account's run lock; nothing was done"
     except (InstructionLedgerError, OSError, sqlite3.Error) as error:
         return _STOPPED, f'stopped: nothing was changed: {_failure(error)}'
-    return 0, f'the clock counts from now on; {eastern(former)} was given up'
+    return 0, clean(line, config.account)
 
 
 def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str]:
@@ -232,6 +304,10 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
     this every minute sees it for as long as the file is there. It is also 1
     when the clock is behind a moment the ledger has seen; the pass ends there.
     """
+
+    def tidy(text: str) -> None:
+        say(clean(text, config.account))
+
     if not config.instructions.is_dir():
         return _STOPPED, 'stopped: paths.instructions is not a folder'
     try:
@@ -245,7 +321,7 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
                 )
             ) as ledger,
         ):
-            return _Pass(config, ledger, clock, say).run()
+            return _Pass(config, ledger, clock, tidy).run()
     except RunLockHeldError:
         return _STOPPED, "stopped: another process holds the account's run lock"
     except (InstructionLedgerError, InstructionError) as error:
@@ -276,7 +352,11 @@ class _Pass:
     def run(self) -> tuple[int, str]:
         self._now()
         offered, problems = take_files(
-            self._config.instructions, self._ledger, self._now, self._say
+            self._config.instructions,
+            self._config.account,
+            self._ledger,
+            self._now,
+            self._say,
         )
         self._finish()
         self._decide(offered)
