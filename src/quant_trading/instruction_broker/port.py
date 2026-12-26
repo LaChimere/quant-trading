@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass, field
 from datetime import timedelta
-from enum import StrEnum
+from enum import StrEnum, unique
 from typing import Literal, Protocol
 lazy from datetime import date, datetime
 lazy from decimal import Decimal
@@ -91,8 +91,9 @@ class Problem:
     advanced: str = ''
 
 
+@unique
 class SessionFault(StrEnum):
-    """What ended a paper session. Fixed phrases, safe to print."""
+    """What made a paper session invalid. Fixed phrases, safe to print."""
 
     NO_ACCOUNT = 'the Gateway reports no account'
     NOT_PAPER = 'the session has an account that is not a paper account'
@@ -111,7 +112,7 @@ class SessionFault(StrEnum):
 
 
 class SessionError(BrokerError):
-    """A session check failed. The fault is known when the session itself ended."""
+    """A session check failed. The fault is there when the program saw a cause."""
 
     def __init__(self, message: str, fault: SessionFault | None = None) -> None:
         super().__init__(message)
@@ -254,8 +255,8 @@ class Reply:
     order_id: int
     events: tuple[OrderEvent, ...]
     transport_error: str = ''
-    session_fault: SessionFault | None = None
     cancelling: bool = False
+    session_fault: SessionFault | None = field(default=None, kw_only=True)
     outcome: Outcome = field(init=False, default=Outcome.UNKNOWN)
 
     def __post_init__(self) -> None:

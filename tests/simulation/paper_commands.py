@@ -68,7 +68,7 @@ class Desk:
         patch.setattr(ib, 'IB', self.gateway)
         self.accounts = [ACCOUNT]
         self.unanswered = False
-        self.kind = 'INDIVIDUAL'
+        self.kind: str | None = 'INDIVIDUAL'
         self.details = [ContractDetails(contract=CONTRACT, stockType='COMMON')]
         self.positions: dict[int, int] = {}
         self.working: list[Order] = []
@@ -147,7 +147,8 @@ class Desk:
             self.inject(wrapper)
         for tag in ('NetLiquidation', 'TotalCashValue'):
             wrapper.accountSummary(number, ACCOUNT, tag, '0', 'USD')
-        wrapper.accountSummary(number, ACCOUNT, 'AccountType', self.kind, '')
+        if self.kind is not None:
+            wrapper.accountSummary(number, ACCOUNT, 'AccountType', self.kind, '')
         for currency in self.totals:
             for tag in ('CashBalance', 'NetLiquidationByCurrency', 'AccountOrGroup'):
                 wrapper.accountSummary(number, 'All', f'$LEDGER-{tag}', '7', currency)

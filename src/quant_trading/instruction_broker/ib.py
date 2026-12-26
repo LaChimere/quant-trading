@@ -164,6 +164,10 @@ class PaperBroker:
             raise BrokerError(message)
         if not kind or not kind.strip() or 'LIVE' in kind.upper():
             message = 'IB reports a missing or live account type'
+            if kind is None:
+                # No row came, so no callback could note that the type is missing.
+                fault = self._messages.fault or SessionFault.TYPE_MISSING
+                raise SessionError(message, fault)
             raise BrokerError(message)
         self.check_session()
         return kind
@@ -515,8 +519,8 @@ class PaperBroker:
             order.orderId,
             messages.since(start, order.orderId),
             failure,
-            fault,
             cancelling=cancelling,
+            session_fault=fault,
         )
 
     def place(
