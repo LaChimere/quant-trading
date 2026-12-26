@@ -26,9 +26,9 @@ def leg(name: str, **changes: Any) -> dict[str, Any]:
 
 def test_a_complete_file_is_read_exactly():
     """Amounts are exact decimals and times keep their moment."""
-    instruction = read_instruction(raw(symbol='AAAA B'))
+    instruction = read_instruction(raw(symbol='FAKECO B'))
 
-    assert (instruction.instruction_id, instruction.symbol) == ('a1', 'AAAA B')
+    assert (instruction.instruction_id, instruction.symbol) == ('a1', 'FAKECO B')
     assert (instruction.primary_exchange, instruction.shares) == ('NYSE', 10)
     assert instruction.value == Decimal(500)
     assert instruction.max_notional == Decimal(900)
@@ -85,7 +85,7 @@ def test_every_key_of_an_order_is_required_and_no_other_is_taken(name: str):
         {'id': 'a' * 33},
         {'id': 'qt-a1'},
         {'id': 7},
-        {'symbol': 'aaaa'},
+        {'symbol': 'fakeco'},
         {'symbol': ''},
         {'primary_exchange': 'SMART'},
         {'primary_exchange': ['NYSE']},
@@ -235,6 +235,63 @@ def test_the_opening_order_is_held_to_its_last_moment_too():
 
     with pytest.raises(InstructionError, match=r'open.send_by .* 09:26 Eastern'):
         check_calendar(late)
+
+
+@pytest.mark.parametrize(
+    ('send_by', 'says'),
+    [
+        ('09:29:59', 'must be after the opening auction'),
+        ('09:30:00', 'must be after the opening auction'),
+        ('09:30:01', ''),
+    ],
+)
+def test_a_closing_order_can_be_sent_only_after_the_opening_auction(
+    send_by: str, says: str
+):
+    """Its shares are those the opening order filled, so before that there are none."""
+    day = {'session': '2026-03-03', 'send_by': f'2026-03-03T{send_by}-05:00'}
+    instruction = read_instruction(raw(**leg('close', **day)))
+
+    if says:
+        with pytest.raises(InstructionError, match=says):
+            check_calendar(instruction)
+    else:
+        check_calendar(instruction)
+
+
+def test_a_closing_order_of_a_later_day_may_be_sent_before_the_open():
+    """Opened at one close, closed at the next open."""
+    opening = {
+        'auction': 'close',
+        'not_before': '2026-03-03T09:45:00-05:00',
+        'send_by': '2026-03-03T15:30:00-05:00',
+    }
+    ending = {
+        'auction': 'open',
+        'session': '2026-03-04',
+        'send_by': '2026-03-04T09:20:00-05:00',
+    }
+
+    check_calendar(
+        read_instruction(raw(**leg('open', **opening), **leg('close', **ending)))
+    )
+
+
+@pytest.mark.parametrize(
+    ('name', 'field', 'time'),
+    [
+        ('close', 'send_by', '9999-12-31T23:59:59-12:00'),
+        ('close', 'send_by', '9999-12-31T23:00:00-05:00'),
+        ('open', 'send_by', '0001-01-01T00:00:00+00:00'),
+        ('open', 'not_before', '0001-01-01T00:00:00+14:00'),
+    ],
+)
+def test_a_time_at_the_end_of_the_years_is_refused_by_its_name(
+    name: str, field: str, time: str
+):
+    """Python cannot move such a time into another zone."""
+    with pytest.raises(InstructionError, match=rf'{name}\.{field} is not a time'):
+        read_instruction(raw(**leg(name, **{field: time})))
 
 
 def test_an_auction_takes_place_at_that_days_open_or_close():

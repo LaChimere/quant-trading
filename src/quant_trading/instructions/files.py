@@ -9,7 +9,7 @@ the form below is refused; nothing is corrected or filled in.
 import json
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, NoReturn, cast
@@ -155,10 +155,14 @@ def _day(name: str, value: object) -> date:
 
 
 def _moment(name: str, value: object) -> datetime:
+    """Return a time in UTC that New York's clock can show as well.
+
+    At either end of the years Python knows, a change of zone overflows.
+    """
     text = _text(name, value, _MOMENT)
     try:
-        return datetime.fromisoformat(text)
-    except ValueError:
+        return datetime.fromisoformat(text).astimezone(EASTERN).astimezone(UTC)
+    except ValueError, OverflowError:
         _refuse(f'{name} is not a time: {show(text)}')
 
 
@@ -275,7 +279,11 @@ def auction_time(leg: Leg) -> datetime:
 
 
 def check_calendar(instruction: Instruction) -> None:
-    """Refuse days without a session and orders that could be sent too late."""
+    """Refuse days without a session and orders whose time to be sent cannot work.
+
+    The closing order is sent from the opening one's fills, so its time has to
+    end after the opening auction.
+    """
     sessions = _sessions(instruction.reference_day, instruction.closing.session)
     if instruction.reference_day not in sessions:
         _refuse('reference_day is not a session of the exchange')
@@ -290,3 +298,6 @@ def check_calendar(instruction: Instruction) -> None:
                 f'{name}.send_by is after the last moment for its auction, '
                 f'{cutoff.astimezone(EASTERN):%H:%M} Eastern'
             )
+    opening = instruction.opening
+    if instruction.closing.send_by <= _auction_time(opening, sessions[opening.session]):
+        _refuse('close.send_by must be after the opening auction')
