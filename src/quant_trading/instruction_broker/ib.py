@@ -80,7 +80,7 @@ def paper_broker(
         raise BrokerError(message)
     ib = IB() if gateway is None else gateway
     messages = Messages(connection.client_id, connection.account)
-    reads = IbBroker(connection, gateway=ib, inspect_summary=messages.check)
+    reads = IbBroker(connection, gateway=ib, inspect_summary=messages.check_summary)
     with messages.observe(ib):
         reads.connect()
         try:

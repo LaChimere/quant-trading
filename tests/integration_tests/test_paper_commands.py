@@ -92,6 +92,15 @@ def test_status(desk: Desk):
     assert result['clock_seconds'] == 0
 
 
+def test_ledger_totals_do_not_change_status(desk: Desk):
+    """IB's totals by currency leave every value of the report as it is."""
+    desk.filled()
+    assert desk.totals
+    with_totals = desk.run('status', STOCK)
+    desk.totals = []
+    assert desk.run('status', STOCK) == with_totals
+
+
 def test_reduce(desk: Desk):
     """Permit a residual reduction even above both dollar limits."""
     desk.positions = {901: 200}
