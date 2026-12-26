@@ -29,6 +29,7 @@ src/quant_trading/
 ├── broker/      # what the program reads from IB, through ib_async
 ├── common/      # checks and bounds shared by the other packages
 ├── data/        # snapshots of the price series
+├── instruction_broker/  # reads and direct orders for paper instructions
 ├── strategy/    # signals and target positions
 ├── orders/      # order formula and pre-trade checks, states, recovery, fill merge
 ├── ledger/      # the SQLite ledger and its comparison with IB's records
@@ -698,8 +699,8 @@ Restart the scheduler only after verifying `status` again on the restored file.
 
 These are commands run against the **paper** account (design section 9.1). The owner
 logs IB Gateway in; the owner or the agent then runs them, and the steps below are
-written for whoever does. pytest and CI never run them, and none of the four below
-sends an order. Before running them:
+written for whoever does. pytest and CI never run them against the Gateway.
+Before running the read-only commands:
 
 1. In IB Gateway's API settings, turn on **Read-Only API**. That setting, not these
    commands, is what refuses an order.
@@ -731,6 +732,18 @@ uv run --locked python -m tests.paper_tests.reads all
 
 `reads all` runs every read the program itself will use (design section 4.8) and names
 the ones that failed in `failed_reads`.
+
+To check US common stocks, supply each symbol and primary exchange as a pair.
+Replace the fictional listings below with the ones to check.
+
+```bash
+uv run --locked python -m tests.paper_tests.instructions XQZX:NYSE YQXZ:NASDAQ
+```
+
+The probe requires port 4002. It checks the paper account and records borrow
+availability, daily trades and fee history. Keep the JSON file in the ignored
+`paper_results/` directory private. Raw error messages can contain account
+information. Check the Gateway's volume units before using the figures.
 
 ```bash
 uv run --locked python -m tests.paper_tests.node start
@@ -764,8 +777,9 @@ from 09:00 to 16:00 Eastern: during the session IB cancels such an order at once
 work under their own client id, `QT_IB_SUBMIT_CLIENT_ID` or else `QT_IB_CLIENT_ID`
 plus one, which nothing else may use, and touch no order of the other commands.
 
-Each prints a few facts as JSON and writes them to `paper_results/`, which git ignores.
-The facts hold no account id, order or amount. A command that cannot go on prints one
+Except for the instruction probe, each command prints a few facts as JSON and
+writes them to `paper_results/`, which git ignores. These facts hold no account
+id, order or amount. A command that cannot go on prints one
 line starting with `stopped:` and nothing else. If the owner ran it: tell the agent what
 was printed in words, including a `stopped:` line; do not share the files, tracebacks
 or screenshots.
