@@ -285,19 +285,23 @@ A closed port sends no message. Look at `status`, or have something else watch t
 
 ### Paper instructions
 
-On the paper account the program can take trade instructions from files (design section
-4.11). So far there is only a dry run. It checks the files, applies the times and the limits
-and keeps a ledger, without a connection to IB:
+![One command per paper order](docs/images/paper-instructions.svg)
+
+Use [the six operator commands](#send-one-paper-order) for the paper Gateway.
+To check a folder of instructions offline, run the separate dry run. It
+applies the times and limits and keeps a simulation ledger.
 
 ```sh
 uv run --locked python -m quant_trading instructions --config <file> --dry-run
 ```
 
-It has a configuration file of its own. Every value is required, `mode` and `port` take no
-other value, and relative paths start at the file's folder. The amounts here are invented:
+Both interfaces read the same TOML file. Only `base_contracts` is optional
+and defaults to an empty list. Use the exact mode and port shown. Relative
+paths start at the file's folder. All example values are invented.
 
 ```toml
 mode = "paper"
+base_contracts = []  # contract ids excluded from existing exposure
 
 [account]
 id = "DU0000000"
@@ -353,19 +357,126 @@ must be on their session's day, at 09:26 Eastern or earlier for the opening auct
 at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
 `send_by` must also be after the opening auction.
 
-Each line says what happened to one instruction: `recorded`, `would send`, `skipped`,
+Each dry-run line says what happened to one instruction: `recorded`, `would send`, `skipped`,
 `expired`, `finished`, `refused` or `changed`. The command says each once, except `refused`
 and `changed`, which it repeats with status 1 for as long as the file is there. The last line
 gives the number of orders this pass would send, of instructions still waiting, of positions
 that have not ended, and of files refused or changed.
 
-To withdraw an opening order, remove its file before the pass that would send the order
-reads the folder. Later in that pass it is too late.
+Removing a file affects future dry runs only. Use `cancel` for a working order.
 
 Keep the configuration file, the instructions, the ledger and the locks outside every git
-working copy. The command refuses a path inside one, also when git ignores it. It also stops
+working copy. Both interfaces refuse paths inside one, even when ignored. The dry run stops
 when its clock is behind a moment the ledger has seen, and when the ledger file is empty:
 restore that from a backup, since a new one would not know what was already decided.
+
+#### Send one paper order
+
+Use one permanent `paths.locks` folder and one configuration for the account.
+Reserve client 71 on `127.0.0.1:4002`. Keep other trading programs off the
+same stock. The owner logs in to the paper Gateway. Each command checks
+the single managed account and its type on one connection, then exits.
+
+```text
+uv run --locked python -m quant_trading.instructions --config FILE status [SYMBOL:EXCHANGE ...]
+uv run --locked python -m quant_trading.instructions --config FILE open PATH
+uv run --locked python -m quant_trading.instructions --config FILE close PATH
+uv run --locked python -m quant_trading.instructions --config FILE reduce SYMBOL:EXCHANGE buy|sell SHARES day|close "REASON" [ID]
+uv run --locked python -m quant_trading.instructions --config FILE cancel REF
+uv run --locked python -m quant_trading.instructions --config FILE record PATH
+```
+
+Use the full path to the unchanged `<id>.json` in `paths.instructions`, or
+a path relative to the current directory. Use uppercase listings such as
+`FAKECO:NYSE`. Use `AMEX`, `ARCA`, `NASDAQ` or `NYSE` for the primary exchange.
+An order needs a unique USD common stock. Subsequent checks use its contract id.
+All times below are Eastern. Clock checks allow three seconds of skew.
+
+| Command | Operator action |
+| --- | --- |
+| `status` | Check positions, all clients' working orders, today's completed orders, executions and commissions. Add listings for quotes, halt status and borrow data. |
+| `open` | Check borrow availability and short-sale restrictions separately. Submit once from `not_before` up to but excluding `send_by`. The contract must be flat and free of orders. |
+| `close` | Use the original file on the closing day before `send_by`. First cancel any outstanding opening quantity and confirm cancellation. An exact signed position and consistent cumulative fills are required. A partial fill needs a terminal report. |
+| `reduce` | Inspect `status` first. Give a positive whole quantity up to the position, the opposite side, a nonblank reason and optionally an instruction id for the log. Use `day` during regular hours until 30 seconds before the close, or `close` from the open until 20 minutes before the close. Both cutoffs are exclusive, including early closes. |
+| `cancel` | Use the exact `ref` from a submission. Only one matching working order with a recorded permanent id can be cancelled. Check again on a fresh connection. |
+| `record` | **Run on each fill day before midnight.** IB's execution query covers today only. Repeat for late commissions. A later-day close requires the opening day's saved quantity. A recorded conflict blocks `close`. |
+
+Opening and closing auctions use `MKT/OPG` and `MOC/DAY`, respectively.
+An intraday reduction uses `MKT/DAY`. All placements require a clear book
+on the contract. A change received after a list ends invalidates the read.
+The account can still change between the final check and broker processing.
+Malformed messages discarded by the library and concurrent trading are
+outside these checks. No scheduler, monitor, heartbeat, alert or automatic
+recovery follows the command. The operator handles any remaining position.
+
+Only `open` applies the limits. The proposed shares at the reference price
+must fit both `max_notional` and `limits.per_order`. Count one new order,
+each existing non-base position and each non-base pending opening order.
+Value positions at absolute shares times IB's average USD stock cost.
+Reserve the full original quantity of each pending opening at its recorded
+reference price, even after a partial fill. Unidentified orders or unknown
+costs outside the base list block entry. Equality with `positions` or
+`total` passes.
+
+#### Read the result and journal
+
+Each operator command prints one JSON object. Inspect `result` even on exit 0.
+
+| Exit | Result |
+| --- | --- |
+| 0 | `status` or `record` completed, or IB replied with `accepted`, `held`, `rejected`, `requested` (cancel pending) or `cancelled` (broker confirmed). |
+| 1 | `not_sent` with `reason`, or partial `status` or `record`. Check `incomplete`, `missing_fees`, `conflict` and `confirmed`. |
+| 2 | `usage` with `reason`. Supply arguments once in the order shown. |
+| 3 | `unknown`. A call may have reached IB. |
+
+On `unknown`, an interrupted command or a missing reply, **do not resubmit**.
+Compare the journal with a fresh `status` and the broker's order and execution
+views. Match permanent id, reference, client and order ids, contract, side,
+quantity and position. A missing row cannot confirm cancellation. Record
+fills today. Resolve outstanding orders before considering a reduction.
+
+- `status` gives `clock_seconds` (Gateway minus local), `positions` keyed by
+  contract id, `orders`, `completed`, `executions`, `stocks` and `incomplete`.
+  A failed list is null. An empty list means the read returned no rows.
+  Each working row adds `held`, `why_held` and `remaining` to a nested `order`.
+  Missing fields are null. Each stock shows uniqueness, common-stock status,
+  contract id, primary exchange, tick 236 (`shortable`, `shortable_shares`),
+  bid, ask, last, close, `halted` and error codes when available.
+- The commands exclusively lock and append to `paths.locks/paper-orders.jsonl`.
+  Preserve it and back it up. A missing file starts a new history. Restore
+  a lost or damaged journal before use. Never switch folders to retry a leg.
+  Each line is JSON. The first line binds the account by digest.
+- `prepare` stores the action, Eastern time, reference, client and order ids.
+  A placement includes the contract id, side, shares, timing, instruction
+  digest, reference price, reason and related id. A cancel includes the
+  permanent id. The command syncs this line before calling IB. It consumes
+  `pi-<id>-open` or `pi-<id>-close` permanently. Reductions use a fresh
+  `reduce-<random>` reference and always require a new operator decision.
+- `reply` is also the normal write result. It includes `ref`, `client_id`,
+  `order_id`, `perm_id` (zero if unknown), `action`, `result` and `events`
+  with status, hold reason, permanent id, cumulative fills, rejection flag
+  and error code. The wait lasts up to two seconds.
+- `record` returns `legs` and `missing_fees`. Each saved leg has `ref`,
+  `day`, `perm_id`, `terminal`, `confirmed` (null if uncertain), `conflict`,
+  new `fills` and `fees` keyed by execution id. Decimal values use strings.
+  Account-like text is redacted. Keep instruction ids free of account numbers.
+
+#### Check the paper Gateway after login
+
+The following acceptance checks require the paper Gateway. Auction
+acceptance, simulated locates, tick availability and timing of terminal
+reports remain unverified for these commands.
+
+- [ ] Start with `status`. Check the clock, positions, working orders and
+      test listings. Resolve missing data before trading.
+- [ ] Try separate one-share opening and closing auction orders in their
+      windows on different flat contracts. Check acceptance, holds and
+      rejection codes. Stop if the required order type is unavailable.
+- [ ] Request cancellation of the working test orders. Verify terminal
+      reports, fills and positions with `status`. Run `record` that day.
+- [ ] Try one complete paper short sale and cover. Check the opening fill
+      and signed position before `close`. Record each fill day and verify
+      the final flat position, fees and absence of working orders.
 
 ### Paper performance
 

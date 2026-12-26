@@ -548,7 +548,7 @@ def no_kill_ports(config: KillConfig) -> KillPorts:
 
 
 def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
-    """Sending does not exist yet, so the command without `--dry-run` is refused."""
+    """The dry-run entry point requires an explicit --dry-run."""
     write(trial.folder, **future())
     out = io.StringIO()
 
@@ -559,7 +559,7 @@ def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
     umask = os.umask(0o077)
     try:
         assert run() == 2
-        assert 'not built yet' in out.getvalue()
+        assert 'use --dry-run here' in out.getvalue()
         assert not (trial.folder / 'state').exists()
         assert run('--dry-run') == 0
     finally:

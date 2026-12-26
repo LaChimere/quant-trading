@@ -12,6 +12,7 @@ from typing import Any, cast
 lazy from collections.abc import Mapping
 lazy from pathlib import Path
 
+from quant_trading.common.checks import require_contract_id
 from quant_trading.instructions.limits import Limits
 from quant_trading.run.config import ConfigError
 
@@ -39,6 +40,7 @@ class InstructionConfig:
     locks: Path
     """The folder of the account's run lock, the one the rule's configuration names."""
     limits: Limits
+    base_contracts: frozenset[int] = frozenset()
 
     @property
     def dry_run_ledger(self) -> Path:
@@ -110,12 +112,27 @@ def _path(key: str, text: str, base: Path) -> Path:
     return (base / text).resolve()
 
 
+def _base_contracts(value: object) -> frozenset[int]:
+    if not isinstance(value, list):
+        raise TypeError
+    items = cast('list[object]', value)
+    contracts = frozenset(require_contract_id('base_contracts', item) for item in items)
+    if len(contracts) != len(items):
+        raise ValueError
+    return contracts
+
+
 def load_config(path: Path) -> InstructionConfig:
     """Read and check the file; relative paths in it start at its own folder."""
     try:
         values = tomllib.loads(path.read_bytes().decode('utf-8'))
     except (OSError, ValueError) as error:
         message = f'the configuration file cannot be read: {type(error).__name__}'
+        raise ConfigError(message) from error
+    try:
+        contracts = _base_contracts(values.pop('base_contracts', []))
+    except (TypeError, ValueError) as error:
+        message = 'base_contracts must list distinct positive contract ids'
         raise ConfigError(message) from error
     root = _table('configuration', values, _ROOT)
     account: str = _table('account', root['account'], {'id': str})['id']
@@ -129,6 +146,7 @@ def load_config(path: Path) -> InstructionConfig:
         ledger=_path('ledger', paths['ledger'], base),
         locks=_path('locks', paths['locks'], base),
         limits=_limits(root['limits']),
+        base_contracts=contracts,
     )
 
 

@@ -106,6 +106,11 @@ class Availability:
     shortable: float | None
     shortable_shares: float | None
     errors: tuple[Problem, ...] = ()
+    bid: float | None = None
+    ask: float | None = None
+    last: float | None = None
+    close: float | None = None
+    halted: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +227,7 @@ class WorkingOrder:
     order: BrokerOrder
     why_held: str | None
     """None means no status message. An empty string means IB reported no hold."""
+    remaining: Decimal | None = None
 
 
 class ProbeReader(Protocol):

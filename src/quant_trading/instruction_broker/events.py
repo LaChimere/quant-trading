@@ -4,12 +4,22 @@ In ib_async 3.1 a warning can replace the status with ValidationError and a
 cancel can set Cancelled locally. Neither is an orderStatus message from IB.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
-lazy from collections.abc import Generator
+from typing import Any
+lazy from collections.abc import Callable, Generator
 lazy from decimal import Decimal
 
-lazy from ib_async import IB, Contract, Order, OrderState, OrderStatus, Trade
+lazy from ib_async import (
+    IB,
+    Contract,
+    Execution,
+    Fill,
+    Order,
+    OrderState,
+    OrderStatus,
+    Trade,
+)
 
 from quant_trading.instruction_broker.port import OrderEvent, Problem
 
@@ -17,12 +27,119 @@ from quant_trading.instruction_broker.port import OrderEvent, Problem
 class Messages:
     """Observe one dedicated connection. Each order id belongs to one client."""
 
-    def __init__(self, client_id: int) -> None:
+    def __init__(self, client_id: int, account: str) -> None:
         self.client_id = client_id
+        self.account = account
+        self.invalid = False
+        self.changed = False
+        self.finished: set[str] = set()
+        self.references: set[str] = set()
+        self.completed: list[Trade] = []
+        self.fills: list[Fill] = []
         self.events: list[OrderEvent] = []
         self.own_ids: set[int] = set()
         self.updates: list[Trade | OrderStatus] = []
         self.system_errors: list[Problem] = []
+
+    def check(self, account: str, tag: str = '', value: str = '') -> None:
+        """Check every account row before any subscription filters."""
+        if account != self.account or (
+            tag == 'AccountType' and (not value.strip() or 'LIVE' in value.upper())
+        ):
+            self.invalid = True
+
+    def lost(self) -> None:
+        """Remember the loss even after a reconnect."""
+        self.invalid = True
+
+    def _update(self, section: str) -> None:
+        # End callbacks can share a network packet with the next live update.
+        if section in self.finished:
+            self.changed = True
+
+    def _watch(self, ib: IB, stack: ExitStack) -> None:
+        wrapper = ib.wrapper
+
+        def watch(name: str, inspect: Callable[..., None]) -> None:
+            original = getattr(wrapper, name)
+
+            def observed(*args: Any) -> None:
+                inspect(*args)
+                original(*args)
+
+            setattr(wrapper, name, observed)
+            stack.callback(setattr, wrapper, name, original)
+
+        def managed(names: str) -> None:
+            if list(filter(None, names.split(','))) != [self.account]:
+                self.invalid = True
+
+        def position(account: str, *_: object) -> None:
+            self.check(account)
+            self._update('positions')
+
+        def completed(contract: Contract, order: Order, state: OrderState) -> None:
+            self.check(order.account)
+            self.references.add(order.orderRef)
+            self._update('completed')
+            raw = state.completedStatus or state.status
+            status = OrderStatus.terminalFromCompleted(raw) or raw
+            self.completed.append(Trade(contract, order, OrderStatus(status=status)))
+
+        def execution_row(
+            reqId: int,  # noqa: N803 - ib_async callback name
+            contract: Contract,
+            execution: Execution,
+        ) -> None:
+            row = execution
+            self.check(row.acctNumber)
+            self.references.add(row.orderRef)
+            self._update('executions')
+            # The library reuses the first fill for a repeated execution id.
+            wrapper_exec(reqId, contract, row)
+            fill = wrapper.fills[row.execId]
+            self.fills.append(Fill(contract, row, fill.commissionReport, row.time))
+
+        def execution_end(_request: int) -> None:
+            self.finished.add('executions')
+
+        wrapper_exec = wrapper.execDetails
+        wrapper.execDetails = execution_row
+        stack.callback(setattr, wrapper, 'execDetails', wrapper_exec)
+        watch('managedAccounts', managed)
+        watch('position', position)
+        self._watch_accounts(watch, position)
+        watch('completedOrder', completed)
+        watch('positionEnd', lambda: self.finished.add('positions'))
+        watch('openOrderEnd', lambda: self.finished.add('orders'))
+        watch('completedOrdersEnd', lambda: self.finished.add('completed'))
+        watch('execDetailsEnd', execution_end)
+
+    def _watch_accounts(
+        self,
+        watch: Callable[[str, Callable[..., None]], None],
+        position: Callable[[str], None],
+    ) -> None:
+        def multi_position(_request: int, account: str, *_: object) -> None:
+            position(account)
+
+        def summary(_request: int, account: str, tag: str, val: str, _cur: str) -> None:
+            self.check(account, tag, val)
+
+        def value(tag: str, val: str, _cur: str, account: str) -> None:
+            self.check(account, tag, val)
+
+        def multi(
+            _request: int, account: str, _model: str, tag: str, val: str, _cur: str
+        ) -> None:
+            self.check(account, tag, val)
+
+        watch('positionMulti', multi_position)
+        watch('updatePortfolio', lambda *args: position(args[-1]))
+        watch('accountDownloadEnd', self.check)
+        watch('accountSummary', summary)
+        watch('updateAccountValue', value)
+        watch('accountUpdateMulti', multi)
 
     def since(self, start: int, order_id: int) -> tuple[OrderEvent, ...]:
         """Select responses to one call, even if another order changed meanwhile."""
@@ -44,6 +161,9 @@ class Messages:
             order: Order,
             orderState: OrderState,  # noqa: N803 - ib_async callback name
         ) -> None:
+            self.check(order.account)
+            self.references.add(order.orderRef)
+            self._update('orders')
             if order.clientId == self.client_id:
                 self.own_ids.add(orderId)
             self.updates.append(
@@ -92,6 +212,7 @@ class Messages:
                 whyHeld,
                 mktCapPrice,
             )
+            self._update('orders')
             if clientId == self.client_id:
                 self.own_ids.add(orderId)
             self.updates.append(OrderStatus(*values))
@@ -115,6 +236,8 @@ class Messages:
             advancedOrderRejectJson: str,  # noqa: N803 - ib_async callback name
             errorTime: int = 0,  # noqa: N803 - ib_async callback name
         ) -> None:
+            if errorCode in {502, 504, 507, 509, 1100, 1101, 1102, 1300, 2110}:
+                self.lost()
             if reqId == -1:
                 self.system_errors.append(
                     Problem(errorCode, errorString, advancedOrderRejectJson)
@@ -134,7 +257,13 @@ class Messages:
         wrapper.orderStatus = order_status
         wrapper.error = error
         try:
-            yield
+            with ExitStack() as stack:
+                self._watch(ib, stack)
+                ib.disconnectedEvent += self.lost
+                try:
+                    yield
+                finally:
+                    ib.disconnectedEvent -= self.lost
         finally:
             wrapper.openOrder, wrapper.orderStatus, wrapper.error = (
                 opened,
