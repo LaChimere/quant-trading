@@ -270,7 +270,7 @@ def _parser() -> argparse.ArgumentParser:
     shown.add_argument('--config', required=True, type=Path)
     outside = commands.add_parser(
         instructions.INSTRUCTIONS,
-        help='carry out instruction files on the paper account; so far only a dry run',
+        help='check paper instruction files offline with --dry-run',
     )
     outside.add_argument('--config', required=True, type=Path)
     outside.add_argument(

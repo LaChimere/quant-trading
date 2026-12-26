@@ -445,10 +445,17 @@ def _asked[T](ib: IB | None, what: str, request: Callable[[IB], T]) -> T:
 class IbBroker:
     """Read one account's records from IB Gateway through ib_async."""
 
-    def __init__(self, connection: Connection, *, gateway: IB | None = None) -> None:
+    def __init__(
+        self,
+        connection: Connection,
+        *,
+        gateway: IB | None = None,
+        inspect_summary: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         """Remember where to connect; `gateway` replaces ib_async's client in a test."""
         self._connection = connection
         self._given = gateway
+        self._inspect_summary = inspect_summary
         self._ib: IB | None = None
 
     def closed_port(self) -> str:
@@ -502,6 +509,8 @@ class IbBroker:
                 value: str,
                 currency: str,
             ) -> None:
+                if self._inspect_summary is not None:
+                    self._inspect_summary(account, tag, value)
                 live = wrapper.subscriptions.account_summary()
                 if live is not None and live.reqId == reqId:
                     answered.add(reqId)

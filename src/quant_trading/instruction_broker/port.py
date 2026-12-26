@@ -106,6 +106,11 @@ class Availability:
     shortable: float | None
     shortable_shares: float | None
     errors: tuple[Problem, ...] = ()
+    bid: float | None = None
+    ask: float | None = None
+    last: float | None = None
+    close: float | None = None
+    halted: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,23 +175,41 @@ class Outcome(StrEnum):
     ACCEPTED = 'accepted'
     HELD = 'held'
     REJECTED = 'rejected'
+    CANCELLED = 'cancelled'
+    INACTIVE = 'inactive'
+    REQUESTED = 'requested'
+    FILLED = 'filled'
 
 
 def _outcome(events: tuple[OrderEvent, ...], *, cancelling: bool) -> Outcome:
     codes = {event.error.code for event in events if event.error}
-    if cancelling:
-        if codes & {10147, 10148}:
-            return Outcome.REJECTED
-        if any(event.status in {'Cancelled', 'ApiCancelled'} for event in events):
-            return Outcome.ACCEPTED
-        return Outcome.UNKNOWN
     if _REJECTED in codes or any(event.reject_reason for event in events):
         return Outcome.REJECTED
-    if _LOCATING in codes or any(event.why_held for event in events):
+    if cancelling and codes & {10147, 10148}:
+        return Outcome.REJECTED
+    status = next((event.status for event in reversed(events) if event.status), '')
+    if status in {'Cancelled', 'ApiCancelled'}:
+        return Outcome.ACCEPTED if cancelling else Outcome.CANCELLED
+    if status == 'Filled':
+        return Outcome.FILLED
+    if status == 'Inactive':
+        return Outcome.INACTIVE
+    if cancelling:
+        return Outcome.REQUESTED if status == 'PendingCancel' else Outcome.UNKNOWN
+    if _held(events):
         return Outcome.HELD
-    if any(event.status in {'Submitted', 'PreSubmitted', 'Filled'} for event in events):
+    if status in {'Submitted', 'PreSubmitted'}:
         return Outcome.ACCEPTED
     return Outcome.UNKNOWN
+
+
+def _held(events: tuple[OrderEvent, ...]) -> bool:
+    for event in reversed(events):
+        if event.why_held is not None:
+            return bool(event.why_held)
+        if event.error and event.error.code == _LOCATING:
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +245,7 @@ class WorkingOrder:
     order: BrokerOrder
     why_held: str | None
     """None means no status message. An empty string means IB reported no hold."""
+    remaining: Decimal | None = None
 
 
 class ProbeReader(Protocol):
