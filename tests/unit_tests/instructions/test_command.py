@@ -17,11 +17,18 @@ import pytest
 from quant_trading.instructions.command import command, dry_run
 from quant_trading.instructions.config import InstructionConfig, load_config
 from quant_trading.instructions.files import EASTERN, read_instruction
-from quant_trading.instructions.store import InstructionLedger, Kind
+from quant_trading.instructions.store import InstructionLedger, Kind, Purpose
 from quant_trading.run.cli import main
 from quant_trading.run.lock import lock_path
 from quant_trading.run.schedule import sessions_near
-from tests.simulation.instructions import ACCOUNT, CONFIG, raw, values, write
+from tests.simulation.instructions import (
+    ACCOUNT,
+    CONFIG,
+    raw,
+    symbol,
+    values,
+    write,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,7 +70,7 @@ class Trial:
     def kinds(self, name: str = 'a1') -> list[Kind]:
         """Return the kinds of an instruction's events."""
         path = self.config.dry_run_ledger
-        with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+        with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
             return [event.kind for event in ledger.events(name)]
 
 
@@ -77,7 +84,7 @@ def test_an_instruction_goes_from_its_file_to_its_end(trial: Trial):
     """Each step is said and recorded once, however often the command runs."""
     write(trial.folder)
 
-    orders = 'buy 10 AAAA at the open of 2026-03-03, sell at the close of 2026-03-05'
+    orders = 'buy 10 FAKECO at the open of 2026-03-03, sell at the close of 2026-03-05'
     assert trial.at(EARLY) == (0, [f'recorded: a1: {orders}'])
     assert trial.at(EARLY) == (0, [])
     assert trial.at(DUE) == (0, [f'would send: a1: {orders}'])
@@ -127,7 +134,7 @@ def test_either_side_can_open_and_close_in_either_auction(
     assert trial.kinds() == []
     _, lines = trial.at(start)
     orders = (
-        f'{side} 10 AAAA at the {opening_auction} of 2026-03-03, '
+        f'{side} 10 FAKECO at the {opening_auction} of 2026-03-03, '
         f'{other} at the {closing_auction} of 2026-03-05'
     )
     assert lines == [f'would send: a1: {orders}']
@@ -145,8 +152,112 @@ def test_an_opening_that_comes_too_late_is_never_made_up_for(trial: Trial):
 
     assert status == 0
     assert lines[1] == 'expired: a1: it had to be sent before 2026-03-03 09:20:00 EST'
-    assert trial.at(DUE) == (0, [])
+    assert trial.at(LATE) == (0, [])
     assert trial.kinds() == [Kind.EXPIRED]
+
+
+def test_a_time_that_overflows_stops_no_other_file(trial: Trial):
+    """Both files are read in one pass; the bad one comes first."""
+    far = values()['close'] | {
+        'session': '9999-12-31',
+        'send_by': '9999-12-31T23:59:59-12:00',
+    }
+    write(trial.folder, 'a1', close=far)
+    write(trial.folder, 'z1', symbol=symbol(0))
+
+    status, lines = trial.at(DUE)
+
+    assert status == 1
+    assert lines[0].startswith("refused: 'a1.json': close.send_by is not a time")
+    assert trial.kinds('z1') == [Kind.CLAIMED]
+
+
+def test_an_order_that_could_only_be_closed_before_it_opens_is_refused(trial: Trial):
+    """The closing order could never be sent, so nothing is opened."""
+    ending = values()['close'] | {
+        'session': '2026-03-03',
+        'send_by': '2026-03-03T08:00:00-05:00',
+    }
+    write(trial.folder, close=ending)
+
+    status, (line,) = trial.at(DUE)
+
+    assert status == 1
+    assert line == (
+        "refused: 'a1.json': close.send_by must be after the opening auction"
+    )
+
+
+def run_at(trial: Trial, *readings: datetime) -> tuple[int, str, list[str]]:
+    """Make one pass whose clock gives these readings, the last one for ever."""
+    left = list(readings)
+    lines: list[str] = []
+    status, last = dry_run(
+        trial.config, lambda: left.pop(0) if len(left) > 1 else left[0], lines.append
+    )
+    return status, last, lines
+
+
+def test_a_clock_that_went_back_opens_nothing_new(trial: Trial):
+    """The next pass, with another instruction, knows what the one before saw."""
+    send_by = datetime(2026, 3, 3, 14, 20, tzinfo=UTC)
+    second = timedelta(seconds=1)
+    write(trial.folder)
+    trial.at(send_by + second)
+    write(trial.folder, 'b1', symbol=symbol(0))
+
+    status, last, lines = run_at(trial, send_by - second)
+
+    assert (status, lines) == (1, [])
+    assert last == (
+        'stopped: the clock says 2026-03-03 09:19:59 EST, which is before '
+        '2026-03-03 09:20:01 EST, a moment this ledger has seen; no opening order '
+        'is decided until the clock has caught up'
+    )
+    assert trial.at(send_by + second)[0] == 0
+    assert trial.kinds('b1') == [Kind.EXPIRED]
+
+
+def test_a_clock_that_goes_back_within_a_pass_ends_it(trial: Trial):
+    """While the files are read or between two decisions, nothing is claimed after it."""
+    for late in range(1, 4):
+        folder = trial.folder / f'again{late}'
+        folder.mkdir()
+        other = Trial(folder)
+        write(folder)
+        write(folder, 'b1', symbol=symbol(0))
+
+        status, last, _ = run_at(other, *[EARLY] * late, LATE, DUE)
+
+        assert status == 1
+        assert last.startswith('stopped: the clock says')
+        assert Kind.CLAIMED not in other.kinds('a1') + other.kinds('b1')
+
+
+def test_a_look_at_a_position_counts_as_a_reading_too(trial: Trial):
+    """The time passes while a position is looked at, and the clock then goes back."""
+    write(trial.folder)
+    trial.at(DUE)
+    write(trial.folder, 'b1', symbol=symbol(0))
+
+    # At the start, for each of the two files, for the position, and after it.
+    status, last, _ = run_at(trial, DUE, DUE, DUE, LATE, DUE)
+
+    assert status == 1
+    assert last.startswith('stopped: the clock says')
+    assert trial.kinds('b1') == []
+
+
+def test_a_clock_that_went_back_ends_no_position(trial: Trial):
+    """It is ended once the clock has caught up."""
+    write(trial.folder)
+    trial.at(DUE)
+    now = CLOSED + timedelta(hours=1)
+
+    assert run_at(trial, now - timedelta(hours=2), now, CLOSED)[0] == 1
+    assert trial.kinds() == [Kind.CLAIMED]
+    trial.at(now)
+    assert trial.kinds() == [Kind.CLAIMED, Kind.FINISHED]
 
 
 def test_a_bad_file_is_refused_on_every_pass_and_stops_no_other(trial: Trial):
@@ -155,7 +266,8 @@ def test_a_bad_file_is_refused_on_every_pass_and_stops_no_other(trial: Trial):
     write(trial.folder, 'bad', shares=0)
     write(trial.folder, 'late').write_bytes(raw('other'))
     (trial.folder / 'inbox' / 'folder.json').mkdir()
-    (trial.folder / 'inbox' / 'link.json').symlink_to(trial.folder / 'nothing')
+    (trial.folder / 'elsewhere').write_bytes(raw('link', symbol=symbol(0)))
+    (trial.folder / 'inbox' / 'link.json').symlink_to(trial.folder / 'elsewhere')
     write(trial.folder, 'closed').chmod(0)
     write(trial.folder, 'sunday', reference_day='2026-03-01')
     (trial.folder / 'inbox' / 'huge.json').write_bytes(b' ' * 20_000)
@@ -214,9 +326,9 @@ def test_a_change_after_the_claim_does_not_touch_the_position(trial: Trial):
 def test_the_limits_hold_across_passes_until_a_position_ends(trial: Trial):
     """Three positions are allowed; the earliest order that must be sent goes first."""
     first = values()['open'] | {'send_by': '2026-03-03T09:10:00-05:00'}
-    for name in ('b1', 'c1', 'd1'):
-        write(trial.folder, name, symbol=f'AAAA {name[0].upper()}')
-    write(trial.folder, 'z1', symbol='AAAA Z', open=first)
+    for number, name in enumerate(('b1', 'c1', 'd1')):
+        write(trial.folder, name, symbol=symbol(number))
+    write(trial.folder, 'z1', symbol=symbol(25), open=first)
 
     _, lines = trial.at(DUE)
 
@@ -233,7 +345,7 @@ def test_the_limits_hold_across_passes_until_a_position_ends(trial: Trial):
         'close': values()['close']
         | {'session': '2026-03-06', 'send_by': '2026-03-06T15:30:00-05:00'},
     }
-    write(trial.folder, 'e1', symbol='AAAA B', **later)
+    write(trial.folder, 'e1', symbol=symbol(0), **later)
     trial.at(datetime(2026, 3, 6, 14, 5, tzinfo=UTC))
     assert trial.kinds('e1') == [Kind.CLAIMED]
 
@@ -255,6 +367,27 @@ def test_a_dry_run_leaves_the_real_ledger_alone(trial: Trial):
 
     assert trial.config.dry_run_ledger.exists()
     assert not trial.config.ledger.exists()
+
+
+def test_a_file_removed_during_a_pass_counts_until_the_next(trial: Trial):
+    """To withdraw an order, its file has to go before the pass reads the folder."""
+    path = write(trial.folder)
+
+    dry_run(trial.config, lambda: DUE, lambda _: path.unlink(missing_ok=True))
+
+    assert trial.kinds() == [Kind.CLAIMED]
+
+
+def test_a_ledger_that_became_empty_stops_the_command(trial: Trial):
+    """Otherwise the same order would be claimed a second time."""
+    write(trial.folder)
+    trial.at(DUE)
+    trial.config.dry_run_ledger.write_bytes(b'')
+
+    status, last, lines = run_at(trial, DUE)
+
+    assert (status, lines) == (1, [])
+    assert last.startswith('stopped: the ledger file is empty')
 
 
 def test_a_missing_folder_is_not_an_empty_one(trial: Trial):
@@ -324,7 +457,7 @@ def test_random_weeks_keep_the_limits_and_open_nothing_twice(tmp_path: Path, see
             write(
                 tmp_path,
                 f'n{number}',
-                symbol=f'AAAA {pick.choice("BCDEFG")}',
+                symbol=symbol(pick.randrange(6)),
                 shares=pick.choice([1, 10, 17, 25]),
                 max_notional='2000',
                 open=values()['open']
@@ -348,7 +481,9 @@ def test_random_weeks_keep_the_limits_and_open_nothing_twice(tmp_path: Path, see
         _, lines = trial.at(now)
         new = [line.split(': ')[1] for line in lines if line.startswith('would send')]
         claimed += new
-        with closing(InstructionLedger.open(config.dry_run_ledger, ACCOUNT)) as ledger:
+        with closing(
+            InstructionLedger.open(config.dry_run_ledger, ACCOUNT, Purpose.DRY_RUN)
+        ) as ledger:
             held = ledger.unfinished()
         assert len(held) <= config.limits.positions
         assert sum((item.value for item in held), Decimal(0)) <= config.limits.total
@@ -417,7 +552,7 @@ def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
         os.umask(umask)
 
     lines = out.getvalue().splitlines()
-    assert lines[1].startswith('recorded: a1: buy 10 AAAA')
+    assert lines[1].startswith('recorded: a1: buy 10 FAKECO')
     assert lines[2] == (
         'dry run: would send now: 0; waiting: 1; positions: 0; '
         'files refused or changed: 0; nothing was sent'
@@ -427,7 +562,7 @@ def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
     assert mode & 0o077 == 0
 
 
-def test_a_folder_git_could_commit_is_refused(trial: Trial):
+def test_a_folder_in_a_working_copy_is_refused(trial: Trial):
     """Before anything is written there."""
     git = shutil.which('git')
     assert git is not None
@@ -470,6 +605,6 @@ def test_recorded_content_can_be_read_again(trial: Trial):
     trial.at(DUE)
 
     with closing(
-        InstructionLedger.open(trial.config.dry_run_ledger, ACCOUNT)
+        InstructionLedger.open(trial.config.dry_run_ledger, ACCOUNT, Purpose.DRY_RUN)
     ) as ledger:
         assert ledger.unfinished() == [read_instruction(path.read_bytes())]

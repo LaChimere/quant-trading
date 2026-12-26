@@ -26,6 +26,15 @@ positions = 3
 """
 
 
+SYMBOL = 'FAKECO'
+"""Invented, as every symbol here: no US stock has a symbol of six letters."""
+
+
+def symbol(number: int) -> str:
+    """Return one of 26 other invented symbols."""
+    return f'FAKEX{"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[number]}'
+
+
 def values(instruction_id: str = 'a1', **changes: Any) -> dict[str, Any]:
     """Return a file's content: buy at an open, sell at a close two sessions later.
 
@@ -34,7 +43,7 @@ def values(instruction_id: str = 'a1', **changes: Any) -> dict[str, Any]:
     return {
         'schema': 1,
         'id': instruction_id,
-        'symbol': 'AAAA',
+        'symbol': SYMBOL,
         'primary_exchange': 'NYSE',
         'currency': 'USD',
         'shares': 10,

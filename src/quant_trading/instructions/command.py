@@ -15,7 +15,7 @@ lazy from pathlib import Path
 from quant_trading.common.checks import show
 from quant_trading.instructions.config import (
     InstructionConfig,
-    check_paths_are_private,
+    check_paths,
     load_config,
 )
 from quant_trading.instructions.files import (
@@ -32,6 +32,7 @@ from quant_trading.instructions.store import (
     InstructionLedgerError,
     Kind,
     Offer,
+    Purpose,
 )
 from quant_trading.run.config import ConfigError
 from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
@@ -51,7 +52,7 @@ def command(arguments: argparse.Namespace, say: Say) -> tuple[int, str]:
         return _USAGE, 'usage: sending instructions is not built yet; use --dry-run'
     try:
         config = load_config(arguments.config)
-        check_paths_are_private(arguments.config, config)
+        check_paths(arguments.config, config)
     except ConfigError as error:
         return _USAGE, f'usage: {error}'
     return dry_run(config, lambda: datetime.now(UTC), say)
@@ -61,7 +62,8 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
     """Go through the instruction files once, under the account's run lock.
 
     The status is 1 when a file was refused or changed, so that whoever calls
-    this every minute sees it for as long as the file is there.
+    this every minute sees it for as long as the file is there. It is also 1
+    when the clock is behind a moment the ledger has seen; the pass ends there.
     """
     if not config.instructions.is_dir():
         return _STOPPED, 'stopped: paths.instructions is not a folder'
@@ -71,7 +73,9 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
         with (
             RunLock.acquire(lock_path(config.locks, config.account)),
             closing(
-                InstructionLedger.open(config.dry_run_ledger, config.account)
+                InstructionLedger.open(
+                    config.dry_run_ledger, config.account, Purpose.DRY_RUN
+                )
             ) as ledger,
         ):
             return _Pass(config, ledger, clock, say).run()
@@ -88,8 +92,8 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
 
 def _read(path: Path) -> bytes:
     """Return a file's content, refusing what cannot be an instruction."""
-    if not path.is_file():
-        message = 'it is not a file'
+    if path.is_symlink() or not path.is_file():
+        message = 'it is not a regular file'
         raise InstructionError(message)
     try:
         with path.open('rb') as file:
@@ -141,6 +145,7 @@ class _Pass:
         self._claims = 0
 
     def run(self) -> tuple[int, str]:
+        self._now()
         offered = self._take_files()
         self._finish()
         self._decide(offered)
@@ -152,8 +157,18 @@ class _Pass:
         )
         return int(self._problems > 0), line
 
+    def _now(self) -> datetime:
+        """Read the clock, and stop if it is behind what the ledger has seen."""
+        now = self._clock()
+        self._ledger.observe(now)
+        return now
+
     def _take_files(self) -> set[str]:
-        """Read the folder; return the ids whose file is there and unchanged."""
+        """Read the folder; return the ids whose file is there and unchanged.
+
+        The rest of the pass goes by this reading: a file removed after it
+        counts as there until the next pass.
+        """
         offered: set[str] = set()
         for path in sorted(self._config.instructions.iterdir()):
             if path.suffix != SUFFIX or path.name.startswith('.'):
@@ -172,12 +187,12 @@ class _Pass:
     def _refuse(self, name: str, raw: bytes, reason: str) -> None:
         self._problems += 1
         name = show(name)
-        self._ledger.refuse(name, raw, reason, self._clock())
+        self._ledger.refuse(name, raw, reason, self._now())
         self._say(f'refused: {name}: {reason}')
 
     def _offer(self, instruction: Instruction, raw: bytes) -> bool:
         key = instruction.instruction_id
-        match self._ledger.offer(instruction, raw, self._clock()):
+        match self._ledger.offer(instruction, raw, self._now()):
             case Offer.NEW:
                 self._say(f'recorded: {key}: {describe(instruction)}')
             case Offer.KNOWN:
@@ -194,7 +209,7 @@ class _Pass:
         A dry run has no fills; it takes every order as filled in its auction.
         """
         for instruction in self._ledger.unfinished():
-            now = self._clock()
+            now = self._now()
             if now >= auction_time(instruction.closing):
                 key = instruction.instruction_id
                 self._ledger.finish(key, 'the closing auction has passed', now)
@@ -203,7 +218,7 @@ class _Pass:
     def _decide(self, offered: set[str]) -> None:
         """Decide on every opening order that is due or too late."""
         for instruction in self._ledger.undecided():
-            key, now = instruction.instruction_id, self._clock()
+            key, now = instruction.instruction_id, self._now()
             event = self._ledger.decide_opening(
                 instruction, self._config.limits, now, offered=key in offered
             )

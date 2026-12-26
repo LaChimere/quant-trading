@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from quant_trading.instructions.config import (
-    check_paths_are_private,
+    check_paths,
     load_config,
     require_paper,
 )
@@ -126,20 +126,89 @@ def test_a_missing_file_is_refused_without_its_path(tmp_path: Path):
     assert str(tmp_path) not in str(refusal.value)
 
 
-@pytest.mark.parametrize('name', ['inbox', 'state', 'locks', 'instructions.toml'])
-def test_what_git_could_commit_is_refused(tmp_path: Path, name: str):
-    """Everything is ignored but one of the places."""
+PLACES = {
+    'instructions.toml': 'the configuration file',
+    'inbox': 'paths.instructions',
+    'state': 'paths.ledger',
+    'locks': 'paths.locks',
+}
+
+
+def init(folder: Path) -> None:
+    """Make a folder a git working copy that ignores everything in it."""
     git = shutil.which('git')
     assert git is not None
-    subprocess.run([git, 'init', '-q', str(tmp_path)], check=True)  # noqa: S603
-    everything = ['inbox', 'state', 'locks', 'instructions.toml']
+    folder.mkdir(exist_ok=True)
+    subprocess.run([git, 'init', '-q', str(folder)], check=True)  # noqa: S603
+    (folder / '.gitignore').write_text('*', encoding='utf-8')
+
+
+@pytest.mark.parametrize('place', PLACES)
+def test_each_place_must_be_outside_a_working_copy(tmp_path: Path, place: str):
+    """Ignored or not: an exception for one file is one line in `.gitignore`."""
+    inside, outside = tmp_path / 'copy', tmp_path / 'private'
+    init(inside)
+    outside.mkdir()
+    text = CONFIG
+    for name in ('inbox', 'state', 'locks'):
+        folder = inside if name == place else outside
+        text = text.replace(f'"{name}', f'"{folder.as_posix()}/deep/{name}')
+    path = write(inside if place == 'instructions.toml' else outside, text)
+
+    with pytest.raises(ConfigError, match='inside a git working copy') as refusal:
+        check_paths(path, load_config(path))
+
+    assert PLACES[place] in str(refusal.value)
+    assert str(tmp_path) not in str(refusal.value)
+
+
+def test_places_outside_every_working_copy_are_accepted(tmp_path: Path):
+    """The folders need not exist yet."""
     path = write(tmp_path)
-    ignored = tmp_path / '.gitignore'
 
-    ignored.write_text('\n'.join(everything), encoding='utf-8')
-    check_paths_are_private(path, load_config(path))
+    check_paths(path, load_config(path))
 
-    everything.remove(name)
-    ignored.write_text('\n'.join(everything), encoding='utf-8')
+
+def test_a_linked_worktree_is_a_working_copy_too(tmp_path: Path):
+    """Its `.git` is a file."""
+    (tmp_path / '.git').write_text('gitdir: elsewhere', encoding='utf-8')
+    path = write(tmp_path)
+
     with pytest.raises(ConfigError, match='inside a git working copy'):
-        check_paths_are_private(path, load_config(path))
+        check_paths(path, load_config(path))
+
+
+def test_a_link_into_a_working_copy_is_followed(tmp_path: Path):
+    """For a folder, and for the dry run's ledger, whose name is derived."""
+    inside, outside = tmp_path / 'copy', tmp_path / 'private'
+    init(inside)
+    (outside / 'state').mkdir(parents=True)
+    path = write(outside)
+    ledger = load_config(path).dry_run_ledger
+
+    ledger.symlink_to(inside / 'ledger')
+    with pytest.raises(ConfigError, match=r'paths\.ledger is inside'):
+        check_paths(path, load_config(path))
+    ledger.unlink()
+
+    (outside / 'inbox').symlink_to(inside)
+    with pytest.raises(ConfigError, match=r'paths\.instructions is inside'):
+        check_paths(path, load_config(path))
+
+
+@pytest.mark.parametrize('link', ['symbolic', 'to nothing', 'hard'])
+def test_one_file_cannot_be_both_ledgers(tmp_path: Path, link: str):
+    """A dry run's claims would count as sent."""
+    path = write(tmp_path)
+    config = load_config(path)
+    config.ledger.parent.mkdir()
+    if link != 'to nothing':
+        config.ledger.touch()
+        check_paths(path, config)
+    if link == 'hard':
+        config.dry_run_ledger.hardlink_to(config.ledger)
+    else:
+        config.dry_run_ledger.symlink_to(config.ledger)
+
+    with pytest.raises(ConfigError, match='is the same file as'):
+        check_paths(path, config)

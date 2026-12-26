@@ -13,8 +13,7 @@ lazy from collections.abc import Mapping
 lazy from pathlib import Path
 
 from quant_trading.instructions.limits import Limits
-from quant_trading.run.config import ConfigError, unignored_inside_a_working_copy
-from quant_trading.run.lock import lock_path
+from quant_trading.run.config import ConfigError
 
 PAPER_PORT = 4002
 """The paper Gateway's port. No other is accepted, whatever listens there."""
@@ -133,22 +132,44 @@ def load_config(path: Path) -> InstructionConfig:
     )
 
 
-def check_paths_are_private(config_file: Path, config: InstructionConfig) -> None:
-    """Refuse a file that git could commit: the repository is public."""
+def _in_a_working_copy(path: Path) -> bool:
+    """Tell whether a path, links followed, is at or below a folder with a `.git`.
+
+    A linked worktree and a submodule have a file of that name.
+    """
+    path = path.resolve()
+    return any(
+        (folder / '.git').exists(follow_symlinks=False)
+        for folder in (path, *path.parents)
+    )
+
+
+def _same_file(one: Path, other: Path) -> bool:
+    """Tell whether two paths lead to one file, by a link of either kind."""
+    if one.resolve() == other.resolve():
+        return True
+    return one.exists() and other.exists() and one.samefile(other)
+
+
+def check_paths(config_file: Path, config: InstructionConfig) -> None:
+    """Refuse every path in a git working copy, and one file for both ledgers.
+
+    The repository is public. What git ignores can change with one line, so
+    the ignore rules are not asked.
+    """
     named = {
-        'the configuration file': [config_file.resolve()],
-        'paths.instructions': [config.instructions / 'x.json'],
-        'paths.ledger': [
-            candidate
-            for ledger in (config.ledger, config.dry_run_ledger)
-            for candidate in (ledger, ledger.with_name(f'{ledger.name}-journal'))
-        ],
-        'paths.locks': [lock_path(config.locks, config.account)],
+        'the configuration file': [config_file],
+        'paths.instructions': [config.instructions],
+        'paths.ledger': [config.ledger, config.dry_run_ledger],
+        'paths.locks': [config.locks],
     }
-    for name, candidates in named.items():
-        if any(unignored_inside_a_working_copy(path) for path in candidates):
+    for name, paths in named.items():
+        if any(_in_a_working_copy(path) for path in paths):
             message = (
-                f'{name} is inside a git working copy that does not ignore it or '
-                'already tracks it; keep it outside the repository'
+                f'{name} is inside a git working copy; keep it outside, also '
+                'when git ignores it'
             )
             raise ConfigError(message)
+    if _same_file(config.ledger, config.dry_run_ledger):
+        message = 'the ledger of dry runs is the same file as paths.ledger'
+        raise ConfigError(message)

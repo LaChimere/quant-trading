@@ -1,10 +1,12 @@
 """The ledger of the `instructions` command: a SQLite file of its own (design section 4.11).
 
 It holds every instruction as it was first read, the events of each, and the
-files that were refused. Rows are only ever added; the file itself refuses a
-change or a removal. An instruction gets one opening event, `claimed`,
-`skipped` or `expired`, and the file refuses a second one. `claimed` is written
-before anything is sent, so a crash can lose an opening order but not repeat it.
+files that were refused. Rows are only ever added; the file itself refuses to
+change, remove or replace one, whichever program asks. An instruction gets one
+opening event, `claimed`, `skipped` or `expired`, and the file refuses a second
+one. `claimed` is written before anything is sent, so a crash can lose an
+opening order but not repeat it. The one row that changes is the latest moment
+the ledger has seen, which only moves forward.
 """
 
 import hashlib
@@ -19,9 +21,17 @@ lazy from pathlib import Path
 
 from quant_trading.instructions.files import Instruction, read_instruction
 from quant_trading.instructions.limits import Limits, opening_refusal
+from quant_trading.run.report import eastern
 
 SCHEMA_VERSION = 1
 _BUSY_SECONDS = 5.0
+
+
+class Purpose(StrEnum):
+    """What a ledger file is for. One file never serves both."""
+
+    DRY_RUN = 'dry run'
+    SEND = 'send'
 
 
 class Kind(StrEnum):
@@ -39,21 +49,37 @@ class Kind(StrEnum):
     """Nothing of a claimed instruction is left to do."""
 
 
+def _listed(values: type[StrEnum]) -> str:
+    """Return the SQL list of an enumeration's values."""
+    return ', '.join(f"'{value}'" for value in values)
+
+
 _OPENING = "'claimed', 'skipped', 'expired'"
-_TABLES = ('ledger', 'instruction', 'event', 'refusal')
+_EVENT_TAKEN = (
+    'event_id = NEW.event_id OR (instruction_id = NEW.instruction_id AND '
+    f'(kind IN ({_OPENING}) AND NEW.kind IN ({_OPENING}) '
+    "OR kind = 'finished' AND NEW.kind = 'finished'))"
+)
 _SCHEMA = (
-    'CREATE TABLE ledger (account TEXT NOT NULL) STRICT',
+    f"""CREATE TABLE ledger (
+    account TEXT PRIMARY KEY,
+    purpose TEXT NOT NULL CHECK (purpose IN ({_listed(Purpose)}))
+) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE clock (
+    only INTEGER PRIMARY KEY CHECK (only = 1),
+    latest TEXT NOT NULL
+) STRICT""",
     """CREATE TABLE instruction (
     instruction_id TEXT PRIMARY KEY,
     recorded_at TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     content TEXT NOT NULL
-) STRICT""",
+) STRICT, WITHOUT ROWID""",
     f"""CREATE TABLE event (
-    event_id INTEGER PRIMARY KEY,
+    event_id INTEGER PRIMARY KEY CHECK (event_id > 0),
     instruction_id TEXT NOT NULL REFERENCES instruction,
     at TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ({', '.join(f"'{kind}'" for kind in Kind)})),
+    kind TEXT NOT NULL CHECK (kind IN ({_listed(Kind)})),
     note TEXT NOT NULL
 ) STRICT""",
     f"""CREATE UNIQUE INDEX one_opening ON event (instruction_id)
@@ -66,18 +92,41 @@ _SCHEMA = (
     at TEXT NOT NULL,
     reason TEXT NOT NULL,
     PRIMARY KEY (name, sha256)
-) STRICT""",
+) STRICT, WITHOUT ROWID""",
     *(
         f"""CREATE TRIGGER {table}_{action} BEFORE {action} ON {table}
     BEGIN SELECT RAISE(ABORT, 'rows are only added'); END"""
-        for table in _TABLES
+        for table in ('ledger', 'instruction', 'event', 'refusal')
         for action in ('UPDATE', 'DELETE')
+    ),
+    """CREATE TRIGGER clock_DELETE BEFORE DELETE ON clock
+    BEGIN SELECT RAISE(ABORT, 'the clock only moves forward'); END""",
+    """CREATE TRIGGER clock_UPDATE BEFORE UPDATE ON clock
+    WHEN NEW.latest < OLD.latest
+    BEGIN SELECT RAISE(ABORT, 'the clock only moves forward'); END""",
+    # INSERT OR REPLACE removes the row in its way without a DELETE trigger, so
+    # each table looks for such a row before the insert.
+    *(
+        f"""CREATE TRIGGER {table}_INSERT BEFORE INSERT ON {table}
+    WHEN EXISTS (SELECT 1 FROM {table} WHERE {taken})
+    BEGIN SELECT RAISE(ABORT, 'the row exists'); END"""  # noqa: S608 - constants
+        for table, taken in (
+            ('ledger', 'true'),
+            ('clock', 'true'),
+            ('instruction', 'instruction_id = NEW.instruction_id'),
+            ('event', _EVENT_TAKEN),
+            ('refusal', 'name = NEW.name AND sha256 = NEW.sha256'),
+        )
     ),
 )
 
 
 class InstructionLedgerError(ValueError):
     """The file is not this command's ledger, or refuses what was asked of it."""
+
+
+class ClockWentBackError(InstructionLedgerError):
+    """The clock is behind a moment the ledger has seen; nothing was recorded."""
 
 
 class Offer(StrEnum):
@@ -105,6 +154,17 @@ def _moment(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec='microseconds')
 
 
+def _connect(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_SECONDS)
+    try:
+        connection.execute('PRAGMA foreign_keys = ON')
+        connection.execute('PRAGMA synchronous = FULL')
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
 class InstructionLedger:
     """One open ledger file of one account."""
 
@@ -113,40 +173,69 @@ class InstructionLedger:
         self._db = connection
 
     @classmethod
-    def open(cls, path: Path, account: str) -> Self:
-        """Open the ledger, creating it when the file is missing or empty.
+    def open(cls, path: Path, account: str, purpose: Purpose) -> Self:
+        """Open the ledger, creating it when there is no file.
 
-        A file with other tables or of another account is refused and not
-        changed. The messages hold neither the path nor the account id.
+        An empty file is refused: this class never leaves one, so it was a
+        ledger. A file with other tables, of another account or for another
+        purpose is refused too. None of them is changed. The messages hold
+        neither the path nor the account id.
         """
-        connection = sqlite3.connect(path, isolation_level=None, timeout=_BUSY_SECONDS)
-        ledger = cls(connection)
+        if not path.exists():
+            cls._create(path, account, purpose)
+        elif path.stat().st_size == 0:
+            message = (
+                'the ledger file is empty, so what was decided before is lost; '
+                'restore it from a backup before the next pass'
+            )
+            raise InstructionLedgerError(message)
+        ledger = cls(_connect(path))
         try:
-            connection.execute('PRAGMA foreign_keys = ON')
-            connection.execute('PRAGMA synchronous = FULL')
-            with ledger._transaction():
-                ledger._prepare(account)
+            ledger._check(account, purpose)
         except BaseException:
-            connection.close()
+            ledger.close()
             raise
         return ledger
 
-    def _prepare(self, account: str) -> None:
-        """Write the tables into an empty file, and check those of any other."""
+    @classmethod
+    def _create(cls, path: Path, account: str, purpose: Purpose) -> None:
+        """Write a whole ledger under another name, then give it its own.
+
+        A crash on the way leaves no file at `path`. A file that has appeared
+        there in the meantime is not replaced.
+        """
+        draft = path.with_name(f'.{path.name}.new')
+        for left in (draft, draft.with_name(f'{draft.name}-journal')):
+            left.unlink(missing_ok=True)
+        ledger = cls(_connect(draft))
+        try:
+            with ledger._transaction():
+                for statement in _SCHEMA:
+                    ledger._db.execute(statement)
+                ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+                ledger._db.execute(
+                    'INSERT INTO ledger VALUES (?, ?)', (account, purpose)
+                )
+        finally:
+            ledger.close()
+        path.hardlink_to(draft)
+        draft.unlink()
+
+    def _check(self, account: str, purpose: Purpose) -> None:
+        """Refuse a file that is not this version's ledger for the account and purpose."""
         found = self._db.execute(
             'SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid'
         ).fetchall()
         (version,) = self._db.execute('PRAGMA user_version').fetchone()
-        if not found and version == 0:
-            for statement in _SCHEMA:
-                self._db.execute(statement)
-            self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-            self._db.execute('INSERT INTO ledger VALUES (?)', (account,))
-        elif version != SCHEMA_VERSION or [sql for (sql,) in found] != list(_SCHEMA):
+        if version != SCHEMA_VERSION or [sql for (sql,) in found] != list(_SCHEMA):
             message = 'the file is not a ledger of instructions of this version'
             raise InstructionLedgerError(message)
-        elif self._db.execute('SELECT account FROM ledger').fetchall() != [(account,)]:
+        rows = self._db.execute('SELECT account, purpose FROM ledger').fetchall()
+        if [row[0] for row in rows] != [account]:
             message = 'the ledger belongs to another account'
+            raise InstructionLedgerError(message)
+        if rows[0][1] != purpose:
+            message = f'the ledger is for another purpose: {rows[0][1]}, not {purpose}'
             raise InstructionLedgerError(message)
 
     def close(self) -> None:
@@ -165,6 +254,34 @@ class InstructionLedger:
                 self._db.execute('ROLLBACK')
             raise
 
+    def _see(self, now: datetime) -> None:
+        """Keep the latest moment seen; the caller holds the transaction."""
+        moment = _moment(now)
+        row = self._db.execute('SELECT latest FROM clock').fetchone()
+        if row is None:
+            self._db.execute('INSERT INTO clock VALUES (1, ?)', (moment,))
+        elif moment < row[0]:
+            latest = eastern(datetime.fromisoformat(row[0]))
+            message = (
+                f'the clock says {eastern(now)}, which is before {latest}, a moment '
+                'this ledger has seen; no opening order is decided until the clock '
+                'has caught up'
+            )
+            raise ClockWentBackError(message)
+        else:
+            self._db.execute('UPDATE clock SET latest = ?', (moment,))
+
+    def observe(self, now: datetime) -> None:
+        """Record a reading of the clock, or raise `ClockWentBackError`.
+
+        The ledger remembers the latest reading for every later process. An
+        opening order whose time had passed at one reading is then never in
+        time at another. A clock that only went back unnoticed, between two
+        readings, cannot be told.
+        """
+        with self._transaction():
+            self._see(now)
+
     def _add(self, instruction_id: str, at: datetime, kind: Kind, note: str) -> Event:
         self._db.execute(
             'INSERT INTO event (instruction_id, at, kind, note) VALUES (?, ?, ?, ?)',
@@ -180,6 +297,7 @@ class InstructionLedger:
         """
         key, digest = instruction.instruction_id, hashlib.sha256(raw).hexdigest()
         with self._transaction():
+            self._see(at)
             row = self._db.execute(
                 'SELECT sha256 FROM instruction WHERE instruction_id = ?', (key,)
             ).fetchone()
@@ -200,11 +318,16 @@ class InstructionLedger:
         """Record a file that is not an instruction; tell whether it is new."""
         digest = hashlib.sha256(raw).hexdigest()
         with self._transaction():
-            added = self._db.execute(
-                'INSERT OR IGNORE INTO refusal VALUES (?, ?, ?, ?)',
+            self._see(at)
+            if self._db.execute(
+                'SELECT 1 FROM refusal WHERE name = ? AND sha256 = ?', (name, digest)
+            ).fetchone():
+                return False
+            self._db.execute(
+                'INSERT INTO refusal VALUES (?, ?, ?, ?)',
                 (name, digest, _moment(at), reason),
             )
-        return added.rowcount == 1
+        return True
 
     def _undecided(self, instruction_id: str) -> bool:
         return not self._db.execute(
@@ -244,11 +367,12 @@ class InstructionLedger:
         Return the event that was recorded, or None while there is nothing to
         decide: the time has not come, the instruction already has its
         opening event, or its file is not there as recorded (`offered` is
-        False). The limits are checked and the claim written in one transaction. Only the
-        caller that gets `claimed` may send the order.
+        False). The clock and the limits are checked and the claim written in
+        one transaction. Only the caller that gets `claimed` may send the order.
         """
         key = instruction.instruction_id
         with self._transaction():
+            self._see(now)
             if not self._undecided(key):
                 return None
             if now >= instruction.opening.send_by:
@@ -262,6 +386,7 @@ class InstructionLedger:
     def finish(self, instruction_id: str, note: str, at: datetime) -> Event:
         """Record that nothing of a claimed instruction is left to do."""
         with self._transaction():
+            self._see(at)
             if not any(e.kind is Kind.CLAIMED for e in self.events(instruction_id)):
                 message = f'{instruction_id} was not claimed'
                 raise InstructionLedgerError(message)

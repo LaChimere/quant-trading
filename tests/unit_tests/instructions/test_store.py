@@ -1,5 +1,6 @@
 """The instructions' own ledger: rows are only added, and an opening is claimed once."""
 
+import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,13 +13,15 @@ import pytest
 from quant_trading.instructions.files import Instruction, read_instruction
 from quant_trading.instructions.limits import Limits
 from quant_trading.instructions.store import (
+    ClockWentBackError,
     InstructionLedger,
     InstructionLedgerError,
     Kind,
     Offer,
+    Purpose,
 )
 from quant_trading.ledger.store import Ledger
-from tests.simulation.instructions import ACCOUNT, raw
+from tests.simulation.instructions import ACCOUNT, raw, symbol
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,7 +41,7 @@ def path(tmp_path: Path) -> Path:
 
 def add(ledger: InstructionLedger, name: str = 'a1') -> Instruction:
     """Record an instruction in a stock of its own."""
-    content = raw(name, symbol=f'AAAA {name[0].upper()}')
+    content = raw(name, symbol=symbol(ord(name[0]) - ord('a')))
     instruction = read_instruction(content)
     assert ledger.offer(instruction, content, START - SECOND) is Offer.NEW
     return instruction
@@ -51,14 +54,46 @@ def kinds(ledger: InstructionLedger, name: str = 'a1') -> list[Kind]:
 
 def test_a_ledger_keeps_its_rows_and_its_account(path: Path):
     """What was recorded is there after a restart, and for no other account."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         instruction = add(ledger)
 
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         assert ledger.undecided() == [instruction]
     with pytest.raises(InstructionLedgerError, match='another account') as refusal:
-        InstructionLedger.open(path, 'DU1111111')
+        InstructionLedger.open(path, 'DU1111111', Purpose.DRY_RUN)
     assert ACCOUNT not in str(refusal.value)
+
+
+def test_a_ledger_serves_one_purpose(path: Path):
+    """What a dry run claimed never counts as sent, whatever the file is called."""
+    InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN).close()
+    before = path.read_bytes()
+
+    with pytest.raises(InstructionLedgerError, match='dry run, not send'):
+        InstructionLedger.open(path, ACCOUNT, Purpose.SEND)
+
+    assert path.read_bytes() == before
+
+
+def test_an_empty_file_is_not_a_new_ledger(path: Path):
+    """The claims it held are gone, so starting afresh could repeat them."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True)
+    path.write_bytes(b'')
+
+    with pytest.raises(InstructionLedgerError, match='restore it from a backup'):
+        InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)
+
+    assert path.read_bytes() == b''
+
+
+def test_a_creation_that_was_cut_short_is_begun_again(path: Path):
+    """What a crash leaves is under another name, so the next pass is not stopped."""
+    path.with_name(f'.{path.name}.new').write_bytes(b'half a ledger')
+
+    InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN).close()
+
+    assert [item.name for item in path.parent.iterdir()] == [path.name]
 
 
 def test_another_file_is_refused_and_not_changed(path: Path):
@@ -67,36 +102,73 @@ def test_another_file_is_refused_and_not_changed(path: Path):
     before = path.read_bytes()
 
     with pytest.raises(InstructionLedgerError, match='not a ledger of instructions'):
-        InstructionLedger.open(path, ACCOUNT)
+        InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)
 
     assert path.read_bytes() == before
 
 
-def test_the_file_refuses_to_change_or_remove_a_row(path: Path):
-    """Also for a caller that goes around this module."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
-        instruction = add(ledger)
-        ledger.decide_opening(instruction, LIMITS, START, offered=True)
-        ledger.refuse('b.json', b'', 'why', START)
+def rows(path: Path) -> dict[str, list[object]]:
+    """Return every row of every table, read by a connection of its own."""
+    with closing(sqlite3.connect(path)) as db:
+        return {
+            table: db.execute(f'SELECT * FROM {table}').fetchall()  # noqa: S608 - names below
+            for table in ('ledger', 'clock', 'instruction', 'event', 'refusal')
+        }
 
-    with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        for table in ('ledger', 'instruction', 'event', 'refusal'):
-            for change in (
-                f'DELETE FROM {table}',  # noqa: S608 - names of this test
-                f'UPDATE {table} SET rowid = 9',  # noqa: S608 - names of this test
-            ):
-                with pytest.raises(sqlite3.IntegrityError, match='only added'):
-                    db.execute(change)
-        with pytest.raises(sqlite3.IntegrityError, match='UNIQUE'):
-            db.execute(
-                "INSERT INTO event (instruction_id, at, kind, note) VALUES ('a1', '', 'skipped', '')"
-            )
+
+@pytest.mark.parametrize(
+    'statement',
+    [
+        *(f'DELETE FROM {name}' for name in ('ledger', 'instruction', 'event')),  # noqa: S608
+        'DELETE FROM refusal',
+        'DELETE FROM clock',
+        "UPDATE ledger SET purpose = 'send'",
+        "UPDATE instruction SET content = ''",
+        "UPDATE event SET kind = 'claimed'",
+        "UPDATE refusal SET reason = ''",
+        "UPDATE clock SET latest = '2026-03-03T13:00:00.000000+00:00'",
+        "INSERT {how} INTO ledger VALUES ('DU0000000', 'send')",
+        "INSERT {how} INTO ledger VALUES ('DU1111111', 'send')",
+        "INSERT {how} INTO clock VALUES (1, '2026-03-03T13:00:00.000000+00:00')",
+        "INSERT {how} INTO instruction VALUES ('a1', '', '', '')",
+        "INSERT {how} INTO refusal VALUES ('b.json', '{digest}', '', '')",
+        "INSERT {how} INTO event VALUES (1, 'b1', '', 'changed', '')",
+        "INSERT {how} INTO event VALUES (NULL, 'a1', '', 'claimed', '')",
+        "INSERT {how} INTO event VALUES (NULL, 'a1', '', 'skipped', '')",
+        "INSERT {how} INTO event VALUES (NULL, 'b1', '', 'finished', '')",
+        "INSERT {how} INTO event VALUES (-1, 'a1', '', 'changed', '')",
+    ],
+)
+@pytest.mark.parametrize('how', ['', 'OR REPLACE'])
+def test_the_file_refuses_to_change_remove_or_replace_a_row(
+    path: Path, statement: str, how: str
+):
+    """Also for another program's connection, which has SQLite's own settings."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        first, second = add(ledger), add(ledger, 'b1')
+        ledger.refuse('b.json', b'', 'why', START)
+        ledger.decide_opening(second, LIMITS, START, offered=True)
+        ledger.finish('b1', 'done', START)
+        ledger.decide_opening(first, LIMITS, SEND_BY, offered=True)
+    before = rows(path)
+    digest = hashlib.sha256(b'').hexdigest()
+
+    with (
+        closing(sqlite3.connect(path, isolation_level=None)) as db,
+        pytest.raises(sqlite3.IntegrityError),
+    ):
+        db.execute(statement.replace('{how}', how).replace('{digest}', digest))
+
+    assert rows(path) == before
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        assert kinds(ledger) == [Kind.EXPIRED]
+        assert ledger.unfinished() == []
 
 
 def test_content_is_recorded_once_and_a_change_never_taken_over(path: Path):
     """Each new content leaves one event, however often it is seen."""
     first, second = raw(), raw(shares=11)
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         add_first = ledger.offer(read_instruction(first), first, START)
         again = ledger.offer(read_instruction(first), first, START)
         changed = [
@@ -111,7 +183,7 @@ def test_content_is_recorded_once_and_a_change_never_taken_over(path: Path):
 
 def test_a_refused_file_is_recorded_once_for_each_content(path: Path):
     """A file that stays in the folder does not fill the ledger."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         assert ledger.refuse('b.json', b'1', 'why', START)
         assert not ledger.refuse('b.json', b'1', 'why', START)
         assert ledger.refuse('b.json', b'2', 'why', START)
@@ -131,7 +203,7 @@ def test_an_opening_is_claimed_only_within_its_time(
     path: Path, now: datetime, expected: list[Kind]
 ):
     """At `send_by` it is too late."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         ledger.decide_opening(add(ledger), LIMITS, now, offered=True)
 
         assert kinds(ledger) == expected
@@ -139,7 +211,7 @@ def test_an_opening_is_claimed_only_within_its_time(
 
 def test_an_opening_is_decided_once(path: Path):
     """Neither a second look nor a restart claims it again, finished or not."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         instruction = add(ledger)
         event = ledger.decide_opening(instruction, LIMITS, START, offered=True)
         assert event is not None
@@ -147,10 +219,10 @@ def test_an_opening_is_decided_once(path: Path):
         assert ledger.decide_opening(instruction, LIMITS, START, offered=True) is None
         assert ledger.unfinished() == [instruction]
 
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         assert ledger.undecided() == []
         assert ledger.decide_opening(instruction, LIMITS, START, offered=True) is None
-        ledger.finish('a1', 'done', SEND_BY)
+        ledger.finish('a1', 'done', START)
         assert ledger.unfinished() == []
         assert ledger.decide_opening(instruction, LIMITS, START, offered=True) is None
         assert kinds(ledger) == [Kind.CLAIMED, Kind.FINISHED]
@@ -158,7 +230,7 @@ def test_an_opening_is_decided_once(path: Path):
 
 def test_an_opening_whose_file_is_gone_waits_and_expires(path: Path):
     """Taking the file away withdraws an opening order that was not sent."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         instruction = add(ledger)
         assert ledger.decide_opening(instruction, LIMITS, START, offered=False) is None
         ledger.decide_opening(instruction, LIMITS, SEND_BY, offered=False)
@@ -168,7 +240,7 @@ def test_an_opening_whose_file_is_gone_waits_and_expires(path: Path):
 
 def test_a_skipped_opening_stays_skipped(path: Path):
     """Also when there would be room for it later."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         instruction = add(ledger)
         small = Limits(Decimal(1), Decimal(1), 1)
         event = ledger.decide_opening(instruction, small, START, offered=True)
@@ -182,9 +254,32 @@ def test_a_skipped_opening_stays_skipped(path: Path):
         assert ledger.unfinished() == []
 
 
+def test_a_clock_that_went_back_decides_nothing_in_a_later_process(path: Path):
+    """A new instruction is not claimed at a time the ledger has seen pass."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, SEND_BY + SECOND, offered=True)
+        assert kinds(ledger) == [Kind.EXPIRED]
+
+    back = SEND_BY - SECOND
+    content = raw('b1', symbol=symbol(1))
+    instruction = read_instruction(content)
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        with pytest.raises(ClockWentBackError, match='before 2026-03-03 09:20:01 EST'):
+            ledger.observe(back)
+        with pytest.raises(ClockWentBackError):
+            ledger.offer(instruction, content, back)
+        ledger.offer(instruction, content, SEND_BY + SECOND)
+        with pytest.raises(ClockWentBackError):
+            ledger.decide_opening(instruction, LIMITS, back, offered=True)
+        assert kinds(ledger, 'b1') == []
+
+        ledger.decide_opening(instruction, LIMITS, SEND_BY + SECOND, offered=True)
+        assert kinds(ledger, 'b1') == [Kind.EXPIRED]
+
+
 def test_only_a_claimed_instruction_can_be_finished(path: Path):
     """Nothing was opened otherwise."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         add(ledger)
 
         with pytest.raises(InstructionLedgerError, match='was not claimed'):
@@ -193,7 +288,7 @@ def test_only_a_claimed_instruction_can_be_finished(path: Path):
 
 def test_a_time_without_a_zone_is_refused(path: Path):
     """Nothing is recorded with it."""
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         with pytest.raises(ValueError, match='time zone'):
             ledger.refuse('b.json', b'', 'why', START.replace(tzinfo=None))
 
@@ -203,14 +298,14 @@ def test_a_time_without_a_zone_is_refused(path: Path):
 def test_claims_made_at_the_same_time_stay_within_the_limits(path: Path):
     """The limits are read and the claim written in one step."""
     names = ['a1', 'b1', 'c1', 'd1', 'e1', 'f1']
-    with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         for name in names:
             add(ledger, name)
     limits = Limits(Decimal(1000), Decimal(100_000), 2)
 
     def claim(name: str) -> Kind | None:
-        content = raw(name, symbol=f'AAAA {name[0].upper()}')
-        with closing(InstructionLedger.open(path, ACCOUNT)) as ledger:
+        content = raw(name, symbol=symbol(ord(name[0]) - ord('a')))
+        with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
             event = ledger.decide_opening(
                 read_instruction(content), limits, START, offered=True
             )
