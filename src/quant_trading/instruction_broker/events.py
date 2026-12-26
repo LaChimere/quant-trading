@@ -21,8 +21,8 @@ class Messages:
         self.client_id = client_id
         self.events: list[OrderEvent] = []
         self.own_ids: set[int] = set()
-        self.open_rows: list[Trade] = []
-        self.statuses: dict[tuple[int, int], OrderStatus] = {}
+        self.updates: list[Trade | OrderStatus] = []
+        self.system_errors: list[Problem] = []
 
     def since(self, start: int, order_id: int) -> tuple[OrderEvent, ...]:
         """Select responses to one call, even if another order changed meanwhile."""
@@ -46,7 +46,7 @@ class Messages:
         ) -> None:
             if order.clientId == self.client_id:
                 self.own_ids.add(orderId)
-            self.open_rows.append(
+            self.updates.append(
                 Trade(
                     contract,
                     order,
@@ -92,7 +92,9 @@ class Messages:
                 whyHeld,
                 mktCapPrice,
             )
-            self.statuses[clientId, orderId] = OrderStatus(*values)
+            if clientId == self.client_id:
+                self.own_ids.add(orderId)
+            self.updates.append(OrderStatus(*values))
             self.events.append(
                 OrderEvent(
                     datetime.now(UTC),
@@ -113,7 +115,11 @@ class Messages:
             advancedOrderRejectJson: str,  # noqa: N803 - ib_async callback name
             errorTime: int = 0,  # noqa: N803 - ib_async callback name
         ) -> None:
-            if reqId in self.own_ids:
+            if reqId == -1:
+                self.system_errors.append(
+                    Problem(errorCode, errorString, advancedOrderRejectJson)
+                )
+            elif reqId in self.own_ids:
                 self.events.append(
                     OrderEvent(
                         datetime.now(UTC),

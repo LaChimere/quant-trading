@@ -15,18 +15,19 @@ from ib_async import (
     ContractDetails,
     Execution,
     ExecutionFilter,
-    NewsProvider,
     Order,
     OrderState,
     RequestError,
     StartupFetchNONE,
+    util,
 )
 
 from quant_trading.broker.ib import Connection
-from quant_trading.broker.port import BrokerError
+from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
 from quant_trading.instruction_broker.ib import paper_broker
 from quant_trading.instruction_broker.port import (
     Availability,
+    Outcome,
     Problem,
     ReadError,
     Request,
@@ -225,7 +226,7 @@ def test_contract_must_match(gateway: Gateway, kind: str, fields: dict[str, Any]
     ]
     with (
         paper_broker(CONNECTION, gateway=gateway.ib) as broker,
-        pytest.raises(BrokerError, match='common stock'),
+        pytest.raises(BrokerError, match=next(iter(fields), 'stockType')),
     ):
         broker.resolve(*LISTING)
 
@@ -288,6 +289,7 @@ def test_error_hold_and_late_status(gateway: Gateway):
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         broker.resolve(*LISTING)
         reply = broker.place(replace(REQUEST, side=Side.SELL))
+        assert reply.outcome == Outcome.HELD
         warning, held = reply.events
         assert warning.error == Problem(404, 'searching')
         assert (held.status, held.why_held, held.filled) == (
@@ -334,6 +336,8 @@ def test_rejection_does_not_stop_another_order(gateway: Gateway):
     )
     assert error.error == Problem(201, 'refused', '{"detail":"x"}')
     assert [event.status for event in accepted.events] == ['Submitted']
+    assert rejected.outcome == Outcome.REJECTED
+    assert accepted.outcome == Outcome.ACCEPTED
     assert accepted.order_id != rejected.order_id
 
 
@@ -344,6 +348,7 @@ def test_transport_loss_and_silence_are_unknown(gateway: Gateway):
         broker.resolve(*LISTING)
         lost = broker.place(REQUEST)
         silent = broker.place(replace(REQUEST, order_ref='other'))
+    assert lost.outcome == silent.outcome == Outcome.UNKNOWN
     assert lost.transport_error == 'ConnectionError'
     assert not lost.events
     assert not silent.events
@@ -379,7 +384,7 @@ def test_hold_and_fill_are_fresh(gateway: Gateway):
         (second,) = broker.open_orders()
         assert (second.order.status, second.why_held, second.order.filled_quantity) == (
             'PreSubmitted',
-            '',
+            None,
             None,
         )
         with pytest.raises(BrokerError, match='cancel'):
@@ -416,6 +421,7 @@ def test_cancel_returns_the_broker_status(gateway: Gateway):
         (own,) = broker.open_orders()
         result = broker.cancel(own)
         assert [event.status for event in result.events] == ['Cancelled']
+        assert result.outcome == Outcome.ACCEPTED
         assert result.order_ref == own.order.order_ref
 
 
@@ -445,6 +451,7 @@ def test_cancel_reports_server_error_and_checks_account(gateway: Gateway):
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         (own,) = broker.open_orders()
         result = broker.cancel(own)
+        assert result.outcome == Outcome.REJECTED
         assert result.events[0].error == Problem(10148, 'cannot cancel')
         (own,) = broker.open_orders()
         gateway.ib.wrapper.accounts.append(ACCOUNT + '1')
@@ -462,7 +469,9 @@ def test_bars_are_for_exact_sessions(gateway: Gateway, monkeypatch: pytest.Monke
     monkeypatch.setattr(gateway.ib, 'reqHistoricalData', history)
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         stock = broker.resolve(*LISTING)
-        bars = broker.daily_bars(stock, through)
+        bars = broker.daily_bars(
+            stock, through, now=datetime(2025, 2, 14, 21, tzinfo=UTC)
+        )
         assert [row.day for row in bars] == days[-22:-1]
         assert bars[-1].volume == D('123.75')
         args = history.call_args.kwargs
@@ -473,10 +482,10 @@ def test_bars_are_for_exact_sessions(gateway: Gateway, monkeypatch: pytest.Monke
         )
         rows[-2].volume = None
         with pytest.raises(BrokerError, match='volume'):
-            broker.daily_bars(stock, through)
+            broker.daily_bars(stock, through, now=datetime(2025, 2, 14, 21, tzinfo=UTC))
         del rows[-2]
         with pytest.raises(BrokerError, match='sessions'):
-            broker.daily_bars(stock, through)
+            broker.daily_bars(stock, through, now=datetime(2025, 2, 14, 21, tzinfo=UTC))
 
 
 def test_ticks_and_unsubscribe(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
@@ -509,18 +518,25 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     """Record stream errors even when ib_async removes the subscription."""
     subscribe = Mock()
     monkeypatch.setattr(gateway.ib.client, 'reqMktData', subscribe)
+    cancel = Mock(wraps=gateway.ib.cancelMktData)
+    monkeypatch.setattr(gateway.ib, 'cancelMktData', cancel)
     monkeypatch.setattr(gateway.ib.client, 'cancelMktData', Mock())
 
     def refuse(timeout: float) -> bool:
         assert timeout > 0
+        assert gateway.wait.call_count == 1
         gateway.ib.wrapper.error(
             subscribe.call_args.args[0], 354, 'no subscription', ''
         )
-        return False
+        return True
 
     gateway.wait.side_effect = refuse
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
         quote = broker.availability(broker.resolve(*LISTING))
+        assert broker.events() == ()
+        assert broker.system_errors() == ()
+    gateway.wait.assert_called_once()
+    cancel.assert_not_called()
     assert quote.errors == (Problem(354, 'no subscription'),)
 
 
@@ -566,18 +582,309 @@ def test_commission_pairing(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     ]
 
 
-def test_news_and_fee_read_errors(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+def test_fee_read_errors(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     """Keep broker text in the private result, away from tracebacks."""
-    monkeypatch.setattr(
-        gateway.ib, 'reqNewsProviders', lambda: [NewsProvider('TEST', 'Test provider')]
-    )
     history = Mock(side_effect=RequestError(5, 162, 'raw response'))
     monkeypatch.setattr(gateway.ib, 'reqHistoricalData', history)
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
-        assert broker.news_providers() == {'TEST': 'Test provider'}
         stock = broker.resolve(*LISTING)
         with pytest.raises(ReadError) as caught:
             broker.history(stock, 'FEE_RATE')
     assert history.call_args.kwargs['whatToShow'] == 'FEE_RATE'
     assert caught.value.problem == Problem(162, 'raw response')
     assert 'raw response' not in str(caught.value)
+
+
+def test_overlapping_live_and_list_rows(gateway: Gateway):
+    """An overlapping update and the snapshot identify the same order."""
+    gateway.rows = [listed(), replace(listed(), totalQuantity=D(11))]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        (row,) = broker.open_orders()
+        assert row.order.quantity == 11
+        assert row.order.filled_quantity == 1
+        assert [event.filled for event in broker.events()] == [None, D(1), None, D(1)]
+        broker.cancel(row)
+    gateway.cancel.assert_called_once()
+
+
+@pytest.mark.parametrize('number', [0, -1])
+def test_manual_orders_keep_separate_statuses(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, number: int
+):
+    """Two manual orders can share the API id without sharing a hold."""
+    first = replace(listed(0), orderId=number, permId=71)
+    second = replace(first, permId=72)
+
+    def snapshot() -> None:
+        for order in (first, second, listed()):
+            gateway.ib.wrapper.openOrder(
+                order.orderId, CONTRACT, order, OrderState(status='PreSubmitted')
+            )
+        gateway.status(second, 'Submitted')
+        gateway.status(first, 'PreSubmitted', 'locate')
+        gateway.status(listed(), 'Submitted')
+        gateway.ib.wrapper.openOrderEnd()
+
+    monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        manual, other, own = broker.open_orders()
+        assert (manual.order.order_id, manual.order.perm_id, manual.why_held) == (
+            number,
+            71,
+            'locate',
+        )
+        assert (other.order.perm_id, other.order.status, other.why_held) == (
+            72,
+            'Submitted',
+            '',
+        )
+        assert own.order.client_id == CLIENT
+        broker.cancel(own)
+    gateway.cancel.assert_called_once()
+
+
+def test_latest_row_does_not_inherit_a_previous_hold(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """An overlapping live row can have a status the later snapshot lacks."""
+
+    def snapshot() -> None:
+        wrapper = gateway.ib.wrapper
+        wrapper.openOrder(51, CONTRACT, listed(), OrderState(status='PreSubmitted'))
+        gateway.status(listed(), 'PreSubmitted', 'locate')
+        wrapper.openOrder(51, CONTRACT, listed(), OrderState(status='Submitted'))
+        wrapper.openOrderEnd()
+
+    monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        (row,) = broker.open_orders()
+        assert row.order.status == 'Submitted'
+        assert row.why_held is None
+        assert row.order.filled_quantity is None
+
+
+def test_conflicting_permanent_ids_fail_both_lists(gateway: Gateway):
+    """The same API id must not name two distinct orders of this client."""
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        (own,) = broker.open_orders()
+        gateway.rows.append(replace(listed(), permId=99))
+        with pytest.raises(BrokerError, match='conflicting'):
+            broker.open_orders()
+        with pytest.raises(BrokerError, match='conflicting'):
+            broker.listed_orders()
+        with pytest.raises(BrokerError, match='cancel'):
+            broker.cancel(own)
+    gateway.cancel.assert_not_called()
+
+
+def test_open_and_status_reach_library(gateway: Gateway):
+    """The adapter must preserve ib_async's openOrder and orderStatus handling."""
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.open_orders()
+        trade = gateway.ib.wrapper.trades[CLIENT, 51]
+        assert trade.serverOrder is not None
+        assert trade.serverOrder.orderRef == 'listed'
+        assert gateway.ib.wrapper.permId2Trade[53] is trade
+        assert trade.orderStatus.whyHeld == 'locate'
+        assert trade.orderStatus.filled == D(1)
+        assert trade.orderStatus.status == 'Submitted'
+
+
+def test_cancel_list_tolerates_fractional_manual_order(gateway: Gateway):
+    """Reconciliation remains strict while the cancel path can reach a held order."""
+    gateway.rows = [
+        replace(listed(0), orderId=0, permId=78, totalQuantity=D('0.5')),
+        listed(),
+    ]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        with pytest.raises(BrokerError, match='whole number'):
+            broker.open_orders()
+        manual, own = broker.listed_orders()
+        with pytest.raises(BrokerError, match='cancel'):
+            broker.cancel(manual)
+        broker.cancel(own)
+        gateway.rows[0].account = ACCOUNT + '1'
+        with pytest.raises(BrokerError, match='account'):
+            broker.listed_orders()
+    gateway.cancel.assert_called_once()
+    assert gateway.cancel.call_args.args[0] == 51
+
+
+@pytest.mark.parametrize('terminal', ['Filled', 'Cancelled', 'ApiCancelled'])
+def test_terminal_update_during_open_read(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, terminal: str
+):
+    """A live completion during a read must not count as a working order."""
+
+    def snapshot() -> None:
+        gateway.ib.wrapper.openOrder(
+            51, CONTRACT, listed(), OrderState(status='Submitted')
+        )
+        gateway.status(listed(), terminal)
+        gateway.ib.wrapper.openOrderEnd()
+
+    monkeypatch.setattr(gateway.ib.client, 'reqAllOpenOrders', snapshot)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        assert broker.open_orders() == []
+        assert broker.listed_orders() == []
+        assert broker.events()[-1].status == terminal
+
+
+def test_completion_after_cancel_needs_new_connection(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify stale completion detection against the library's actual order cache."""
+
+    def completions(_api_only: object) -> None:
+        gateway.ib.wrapper.completedOrder(
+            CONTRACT, listed(), OrderState(completedStatus='Cancelled')
+        )
+        gateway.ib.wrapper.completedOrdersEnd()
+
+    monkeypatch.setattr(gateway.ib.client, 'reqCompletedOrders', completions)
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        (own,) = broker.listed_orders()
+        broker.cancel(own)
+        with pytest.raises(StaleCompletedOrderError):
+            broker.completed_orders()
+    gateway = Gateway(monkeypatch)
+    monkeypatch.setattr(gateway.ib.client, 'reqCompletedOrders', completions)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as fresh:
+        assert fresh.completed_orders()[0].status == 'Cancelled'
+
+
+def test_wait_events_drives_late_callbacks(gateway: Gateway):
+    """Run a real event loop turn after the first message has returned."""
+
+    def first(timeout: float) -> bool:
+        assert timeout > 0
+        order = gateway.last
+        gateway.status(order, 'PreSubmitted')
+        loop = util.getLoop()
+        loop.call_soon(gateway.ib.wrapper.error, order.orderId, 404, 'pending', '')
+        loop.call_soon(gateway.status, order, 'PreSubmitted', 'locate')
+        return True
+
+    gateway.wait.side_effect = first
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        reply = broker.place(REQUEST)
+        assert reply.outcome == Outcome.ACCEPTED
+        assert broker.events() == reply.events
+        error, held = broker.wait_events(0)
+        assert error.error == Problem(404, 'pending')
+        assert held.why_held == 'locate'
+        assert broker.events() == (*reply.events, error, held)
+        assert broker.wait_events(0) == ()
+
+
+def test_system_errors_and_reconnected_order(gateway: Gateway):
+    """Separate session messages and recognize a prior order from its status."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        gateway.ib.wrapper.error(-1, 1100, 'lost', '')
+        gateway.status(listed(), 'Inactive')
+        gateway.ib.wrapper.error(51, 201, 'rejected', '')
+        assert broker.system_errors() == (Problem(1100, 'lost'),)
+        status, error = broker.events()
+        assert status.status == 'Inactive'
+        assert error.error == Problem(201, 'rejected')
+
+
+def test_same_order_number_different_client(gateway: Gateway):
+    """Ignore a foreign status when waiting for our own submission."""
+
+    def respond(timeout: float) -> bool:
+        assert timeout > 0
+        if gateway.wait.call_count == 1:
+            gateway.status(replace(gateway.last, clientId=CLIENT + 1), 'Filled')
+        else:
+            gateway.status(gateway.last, 'Submitted')
+        return True
+
+    gateway.wait.side_effect = respond
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        reply = broker.place(REQUEST)
+        assert [event.status for event in reply.events] == ['Submitted']
+        assert [event.client_id for event in broker.events()] == [CLIENT + 1, CLIENT]
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [None, ValueError('invalid wire field'), ConnectionError('connection lost')],
+)
+def test_duplicate_reference_after_uncertain_submission(
+    gateway: Gateway, failure: Exception | None
+):
+    """A silent or failed submission consumes its reference before the write."""
+    gateway.place.side_effect = failure
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        reply = broker.place(REQUEST)
+        assert reply.transport_error == (type(failure).__name__ if failure else '')
+        assert reply.outcome == Outcome.UNKNOWN
+        with pytest.raises(BrokerError, match='reference'):
+            broker.place(REQUEST)
+    gateway.place.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ('code', 'expected'),
+    [(399, Outcome.UNKNOWN), (404, Outcome.HELD), (201, Outcome.REJECTED)],
+)
+def test_first_error_outcome(gateway: Gateway, code: int, expected: Outcome):
+    """A warning alone never proves a rejection."""
+
+    def respond(timeout: float) -> bool:
+        assert timeout > 0
+        gateway.ib.wrapper.error(gateway.last.orderId, code, 'answer', '')
+        return True
+
+    gateway.wait.side_effect = respond
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        assert broker.place(REQUEST).outcome == expected
+
+
+def test_callback_wait_budgets(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """The caller can shorten callback waits without extending the connection limit."""
+    monkeypatch.setattr(gateway.ib.client, 'reqMktData', Mock())
+    monkeypatch.setattr(gateway.ib.client, 'cancelMktData', Mock())
+    gateway.rows = [listed()]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        broker.availability(STOCK, wait_seconds=0)
+        broker.place(REQUEST, wait_seconds=0.25)
+        (row,) = broker.listed_orders()
+        broker.cancel(row, wait_seconds=5)
+        first, second = gateway.wait.call_args_list
+        assert 0 < first.kwargs['timeout'] <= 0.25
+        assert 0 < second.kwargs['timeout'] <= CONNECTION.request_seconds
+        with pytest.raises(ValueError, match='wait'):
+            broker.place(replace(REQUEST, order_ref='invalid'), wait_seconds=-1)
+    gateway.place.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ('day', 'hour'), [(date(2025, 2, 14), 21), (date(2025, 7, 3), 17)]
+)
+def test_daily_bars_require_closed_session(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, day: date, hour: int
+):
+    """Observe the exchange close in winter and on an early summer close."""
+    from datetime import timedelta
+
+    close = datetime.combine(day, datetime.min.time(), tzinfo=UTC) + timedelta(
+        hours=hour
+    )
+    sessions = exchange_sessions(day - timedelta(days=50), day)
+    rows = [BarData(session.day, D(1), D(1), D(1), D(1), D(0)) for session in sessions]
+    monkeypatch.setattr(gateway.ib, 'reqHistoricalData', Mock(return_value=rows))
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        stock = broker.resolve(*LISTING)
+        with pytest.raises(BrokerError, match='closed'):
+            broker.daily_bars(stock, day, now=close - timedelta(microseconds=1))
+        assert broker.daily_bars(stock, day, now=close)[-1].day == day

@@ -1,6 +1,7 @@
 """The account and order records available to the paper instruction runner."""
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -10,10 +11,21 @@ lazy from decimal import Decimal
 from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import require_shares
 from quant_trading.orders.planning import Side
-lazy from quant_trading.broker.port import BrokerExecution, BrokerOrder
+lazy from quant_trading.broker.port import BrokerExecution, BrokerOrder, ListedOrder
 lazy from quant_trading.run.schedule import exchange_sessions
 
 _SESSIONS = 21
+_REJECTED = 201
+_LOCATING = 404
+FINISHED = frozenset({'Filled', 'Cancelled', 'ApiCancelled'})
+
+
+def wait_budget(seconds: float) -> float:
+    """Bound event processing. Zero asks for an immediate result."""
+    if not math.isfinite(seconds) or seconds < 0:
+        message = 'wait time must be finite and nonnegative'
+        raise ValueError(message)
+    return seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,11 +48,20 @@ class DailyBar:
     low: Decimal | None
     close: Decimal | None
     volume: Decimal | None
+    """Raw Gateway units, which may be shares or lots. No conversion is applied."""
 
 
-def recent_bars(history: list[DailyBar], through: date) -> list[DailyBar]:
+def recent_bars(
+    history: list[DailyBar], through: date, *, now: datetime
+) -> list[DailyBar]:
     """Require one complete trade bar for each recent exchange session."""
     sessions = exchange_sessions(through - timedelta(days=60), through)
+    if now.utcoffset() is None:
+        message = 'the current time needs a time zone'
+        raise BrokerError(message)
+    if not sessions or sessions[-1].day != through or now < sessions[-1].closes:
+        message = 'the requested day must be a closed trading session'
+        raise BrokerError(message)
     days = [session.day for session in sessions[-_SESSIONS:]]
     bars = [bar for bar in history if days[0] <= bar.day <= through]
     if [bar.day for bar in bars] != days or len(days) != _SESSIONS:
@@ -133,20 +154,49 @@ class OrderEvent:
     client_id: int
     order_id: int
     status: str = ''
-    why_held: str = ''
+    why_held: str | None = None
     perm_id: int = 0
     filled: Decimal | None = None
+    """Cumulative shares. Repeated statuses are common. Count fills by execution id."""
     warning: str = ''
     reject_reason: str = ''
     error: Problem | None = None
 
 
+class Outcome(StrEnum):
+    """Provisional evidence for this request, never permission to resend."""
+
+    UNKNOWN = 'unknown'
+    ACCEPTED = 'accepted'
+    HELD = 'held'
+    REJECTED = 'rejected'
+
+
+def _outcome(events: tuple[OrderEvent, ...], *, cancelling: bool) -> Outcome:
+    codes = {event.error.code for event in events if event.error}
+    if cancelling:
+        if codes & {10147, 10148}:
+            return Outcome.REJECTED
+        if any(event.status in {'Cancelled', 'ApiCancelled'} for event in events):
+            return Outcome.ACCEPTED
+        return Outcome.UNKNOWN
+    if _REJECTED in codes or any(event.reject_reason for event in events):
+        return Outcome.REJECTED
+    if _LOCATING in codes or any(event.why_held for event in events):
+        return Outcome.HELD
+    if any(event.status in {'Submitted', 'PreSubmitted', 'Filled'} for event in events):
+        return Outcome.ACCEPTED
+    return Outcome.UNKNOWN
+
+
 @dataclass(frozen=True, slots=True)
 class Reply:
-    """Events received by return time. Silence leaves the outcome unknown.
+    """The first message can end the wait, even if it is only a warning.
 
-    A warning can precede a status. A cancel request needs separate confirmation.
-    Never resend on silence or a transport failure.
+    The outcome describes this request at return time. A rejected cancel
+    can leave a working order. Use wait_events for later messages and a new
+    connection to confirm the final state. Never resend on silence or a
+    transport failure.
     """
 
     order_ref: str
@@ -154,6 +204,15 @@ class Reply:
     order_id: int
     events: tuple[OrderEvent, ...]
     transport_error: str = ''
+    cancelling: bool = False
+    outcome: Outcome = field(init=False, default=Outcome.UNKNOWN)
+
+    def __post_init__(self) -> None:
+        """Leave a transport failure unknown even when a callback raced it."""
+        if not self.transport_error:
+            object.__setattr__(
+                self, 'outcome', _outcome(self.events, cancelling=self.cancelling)
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +220,8 @@ class WorkingOrder:
     """One row from the latest open-order request and its hold reason."""
 
     order: BrokerOrder
-    why_held: str
+    why_held: str | None
+    """None means no status message. An empty string means IB reported no hold."""
 
 
 class ProbeReader(Protocol):
@@ -176,7 +236,9 @@ class ProbeReader(Protocol):
         """Require exactly one matching common stock."""
         ...
 
-    def availability(self, stock: Stock) -> Availability:
+    def availability(
+        self, stock: Stock, *, wait_seconds: float | None = None
+    ) -> Availability:
         """Read both borrow ticks within the request timeout."""
         ...
 
@@ -186,15 +248,18 @@ class ProbeReader(Protocol):
         """Return raw daily observations for the probe, including incomplete rows."""
         ...
 
-    def news_providers(self) -> dict[str, str]:
-        """Return the provider codes and names available on this connection."""
-        ...
-
 
 class InstructionBroker(ProbeReader, Protocol):
-    """One checked paper session. The caller serializes requests under its run lock."""
+    """One checked session. Serialize requests under the run lock.
 
-    def daily_bars(self, stock: Stock, through: date) -> list[DailyBar]:
+    Set the connection's request timeout to fit the remaining deadline,
+    including the account check before each write. The optional wait_seconds
+    limits individual callback waits for orders, borrow ticks and commissions.
+    """
+
+    def daily_bars(
+        self, stock: Stock, through: date, *, now: datetime
+    ) -> list[DailyBar]:
         """Require the last 21 exchange sessions through the given closed day."""
         ...
 
@@ -202,26 +267,52 @@ class InstructionBroker(ProbeReader, Protocol):
         """Return signed quantities by contract id."""
         ...
 
-    def executions(self) -> list[Execution]:
+    def executions(self, *, wait_seconds: float | None = None) -> list[Execution]:
         """Return each execution, commission and fees, and currency. None means missing."""
         ...
 
     def open_orders(self) -> list[WorkingOrder]:
-        """Read orders of all clients."""
+        """Read strict rows for reconciliation. Check status before acting.
+
+        Filled and cancelled orders can arrive during a request and are excluded.
+        An Inactive row alone cannot prove rejection.
+        """
+        ...
+
+    def listed_orders(self) -> list[ListedOrder]:
+        """Read minimal cancel identities even when an unrelated quantity is unusable."""
         ...
 
     def completed_orders(self) -> list[BrokerOrder]:
-        """Read completions, subject to the broker's stale-record checks."""
+        """Use a new connection after cancellation to confirm the terminal state.
+
+        A completion seen open on this connection raises StaleCompletedOrderError.
+        Reconnect and read completions before requesting open orders.
+        """
         ...
 
-    def place(self, request: Request) -> Reply:
-        """Submit once and report the first responses for this order only."""
+    def place(self, request: Request, *, wait_seconds: float | None = None) -> Reply:
+        """Reject repeated references in this session. The ledger guards across sessions."""
         ...
 
-    def cancel(self, order: WorkingOrder) -> Reply:
-        """Request cancellation of an order from this client's latest list."""
+    def cancel(
+        self, order: WorkingOrder | ListedOrder, *, wait_seconds: float | None = None
+    ) -> Reply:
+        """Use this client's latest list and confirm on a new connection."""
         ...
 
     def events(self) -> tuple[OrderEvent, ...]:
-        """Return the connection's event history, including late replies."""
+        """Read the history so far. A reply may contain just the first message.
+
+        Only requests and wait_events drive the event loop. Calling events or
+        sleeping outside the broker cannot receive more messages.
+        """
+        ...
+
+    def wait_events(self, seconds: float) -> tuple[OrderEvent, ...]:
+        """Run the event loop for this interval and return new order messages."""
+        ...
+
+    def system_errors(self) -> tuple[Problem, ...]:
+        """Return session-wide IB messages separately from order callbacks."""
         ...

@@ -6,13 +6,15 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-lazy import pytest
+import pytest
 
+from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
 from quant_trading.instruction_broker.port import (
     Availability,
     DailyBar,
     InstructionBroker,
     OrderEvent,
+    Outcome,
     Problem,
     Request,
     Stock,
@@ -21,7 +23,7 @@ from quant_trading.instruction_broker.port import (
 from quant_trading.orders.planning import Side
 from tests.paper_tests import instructions
 from tests.paper_tests.common import Settings
-from tests.simulation.instruction_broker import SimulatedInstructions
+from tests.simulation.instruction_broker import SimulatedInstructions, SimulatedReply
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,7 +40,6 @@ def test_probe_records_partial_results(
     account = 'DU' + '0' * 6
     settings = Settings('test', 4002, 17, account)
     broker = SimulatedInstructions([STOCK])
-    broker.providers['TEST'] = 'Private test provider'
     broker.borrow[STOCK] = Availability(2, None, (Problem(354, 'private message'),))
     broker.bars[STOCK, 'TRADES'] = [
         DailyBar(date(2025, 1, 2), None, None, None, Decimal('2.10'), Decimal('711')),
@@ -62,7 +63,13 @@ def test_probe_records_partial_results(
     facts = json.loads(text)
     assert facts['single_paper_account_verified']
     assert facts['account_type'] == 'INDIVIDUAL'
-    assert facts['news_providers'] == broker.providers
+    assert set(facts) == {
+        'at',
+        'single_paper_account_verified',
+        'account_type',
+        'stocks',
+    }
+    assert path.stat().st_mode & 0o077 == 0
     missing, sample = facts['stocks']
     assert 'error' in missing
     assert 'error' in sample['FEE_RATE']
@@ -77,17 +84,19 @@ def test_probe_records_partial_results(
 def test_simulated_session():
     """The runner can inject a lost reply and a held order independently."""
     simulated = SimulatedInstructions([STOCK])
-    simulated.responses['quiet'] = []
-    simulated.responses['held'] = [
-        OrderEvent(
-            datetime.now(UTC),
-            0,
-            0,
-            'PreSubmitted',
-            'locate',
-            error=Problem(404, 'held'),
+    simulated.responses['quiet'] = SimulatedReply()
+    simulated.responses['held'] = SimulatedReply(
+        (
+            OrderEvent(
+                datetime.now(UTC),
+                0,
+                0,
+                'PreSubmitted',
+                'locate',
+                error=Problem(404, 'held'),
+            ),
         )
-    ]
+    )
     broker: InstructionBroker = simulated
     stock = broker.resolve(STOCK.symbol, STOCK.primary_exchange, STOCK.currency)
     quiet = broker.place(Request(stock, Side.BUY, 7, Timing.CLOSE, 'quiet'))
@@ -99,4 +108,110 @@ def test_simulated_session():
     assert order.order.order_id == held.order_id
     assert broker.cancel(order).events[0].status == 'Cancelled'
     assert not broker.open_orders()
+    with pytest.raises(StaleCompletedOrderError):
+        broker.completed_orders()
+    simulated.reconnect()
     assert broker.completed_orders()[0].order_ref == 'held'
+
+
+def test_probe_reports_reason(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """The owner can distinguish configuration failures without seeing private data."""
+    settings = Settings('test', 7497, 17, 'DU' + '0' * 6)
+    monkeypatch.setattr(instructions, 'load_settings', lambda: settings)
+    with pytest.raises(SystemExit) as stopped:
+        instructions.main(['ZQZX:NYSE'])
+    assert stopped.value.code == 1
+    error = capsys.readouterr().err
+    assert 'port 4002' in error
+    assert settings.account not in error
+
+
+def simulated_request(broker: SimulatedInstructions) -> Request:
+    """Qualify a fictional stock for one session."""
+    stock = broker.resolve(STOCK.symbol, STOCK.primary_exchange, STOCK.currency)
+    return Request(stock, Side.BUY, 3, Timing.OPEN, 'test')
+
+
+@pytest.mark.parametrize('failure', ['', 'ConnectionError'])
+def test_simulated_unacknowledged_arrival(failure: str):
+    """A silent order or broken connection can still leave an order at IB."""
+    broker = SimulatedInstructions([STOCK])
+    request = simulated_request(broker)
+    broker.responses['test'] = SimulatedReply(transport_error=failure, arrived=True)
+    reply = broker.place(request)
+    assert reply.outcome == Outcome.UNKNOWN
+    assert reply.transport_error == failure
+    with pytest.raises(BrokerError, match='reference'):
+        broker.place(request)
+    (order,) = broker.open_orders()
+    assert order.order.order_ref == 'test'
+    broker.pending.append(
+        OrderEvent(
+            datetime.now(UTC), reply.client_id, reply.order_id, 'PreSubmitted', 'locate'
+        )
+    )
+    assert not broker.events()
+    assert broker.wait_events(0)[0].why_held == 'locate'
+    assert broker.open_orders()[0].why_held == 'locate'
+
+
+@pytest.mark.parametrize(
+    ('response', 'outcome'),
+    [
+        (SimulatedReply(), Outcome.UNKNOWN),
+        (SimulatedReply(transport_error='ConnectionError'), Outcome.UNKNOWN),
+        (
+            SimulatedReply(
+                (OrderEvent(datetime.now(UTC), 0, 0, error=Problem(10148, 'refused')),)
+            ),
+            Outcome.REJECTED,
+        ),
+    ],
+)
+def test_simulated_cancel_can_fail(response: SimulatedReply, outcome: Outcome):
+    """No response, a refusal or a failed transport can leave the order working."""
+    broker = SimulatedInstructions([STOCK])
+    broker.place(simulated_request(broker))
+    broker.cancel_responses['test'] = response
+    (listed,) = broker.listed_orders()
+    reply = broker.cancel(listed)
+    assert reply.outcome == outcome
+    assert reply.transport_error == response.transport_error
+    assert broker.open_orders()[0].order.order_ref == 'test'
+
+
+def test_simulated_fill_during_cancel():
+    """A fill can beat the cancel and leave a stale completion."""
+    broker = SimulatedInstructions([STOCK])
+    broker.place(simulated_request(broker))
+    broker.cancel_responses['test'] = SimulatedReply(
+        (OrderEvent(datetime.now(UTC), 0, 0, 'Filled', filled=Decimal(3)),)
+    )
+    broker.cancel(broker.listed_orders()[0])
+    assert not broker.open_orders()
+    with pytest.raises(StaleCompletedOrderError):
+        broker.completed_orders()
+    broker.reconnect()
+    (row,) = broker.completed_orders()
+    assert (row.status, row.filled_quantity) == ('Filled', 3)
+    broker.stale_completions = True
+    with pytest.raises(StaleCompletedOrderError):
+        broker.completed_orders()
+
+
+def test_simulated_account_failure_closes_session():
+    """An account check failure ends the session and suppresses the cancel."""
+    broker = SimulatedInstructions([STOCK])
+    broker.place(simulated_request(broker))
+    order = broker.open_orders()[0]
+    broker.account_matches = False
+    with pytest.raises(BrokerError, match='account'):
+        broker.cancel(order)
+    broker.account_matches = True
+    with pytest.raises(BrokerError, match='connected'):
+        broker.open_orders()
+    assert not broker.cancelled
+    broker.reconnect()
+    assert broker.open_orders() == [order]

@@ -67,7 +67,6 @@ def probe(
         'at': datetime.now(UTC).isoformat(),
         'single_paper_account_verified': True,
         'account_type': reader.account_type,
-        'news_providers': _read(reader.news_providers),
         'stocks': [_sample(reader, symbol, exchange) for symbol, exchange in listings],
     }
     directory.mkdir(exist_ok=True)
@@ -95,8 +94,11 @@ def main(argv: list[str]) -> None:
         )
         with paper_broker(connection) as reader:
             path = probe(reader, args.listings, RESULTS)
-    except (PaperOnlyError, BrokerError, OSError) as error:
-        stop(f'paper probe stopped ({type(error).__name__})')
+    except (PaperOnlyError, BrokerError) as error:
+        stop(str(error))
+        return
+    except OSError as error:
+        stop(f'cannot write the probe file ({error.strerror or type(error).__name__})')
         return
     print(f'Wrote paper_results/{path.name}')
 
