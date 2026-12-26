@@ -10,12 +10,16 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ib_async import Order, OrderState
 
+from quant_trading.instruction_broker.port import SessionFault
 from quant_trading.instructions.journal import Journal, encode, locked
 from tests.simulation.instructions import ACCOUNT, CONFIG
 from tests.simulation.paper_commands import CONTRACT, OPEN, REDUCE, STOCK, Desk
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+LIVE = 'U' + '0' * 7
+"""An invented id of the live form."""
 
 
 @pytest.fixture
@@ -128,11 +132,219 @@ def test_config_blocks_before_connect(desk: Desk, old: str, new: str, reason: st
     assert not desk.connections
 
 
-@pytest.mark.parametrize('accounts', [[], [ACCOUNT + '1'], [ACCOUNT, ACCOUNT + '1']])
-def test_handshake(desk: Desk, accounts: list[str]):
-    """Reject any other set of managed accounts."""
+@pytest.mark.parametrize(
+    ('accounts', 'fault'),
+    [
+        ([], SessionFault.NO_ACCOUNT),
+        ([LIVE], SessionFault.NOT_PAPER),
+        ([ACCOUNT, LIVE], SessionFault.NOT_PAPER),
+        ([ACCOUNT + '1'], SessionFault.NOT_CONFIGURED),
+        ([ACCOUNT, ACCOUNT + '1'], SessionFault.EXTRA_ACCOUNT),
+    ],
+)
+def test_handshake(desk: Desk, accounts: list[str], fault: SessionFault):
+    """Reject any other set of managed accounts and say what is wrong with it."""
     desk.accounts = accounts
-    desk.run('open', str(desk.path), code=1, reason='configured')
+    for args in (('open', str(desk.path)), ('status',)):
+        result = desk.run(*args, code=1, reason='not exactly the configured one')
+        assert result['session_fault'] == fault
+        assert LIVE not in str(result)
+
+
+@pytest.mark.parametrize('accounts', [[], [ACCOUNT]])
+def test_unanswered_handshake(desk: Desk, accounts: list[str]):
+    """Keep the timeout's reason, and add that no account came if that was seen."""
+    desk.accounts = accounts
+    desk.unanswered = True
+    result = desk.run('status', code=1, reason='cannot connect to IB (TimeoutError)')
+    assert result.get('session_fault') == (
+        None if accounts else SessionFault.NO_ACCOUNT
+    )
+
+
+@pytest.mark.parametrize(
+    ('kind', 'fault'),
+    [
+        ('LIVE', SessionFault.TYPE_LIVE),
+        (' ', SessionFault.TYPE_MISSING),
+        (None, SessionFault.TYPE_MISSING),
+    ],
+)
+@pytest.mark.parametrize('recheck', [False, True])
+def test_account_type_fault(
+    desk: Desk, kind: str | None, fault: SessionFault, *, recheck: bool
+):
+    """Tell a live account type from a missing one, blank or without a row."""
+
+    def change(_wrapper: Any) -> None:
+        desk.kind = kind
+
+    if recheck:
+        desk.inject.side_effect = change
+    else:
+        desk.kind = kind
+    result = desk.run('open', str(desk.path), code=1)
+    assert desk.inject.call_count == recheck
+    assert result == {
+        'result': 'not_sent',
+        'reason': 'IB reports a missing or live account type',
+        'new_journal': True,
+        'session_fault': fault,
+    }
+
+
+def test_missing_type_keeps_an_earlier_fault(desk: Desk):
+    """A missing row does not hide what the program saw before it."""
+
+    def change(wrapper: Any) -> None:
+        desk.kind = None
+        wrapper.error(-1, 1100, ACCOUNT, '')
+
+    desk.inject.side_effect = change
+    reason = 'missing or live account type'
+    result = desk.run('open', str(desk.path), code=1, reason=reason)
+    desk.inject.assert_called_once()
+    assert result['session_fault'] == SessionFault.SERVER_LOST
+
+
+FAULTS: list[tuple[SessionFault, str, tuple[Any, ...]]] = [
+    (SessionFault.NO_ACCOUNT, 'managedAccounts', ('',)),
+    (SessionFault.NOT_PAPER, 'managedAccounts', (f'{ACCOUNT},{LIVE}',)),
+    (SessionFault.NOT_CONFIGURED, 'managedAccounts', (f'{ACCOUNT}1',)),
+    (SessionFault.EXTRA_ACCOUNT, 'managedAccounts', (f'{ACCOUNT},{ACCOUNT}1',)),
+    (SessionFault.UNNAMED_RECORD, 'updateAccountValue', ('Other', '0', 'USD', '')),
+    (SessionFault.OTHER_RECORD, 'updateAccountValue', ('Other', '0', 'USD', LIVE)),
+    (SessionFault.TYPE_MISSING, 'updateAccountValue', ('AccountType', '', '', ACCOUNT)),
+    (
+        SessionFault.TYPE_LIVE,
+        'updateAccountValue',
+        ('AccountType', 'LIVE', '', ACCOUNT),
+    ),
+    (SessionFault.SERVER_LOST, 'error', (-1, 1100, ACCOUNT, '')),
+    (SessionFault.SERVER_LOST, 'error', (-1, 2110, ACCOUNT, '')),
+    (SessionFault.SERVER_RESTORED, 'error', (-1, 1101, ACCOUNT, '')),
+    (SessionFault.SERVER_RESTORED, 'error', (-1, 1102, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 502, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 504, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 507, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 509, ACCOUNT, '')),
+    (SessionFault.API_ERROR, 'error', (-1, 1300, ACCOUNT, '')),
+    (SessionFault.CLOSED, 'closed', ()),
+]
+
+
+def test_fault_phrases():
+    """The operator reads these phrases. Each fault has its own, and a case below."""
+    assert {fault.name: fault.value for fault in SessionFault} == {
+        'NO_ACCOUNT': 'the Gateway reports no account',
+        'NOT_PAPER': 'the session has an account that is not a paper account',
+        'NOT_CONFIGURED': 'the configured account is not in this session',
+        'EXTRA_ACCOUNT': 'the session has more than the configured account',
+        'UNNAMED_RECORD': 'IB sent a record that names no account',
+        'OTHER_RECORD': (
+            'IB sent a record that names something other than the configured account'
+        ),
+        'TYPE_MISSING': 'IB reports no account type',
+        'TYPE_LIVE': 'IB reports a live account type',
+        'SERVER_LOST': 'the Gateway reported that it lost its connection to IB',
+        'SERVER_RESTORED': (
+            'the Gateway reported that its connection to IB was restored'
+        ),
+        'API_ERROR': 'the API connection to the Gateway failed',
+        'CLOSED': 'the API connection to the Gateway closed',
+    }
+    assert {fault for fault, _, _ in FAULTS} == set(SessionFault)
+
+
+@pytest.mark.parametrize(('fault', 'callback', 'values'), FAULTS)
+def test_session_fault(
+    desk: Desk, fault: SessionFault, callback: str, values: tuple[Any, ...]
+):
+    """Name the first cause beside the unchanged reason, without an account id."""
+
+    def end_session() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if callback != 'closed':
+            getattr(wrapper, callback)(*values)
+        # A disconnect that follows is an effect and must not hide the cause.
+        wrapper.ib.disconnectedEvent.emit()
+
+    desk.before_end.side_effect = end_session
+    result = desk.run('status', code=1)
+    desk.before_end.assert_called_once()
+    assert result == {
+        'result': 'not_sent',
+        'reason': 'paper session invalid',
+        'new_journal': True,
+        'leg_consumed': False,
+        'session_fault': fault,
+    }
+    assert ACCOUNT not in str(result)
+    assert LIVE not in str(result)
+
+
+def test_dropped_read_has_no_session_fault(desk: Desk):
+    """The field is optional: a read that fails keeps only its own reason."""
+
+    def drop() -> None:
+        wrapper: Any = desk.ib.wrapper
+        wrapper.error(-1, 1100, ACCOUNT, '')
+        raise ConnectionError
+
+    desk.before_end.side_effect = drop
+    result = desk.run('open', str(desk.path), code=1)
+    desk.before_end.assert_called_once()
+    assert result == {
+        'result': 'not_sent',
+        'reason': 'IB read failed (ConnectionError)',
+        'new_journal': True,
+    }
+
+
+@pytest.mark.parametrize(
+    ('status', 'hold', 'result'),
+    [
+        ('', None, 'held'),
+        ('Submitted', '', 'accepted'),
+        ('PreSubmitted', '', 'accepted'),
+        ('PreSubmitted', 'locate', 'held'),
+        ('PendingSubmit', '', 'unknown'),
+    ],
+)
+def test_working_order_after_404(
+    desk: Desk, status: str, hold: str | None, result: str
+):
+    """Only an explicitly empty hold reason ends the hold that error 404 reports."""
+    desk.reply = ''
+
+    def report(wrapper: Any) -> None:
+        order = desk.placed[-1]
+        wrapper.error(order.orderId, 404, 'locate', '')
+        wrapper.openOrder(
+            order.orderId, CONTRACT, order, OrderState(status='Submitted')
+        )
+        if hold is not None:
+            desk.hold = hold
+            desk.status(order, status)
+
+    desk.after.side_effect = report
+    code = 3 if result == 'unknown' else 0
+    assert desk.run('open', str(desk.path), code=code, writes=1)['result'] == result
+    desk.after.assert_called_once()
+
+
+def test_session_fault_after_dispatch(desk: Desk):
+    """Show the cause of an unknown result, and keep the journal's rows as they were."""
+
+    def lose(wrapper: Any) -> None:
+        wrapper.error(-1, 1100, ACCOUNT, '')
+
+    desk.after.side_effect = lose
+    result = desk.run('open', str(desk.path), code=3, writes=1)
+    desk.after.assert_called_once()
+    assert result['result'] == 'unknown'
+    assert result['session_fault'] == SessionFault.SERVER_LOST
+    assert 'session_fault' not in desk.journal.read_text()
 
 
 @pytest.mark.parametrize(
@@ -434,6 +646,7 @@ def test_final_read(desk: Desk, command: str, change: str):
     if command == 'reduce':
         desk.positions = {901: 4}
         desk.now = desk.now.replace(hour=10)
+    desk.inject.reset_mock()
     desk.inject.side_effect = partial(_inject, desk, change)
     args = (
         REDUCE
@@ -445,7 +658,9 @@ def test_final_read(desk: Desk, command: str, change: str):
         if change in {'position', 'order', 'execution'}
         else 'session invalid'
     )
-    desk.run(*args, code=1, reason=reason)
+    result = desk.run(*args, code=1, reason=reason)
+    desk.inject.assert_called_once()
+    assert ('session_fault' in result) == (reason == 'session invalid')
 
 
 @pytest.mark.parametrize('action', ['open', 'close'])
@@ -1060,6 +1275,7 @@ def test_loss_codes(desk: Desk, lost: int):
 
     desk.inject.side_effect = interrupt
     desk.run('open', str(desk.path), code=1, reason='session invalid')
+    desk.inject.assert_called_once()
 
 
 def test_not_before_is_inclusive(desk: Desk):

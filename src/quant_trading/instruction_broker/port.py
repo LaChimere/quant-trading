@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass, field
 from datetime import timedelta
-from enum import StrEnum
+from enum import StrEnum, unique
 from typing import Literal, Protocol
 lazy from datetime import date, datetime
 lazy from decimal import Decimal
@@ -89,6 +89,34 @@ class Problem:
     code: int
     message: str
     advanced: str = ''
+
+
+@unique
+class SessionFault(StrEnum):
+    """What made a paper session invalid. Fixed phrases, safe to print."""
+
+    NO_ACCOUNT = 'the Gateway reports no account'
+    NOT_PAPER = 'the session has an account that is not a paper account'
+    NOT_CONFIGURED = 'the configured account is not in this session'
+    EXTRA_ACCOUNT = 'the session has more than the configured account'
+    UNNAMED_RECORD = 'IB sent a record that names no account'
+    OTHER_RECORD = (
+        'IB sent a record that names something other than the configured account'
+    )
+    TYPE_MISSING = 'IB reports no account type'
+    TYPE_LIVE = 'IB reports a live account type'
+    SERVER_LOST = 'the Gateway reported that it lost its connection to IB'
+    SERVER_RESTORED = 'the Gateway reported that its connection to IB was restored'
+    API_ERROR = 'the API connection to the Gateway failed'
+    CLOSED = 'the API connection to the Gateway closed'
+
+
+class SessionError(BrokerError):
+    """A session check failed. The fault is there when the program saw a cause."""
+
+    def __init__(self, message: str, fault: SessionFault | None = None) -> None:
+        super().__init__(message)
+        self.fault = fault
 
 
 class ReadError(BrokerError):
@@ -228,6 +256,7 @@ class Reply:
     events: tuple[OrderEvent, ...]
     transport_error: str = ''
     cancelling: bool = False
+    session_fault: SessionFault | None = field(default=None, kw_only=True)
     outcome: Outcome = field(init=False, default=Outcome.UNKNOWN)
 
     def __post_init__(self) -> None:

@@ -557,8 +557,22 @@ instructions only, owner, 2026-12-26). A durable journal entry consumes an
 instruction leg before submission, even on interruption. The separate
 `instructions --dry-run` still uses its own ledger.
 
+`session_fault` is an optional field of the output. It names, in a fixed phrase
+and never with an account id, the first event the program saw that made the
+session invalid. A second fault can follow it unseen. A session can also end
+without the field: when the connection drops while a list is read, when it
+closes before the account summary times out, or when the reply cannot be
+written to the journal. Then only `reason` says what failed. An `unknown`
+reply can carry the field without a `reason`. `result`, `reason` and the exit
+codes do not depend on it.
+
 The last status in the reply determines the result unless IB explicitly
-rejects the request or the session fails. A changed snapshot stops submission.
+rejects the request or the session fails. After error 404, which
+means that IB is locating shares, the result stays `held` while IB sends only
+the order itself, without a hold reason. It becomes `accepted` when a later
+status is `Submitted` or `PreSubmitted` with an explicitly empty hold reason,
+and nothing was rejected or lost. Check with `status` whether the order is
+still held. A changed snapshot stops submission.
 Changes in the final gap before IB receives the request, malformed messages
 discarded by the library and concurrent trading in the same stock are
 outside this guarantee. Keep other
