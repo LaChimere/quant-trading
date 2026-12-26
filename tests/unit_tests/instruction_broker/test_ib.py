@@ -22,8 +22,13 @@ from ib_async import (
     util,
 )
 
-from quant_trading.broker.ib import Connection
-from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
+from quant_trading.broker.ib import Connection, IbBroker
+from quant_trading.broker.port import (
+    AccountSummary,
+    BrokerError,
+    StaleCompletedOrderError,
+)
+from quant_trading.instruction_broker.events import Messages
 from quant_trading.instruction_broker.ib import paper_broker
 from quant_trading.instruction_broker.port import (
     Availability,
@@ -62,6 +67,7 @@ class Gateway:
         ib.wrapper.clientId = CLIENT
         ib.wrapper.accounts = [ACCOUNT]
         self.types = ['INDIVIDUAL']
+        self.extra: list[tuple[str, str]] = []
         self.connect = Mock(return_value=ib)
         self.disconnect = Mock()
         self.wait = Mock(return_value=False)
@@ -91,6 +97,8 @@ class Gateway:
             wrapper.accountSummary(request_id, ACCOUNT, tag, '0', 'USD')
         for kind in self.types:
             wrapper.accountSummary(request_id, ACCOUNT, 'AccountType', kind, '')
+        for account, tag in self.extra:
+            wrapper.accountSummary(request_id, account, tag, '7', 'USD')
         wrapper.accountSummaryEnd(request_id)
 
     def _list(self) -> None:
@@ -177,6 +185,88 @@ def test_account_type_required(gateway: Gateway, types: list[str]):
     gateway.summary.assert_called_once()
     gateway.disconnect.assert_called_once()
     gateway.place.assert_not_called()
+
+
+TOTALS = [
+    ('All', '$LEDGER-CashBalance'),
+    ('All', '$LEDGER-NetLiquidationByCurrency'),
+]
+
+
+def test_ledger_totals_are_ignored(gateway: Gateway):
+    """IB's totals over all accounts end no session and change no figure."""
+
+    def read() -> tuple[str, AccountSummary]:
+        messages = Messages(CLIENT, ACCOUNT)
+        reads = IbBroker(
+            CONNECTION, gateway=gateway.ib, inspect_summary=messages.check_summary
+        )
+        reads.connect()
+        figures = reads.account_summary()
+        reads.disconnect()
+        assert not messages.invalid
+        with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+            broker.check_snapshot()
+            return broker.account_type, figures
+
+    without = read()
+    gateway.extra = TOTALS
+    assert read() == without
+
+
+@pytest.mark.parametrize(
+    ('account', 'tag'),
+    [
+        (ACCOUNT + '1', '$LEDGER-CashBalance'),
+        ('U' + '0' * 6, '$LEDGER-CashBalance'),
+        (ACCOUNT + '1', 'TotalCashValue'),
+        ('All', 'TotalCashValue'),
+        ('All', 'AccountType'),
+        ('All', 'CashBalance'),
+        ('All', '$ledger-CashBalance'),
+        ('All', ' $LEDGER-CashBalance'),
+        ('All', ''),
+        ('all', '$LEDGER-CashBalance'),
+        ('ALL', '$LEDGER-CashBalance'),
+        ('ALL ', '$LEDGER-CashBalance'),
+        ('All ', '$LEDGER-CashBalance'),
+        (' All', '$LEDGER-CashBalance'),
+        ('', '$LEDGER-CashBalance'),
+        (' ', '$LEDGER-CashBalance'),
+    ],
+)
+def test_other_summary_rows_end_session(gateway: Gateway, account: str, tag: str):
+    """Only the exact name and tag prefix of IB's totals are ignored."""
+    gateway.extra = [*TOTALS, (account, tag)]
+    with (
+        pytest.raises(BrokerError, match='session invalid'),
+        paper_broker(CONNECTION, gateway=gateway.ib),
+    ):
+        pytest.fail('must refuse')
+    gateway.disconnect.assert_called_once()
+    gateway.place.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ('callback', 'values'),
+    [
+        ('updateAccountValue', ('$LEDGER-CashBalance', '7', 'USD', 'All')),
+        ('accountUpdateMulti', (9, 'All', '', '$LEDGER-CashBalance', '7', 'USD')),
+        ('position', ('All', CONTRACT, D(1), D(1))),
+        ('managedAccounts', (f'{ACCOUNT},{ACCOUNT}1',)),
+        ('managedAccounts', (f'{ACCOUNT},All',)),
+    ],
+)
+def test_totals_are_ignored_only_in_the_summary(
+    gateway: Gateway, callback: str, values: tuple[Any, ...]
+):
+    """No other record may name anything but the configured account."""
+    gateway.extra = TOTALS
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.check_session()
+        getattr(gateway.ib.wrapper, callback)(*values)
+        with pytest.raises(BrokerError, match='session invalid'):
+            broker.check_session()
 
 
 def test_changed_account_ends_session(gateway: Gateway):

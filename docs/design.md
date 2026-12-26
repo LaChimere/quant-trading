@@ -548,6 +548,10 @@ gives the file format, limits and acceptance checks.
   submission details. A request alone does not establish cancellation.
 
 Each command holds the local lock and checks one paper account on port 4002.
+A record that names any other account ends the session. The one exception is
+IB's totals by currency in the account summary, sent under the account name
+`All` with tags that start with `$LEDGER-`. They are ignored and never read as
+the account's figures. An `All` row without that prefix still ends the session.
 It uses ib_async directly to see holds and refusals (D3 exception for paper
 instructions only, owner, 2026-12-26). A durable journal entry consumes an
 instruction leg before submission, even on interruption. The separate
