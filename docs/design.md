@@ -26,6 +26,7 @@
 | Broker | IBKR first; Schwab may come later |
 | MVP | ETFs only, one plumbing strategy, on the IBKR paper account and then the live account (D1, D15) |
 | Owner's location | Varies; the owner may be in any time zone. All times here are US Eastern (ET), and no step may need the owner at a fixed ET time (O1) |
+| Paper instructions | On the paper account only, the program may also carry out trade instructions prepared outside this repository, including short sales of individual US stocks, without regard to the instrument and frequency limits of this table (owner, 2026-12-26). The purpose is to test order handling and operations, not returns. The live account keeps the scope above |
 
 ## 2. Constraints
 
@@ -166,7 +167,7 @@
 
 - **Checks,** with limits in versioned configuration:
   - the instrument is on the program's list;
-  - every target is zero or more, and no sell is larger than the position IB reports, so the program never sells short;
+  - every target is zero or more, and no sell is larger than the position IB reports, so the program never sells short (the paper instructions of section 4.11 are the one exception);
   - order value is under the per-order cap, except a sell that takes a position to zero, and the order count is under a cap;
   - the order is at least the minimum trade size, except a sell that takes a position to zero;
   - projected cash after the batch, with a cash buffer, is not negative.
@@ -523,6 +524,17 @@ The Flex client and parser live in `quant_trading.broker.flex`. Recovery and com
   12. **Running it.** `settle` should run on the fill session's day, after the fill: the proof of reading 8 comes only from a batch that was closed from the API's executions, and the API has them on that day alone. An account whose orders are always settled a day late never gets the proof, and absence then always needs the owner. Step a ends before the comparison while any order is unfinished or needs the owner, so no batch is compared in such a command.
   13. **Paper verification, 2026-12-17.** The default Today query returned an empty `TradeConfirms` before the open. An explicit range for December 15 and 16 returned both executions. The references, execution ids, times, contracts, sides, quantities and prices matched the ledger. The sell had negative shares. The 30-day request returned four execution rows from November 17 through December 16. In a temporary ledger with simulated positions and no broker order or execution records, settlement recovered both orders from the real report. Each batch closed once and repeated settlement kept one copy of each fill. These observations cover one paper account and an execution-level query.
   14. **Open.** How IB reports corrections and summary rows, whether the previous day is always complete, whether a single matching execution suffices as proof and whether proof should expire after a query change.
+
+### 4.11 Paper instructions
+
+`python -m quant_trading instructions --config <file>` carries out instruction files on the paper account. An instruction names a stock, a share count, an opening order and the closing order that ends the position, each with its auction and a time after which it is not sent. The program does not know why an instruction was written.
+
+- **Paper only.** The port must be 4002, the account id must have the form of a paper account and be the only one the Gateway manages, and the account type must not be a live one. There is no live mode.
+- **Its own ledger.** Instructions do not use the ledger, the targets or the pre-trade checks of the rule. The two never run on one account at the same time; both take the account's run lock.
+- **Opening orders** are held to a limit per order and a limit on all short positions together. Each is sent at most once and never after its time. One whose shares cannot be borrowed is skipped, or cancelled before the cutoff, and recorded.
+- **Closing orders** are the program's own duty. It sends them from the fills it recorded, never for more than the position IB reports. No limit, expiry or stop holds them back.
+- **Submission** goes through ib_async and not through the Nautilus node, because the reason IB gives for holding or refusing an order is part of what is tested. This is an exception to D3 for this command only.
+- **What the paper account cannot show.** IBKR does not support auction orders on paper accounts and simulates fills from the top of the book ([IBKR FAQ](https://www.interactivebrokers.com/support/faq/content/limitations-paper-trading-account-35807733); b). Fills here are evidence of order handling, not of auction prices.
 
 ## 5. Decisions
 
