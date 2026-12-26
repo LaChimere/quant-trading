@@ -1,0 +1,154 @@
+"""Read the configuration of the `instructions` command (design section 4.11).
+
+It is a file of its own, apart from the rule's. Every value is required and
+unknown keys are refused. There is no mode but paper.
+"""
+
+import re
+import tomllib
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, cast
+lazy from collections.abc import Mapping
+lazy from pathlib import Path
+
+from quant_trading.instructions.limits import Limits
+from quant_trading.run.config import ConfigError, unignored_inside_a_working_copy
+from quant_trading.run.lock import lock_path
+
+PAPER_PORT = 4002
+"""The paper Gateway's port. No other is accepted, whatever listens there."""
+_PAPER_ACCOUNT = re.compile(r'DU[A-Z]?[0-9]{1,16}')
+_AMOUNT = re.compile(r'[0-9]{1,12}(\.[0-9]{1,6})?')
+_MAX_POSITIONS = 1000
+
+_ROOT = {'mode': str, 'account': dict, 'gateway': dict, 'paths': dict, 'limits': dict}
+_PATHS = {'instructions': str, 'ledger': str, 'locks': str}
+_LIMITS = {'per_order': str, 'total': str, 'positions': int}
+_KINDS: dict[type, str] = {str: 'text', int: 'a whole number', dict: 'a table'}
+
+
+@dataclass(frozen=True, slots=True)
+class InstructionConfig:
+    """What the command works with. All paths are absolute."""
+
+    account: str
+    instructions: Path
+    """The folder the instruction files are in."""
+    ledger: Path
+    """The command's own ledger. A dry run uses `dry_run_ledger`."""
+    locks: Path
+    """The folder of the account's run lock, the one the rule's configuration names."""
+    limits: Limits
+
+    @property
+    def dry_run_ledger(self) -> Path:
+        """Return the ledger of dry runs, so that none of them counts as sent."""
+        return self.ledger.with_name(f'{self.ledger.stem}.dry-run{self.ledger.suffix}')
+
+
+def require_paper(mode: str, port: int, account: str) -> None:
+    """Refuse whatever is not the paper account behind the paper Gateway's port.
+
+    The messages do not hold the account id.
+    """
+    if mode != 'paper':
+        message = 'mode must be paper: instructions have no live mode'
+        raise ConfigError(message)
+    if port != PAPER_PORT:
+        message = f'gateway.port must be {PAPER_PORT}, the paper port of IB Gateway'
+        raise ConfigError(message)
+    if not _PAPER_ACCOUNT.fullmatch(account):
+        message = (
+            'account.id must be a paper account id: DU, at most one capital '
+            'letter, then digits'
+        )
+        raise ConfigError(message)
+
+
+def _table(name: str, value: object, kinds: Mapping[str, type]) -> dict[str, Any]:
+    """Return a table that has exactly the keys named, each of its kind."""
+    values = cast('dict[str, Any]', value)
+    if missing := sorted(kinds.keys() - values.keys()):
+        message = f'{name} lacks {", ".join(missing)}; every value is required'
+        raise ConfigError(message)
+    if unknown := sorted(values.keys() - kinds.keys()):
+        message = f'{name} has unknown keys: {", ".join(unknown)}'
+        raise ConfigError(message)
+    for key, kind in kinds.items():
+        # A bool is an int in Python.
+        if type(values[key]) is not kind:
+            message = f'{name}.{key} must be {_KINDS[kind]}'
+            raise ConfigError(message)
+    return values
+
+
+def _amount(key: str, text: str) -> Decimal:
+    if not _AMOUNT.fullmatch(text) or not Decimal(text):
+        message = f'limits.{key} must be an amount above zero in plain digits'
+        raise ConfigError(message)
+    return Decimal(text)
+
+
+def _limits(value: object) -> Limits:
+    table = _table('limits', value, _LIMITS)
+    limits = Limits(
+        per_order=_amount('per_order', table['per_order']),
+        total=_amount('total', table['total']),
+        positions=table['positions'],
+    )
+    if not 1 <= limits.positions <= _MAX_POSITIONS:
+        message = f'limits.positions must be from 1 to {_MAX_POSITIONS}'
+        raise ConfigError(message)
+    return limits
+
+
+def _path(key: str, text: str, base: Path) -> Path:
+    if not text.strip():
+        message = f'paths.{key} must not be empty'
+        raise ConfigError(message)
+    # An absolute path replaces the base.
+    return (base / text).resolve()
+
+
+def load_config(path: Path) -> InstructionConfig:
+    """Read and check the file; relative paths in it start at its own folder."""
+    try:
+        values = tomllib.loads(path.read_bytes().decode('utf-8'))
+    except (OSError, ValueError) as error:
+        message = f'the configuration file cannot be read: {type(error).__name__}'
+        raise ConfigError(message) from error
+    root = _table('configuration', values, _ROOT)
+    account: str = _table('account', root['account'], {'id': str})['id']
+    port: int = _table('gateway', root['gateway'], {'port': int})['port']
+    require_paper(root['mode'], port, account)
+    paths = _table('paths', root['paths'], _PATHS)
+    base = path.resolve().parent
+    return InstructionConfig(
+        account=account,
+        instructions=_path('instructions', paths['instructions'], base),
+        ledger=_path('ledger', paths['ledger'], base),
+        locks=_path('locks', paths['locks'], base),
+        limits=_limits(root['limits']),
+    )
+
+
+def check_paths_are_private(config_file: Path, config: InstructionConfig) -> None:
+    """Refuse a file that git could commit: the repository is public."""
+    named = {
+        'the configuration file': [config_file.resolve()],
+        'paths.instructions': [config.instructions / 'x.json'],
+        'paths.ledger': [
+            candidate
+            for ledger in (config.ledger, config.dry_run_ledger)
+            for candidate in (ledger, ledger.with_name(f'{ledger.name}-journal'))
+        ],
+        'paths.locks': [lock_path(config.locks, config.account)],
+    }
+    for name, candidates in named.items():
+        if any(unignored_inside_a_working_copy(path) for path in candidates):
+            message = (
+                f'{name} is inside a git working copy that does not ignore it or '
+                'already tracks it; keep it outside the repository'
+            )
+            raise ConfigError(message)

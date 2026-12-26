@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 270" role="img" aria-labelledby="title">
+  <title id="title">One paper instruction, from its file to its end</title>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="#416273"/></marker>
+  </defs>
+  <rect width="860" height="270" fill="#fff"/>
+  <g fill="#eef5f8" stroke="#416273">
+    <rect x="16" y="85" width="150" height="54" rx="6"/>
+    <rect x="16" y="200" width="150" height="54" rx="6" fill="#fdeceb"/>
+    <rect x="236" y="85" width="150" height="54" rx="6"/>
+    <rect x="476" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
+    <rect x="476" y="108" width="150" height="54" rx="6" fill="#fff5dd"/>
+    <rect x="476" y="200" width="150" height="54" rx="6" fill="#fff5dd"/>
+    <rect x="694" y="16" width="150" height="54" rx="6" fill="#e4f4ec"/>
+  </g>
+  <g fill="none" stroke="#416273" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M166 112H232"/><path d="M91 139V196"/>
+    <path d="M386 100L472 50"/><path d="M386 114L472 132"/><path d="M386 128L472 216"/>
+    <path d="M626 43H690"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" fill="#162f3b">
+    <g font-size="16" font-weight="bold">
+      <text x="91" y="108">File</text><text x="91" y="223">Refused</text>
+      <text x="311" y="108">Recorded</text><text x="551" y="39">Claimed</text>
+      <text x="551" y="131">Skipped</text><text x="551" y="223">Expired</text>
+      <text x="769" y="39">Finished</text>
+    </g>
+    <g font-size="13">
+      <text x="91" y="127">&lt;id&gt;.json</text><text x="91" y="242">not of the form</text>
+      <text x="311" y="127">first content stands</text><text x="551" y="58">due, within limits</text>
+      <text x="551" y="150">over a limit</text><text x="551" y="242">send_by has passed</text>
+      <text x="769" y="58">position is closed</text>
+    </g>
+  </g>
+</svg>
