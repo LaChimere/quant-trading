@@ -23,6 +23,9 @@ lazy from ib_async import (
 
 from quant_trading.instruction_broker.port import OrderEvent, Problem
 
+_TOTALS = 'All'
+_LEDGER = '$LEDGER-'
+
 
 class Messages:
     """Observe one dedicated connection. Each order id belongs to one client."""
@@ -47,6 +50,18 @@ class Messages:
             tag == 'AccountType' and (not value.strip() or 'LIVE' in value.upper())
         ):
             self.invalid = True
+
+    def check_summary(self, account: str, tag: str, value: str) -> None:
+        """Check one account-summary row, ignoring IB's totals by currency.
+
+        ib_async always asks for `$LEDGER:ALL`, and IB answers with totals over
+        the session's accounts under the name `All`. They belong to no account.
+        Reads take only rows that name the configured account, so nothing uses
+        these. The managed accounts are checked separately.
+        """
+        if account == _TOTALS and tag.startswith(_LEDGER):
+            return
+        self.check(account, tag, value)
 
     def lost(self) -> None:
         """Remember the loss even after a reconnect."""
@@ -124,7 +139,7 @@ class Messages:
             position(account)
 
         def summary(_request: int, account: str, tag: str, val: str, _cur: str) -> None:
-            self.check(account, tag, val)
+            self.check_summary(account, tag, val)
 
         def value(tag: str, val: str, _cur: str, account: str) -> None:
             self.check(account, tag, val)

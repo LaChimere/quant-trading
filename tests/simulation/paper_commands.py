@@ -74,6 +74,7 @@ class Desk:
         self.completions: list[tuple[Order, str]] = []
         self.executions: list[Execution] = []
         self.fees = 'USD'
+        self.totals = ['EUR', 'USD']
         self.reply = 'Submitted'
         self.hold = ''
         self.connections = 0
@@ -138,6 +139,9 @@ class Desk:
         for tag in ('NetLiquidation', 'TotalCashValue'):
             wrapper.accountSummary(number, ACCOUNT, tag, '0', 'USD')
         wrapper.accountSummary(number, ACCOUNT, 'AccountType', self.kind, '')
+        for currency in self.totals:
+            for tag in ('CashBalance', 'NetLiquidationByCurrency', 'AccountOrGroup'):
+                wrapper.accountSummary(number, 'All', f'$LEDGER-{tag}', '7', currency)
         wrapper.accountSummaryEnd(number)
 
     def _positions(self) -> None:
