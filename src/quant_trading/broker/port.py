@@ -38,6 +38,10 @@ class BrokerError(RuntimeError):
     """
 
 
+class AccountMismatchError(BrokerError):
+    """IB manages, or a record names, something else than the bound account."""
+
+
 class PortClosedError(BrokerError):
     """The connection failed before the API was reached; nothing was asked of IB.
 

@@ -7,7 +7,7 @@ from dataclasses import replace
 from decimal import Decimal
 from time import monotonic
 from typing import Literal
-lazy from collections.abc import Callable, Generator
+lazy from collections.abc import Callable, Collection, Generator
 lazy from datetime import date, datetime
 
 lazy from ib_async import (
@@ -22,7 +22,7 @@ lazy from ib_async import (
 lazy from ib_async import Stock as IbStock
 
 from quant_trading.broker.ib import IbBroker, execution_from, listed_from, order_from
-from quant_trading.broker.port import BrokerError
+from quant_trading.broker.port import AccountMismatchError, BrokerError
 from quant_trading.common.checks import MAX_CONTRACT_ID
 from quant_trading.instruction_broker.events import Messages
 from quant_trading.instruction_broker.port import (
@@ -33,6 +33,7 @@ from quant_trading.instruction_broker.port import (
     Problem,
     ReadError,
     Reply,
+    SessionError,
     Stock,
     Timing,
     WorkingOrder,
@@ -129,18 +130,21 @@ class _PaperBroker:
         """Recheck before each write. A mismatch invalidates the session."""
         try:
             return self._verified_type()
-        except BrokerError:
+        except AccountMismatchError:
             self._reads.disconnect()
             raise
+        except BrokerError as error:
+            self._reads.disconnect()
+            raise SessionError(str(error)) from None
 
     def _verified_type(self) -> str:
         kind = self._reads.account_summary().account_type
         if self._ib.managedAccounts() != [self._connection.account]:
             message = 'IB must manage only the configured paper account'
-            raise BrokerError(message)
+            raise AccountMismatchError(message)
         if not kind or not kind.strip() or 'LIVE' in kind.upper():
             message = 'IB reports a missing or live account type'
-            raise BrokerError(message)
+            raise AccountMismatchError(message)
         return kind
 
     def resolve(self, symbol: str, primary_exchange: str, currency: str) -> Stock:
@@ -323,10 +327,14 @@ class _PaperBroker:
                 result.append((trade, status.whyHeld if status is not None else None))
         return result
 
-    def open_orders(self) -> list[WorkingOrder]:
+    def open_orders(
+        self, contracts: Collection[int] | None = None
+    ) -> list[WorkingOrder]:
         result: list[WorkingOrder] = []
         listed: dict[WorkingOrder | ListedOrder, Order] = {}
         for trade, hold in self._snapshot():
+            if contracts is not None and trade.contract.conId not in contracts:
+                continue
             # The shared converter expects an unsigned id. A manual order can
             # have a negative id, which cannot be used to cancel it here.
             number = trade.order.orderId
@@ -389,7 +397,13 @@ class _PaperBroker:
             cancelling=cancelling,
         )
 
-    def place(self, request: Request, *, wait_seconds: float | None = None) -> Reply:
+    def place(
+        self,
+        request: Request,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[], None] | None = None,
+    ) -> Reply:
         budget = self._budget(wait_seconds)
         if request.order_ref in self._submitted:
             message = 'order reference already used on this connection'
@@ -406,6 +420,8 @@ class _PaperBroker:
             orderType=kind,
             tif=tif,
         )
+        if guard is not None:
+            guard()
         self._submitted.add(request.order_ref)
         return self._send(
             order,

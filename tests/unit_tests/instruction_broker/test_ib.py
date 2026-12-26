@@ -23,14 +23,20 @@ from ib_async import (
 )
 
 from quant_trading.broker.ib import Connection
-from quant_trading.broker.port import BrokerError, StaleCompletedOrderError
+from quant_trading.broker.port import (
+    AccountMismatchError,
+    BrokerError,
+    StaleCompletedOrderError,
+)
 from quant_trading.instruction_broker.ib import paper_broker
 from quant_trading.instruction_broker.port import (
     Availability,
+    NotSentError,
     Outcome,
     Problem,
     ReadError,
     Request,
+    SessionError,
     Stock,
     Timing,
 )
@@ -955,3 +961,65 @@ def test_daily_bars_require_closed_session(
         with pytest.raises(BrokerError, match='closed'):
             broker.daily_bars(stock, day, now=close - timedelta(microseconds=1))
         assert broker.daily_bars(stock, day, now=close)[-1].day == day
+
+
+@pytest.mark.parametrize(
+    ('kind', 'error'), [('LIVE', AccountMismatchError), (None, SessionError)]
+)
+def test_an_account_check_that_fails_says_whether_it_was_answered(
+    gateway: Gateway, kind: str | None, error: type[BrokerError]
+):
+    """Another account is told apart from no answer; either ends the session."""
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        if kind is None:
+            gateway.summary.side_effect = TimeoutError
+        else:
+            gateway.types = [kind]
+        with pytest.raises(error):
+            broker.place(REQUEST)
+    assert not gateway.place.called
+
+
+def test_a_record_of_another_account_is_a_mismatch(gateway: Gateway):
+    """The Gateway manages one account, so such a record cannot be explained."""
+    gateway.rows = [replace(listed(), account=ACCOUNT + '1')]
+    with (
+        paper_broker(CONNECTION, gateway=gateway.ib) as broker,
+        pytest.raises(AccountMismatchError),
+    ):
+        broker.listed_orders()
+
+
+def test_the_guard_runs_after_the_account_check_and_keeps_the_order(
+    gateway: Gateway,
+):
+    """Nothing leaves when it refuses, and the reference stays free."""
+    checks: list[int] = []
+
+    def refuse() -> None:
+        checks.append(gateway.summary.call_count)
+        message = 'too late'
+        raise NotSentError(message)
+
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.resolve(*LISTING)
+        before = gateway.summary.call_count
+        with pytest.raises(NotSentError):
+            broker.place(REQUEST, guard=refuse)
+        assert checks == [before + 1]
+        assert not gateway.place.called
+        broker.place(REQUEST, guard=lambda: None)
+        assert gateway.place.call_count == 1
+
+
+def test_rows_of_other_contracts_can_be_left_unread(gateway: Gateway):
+    """Half a share somebody ordered by hand elsewhere stops nothing here."""
+    odd = replace(listed(), orderId=0, clientId=0, permId=99, totalQuantity=D('0.5'))
+    gateway.rows = [listed(), odd]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        with pytest.raises(BrokerError):
+            broker.open_orders()
+        with pytest.raises(BrokerError):
+            broker.open_orders({901})
+        assert broker.open_orders({902}) == []

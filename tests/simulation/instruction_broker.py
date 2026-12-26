@@ -3,9 +3,11 @@
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
+lazy from collections.abc import Callable, Collection
 lazy from datetime import date
 
 from quant_trading.broker.port import (
+    AccountMismatchError,
     BrokerError,
     BrokerOrder,
     ListedOrder,
@@ -69,6 +71,8 @@ class SimulatedInstructions:
         self.system: list[Problem] = []
         self.account_matches = True
         self.stale_completions = False
+        self.hidden: set[str] = set()
+        """References of orders that can trade although no list shows them."""
         self._closed = False
         self._listed: dict[WorkingOrder | ListedOrder, WorkingOrder] = {}
         self._qualified: set[Stock] = set()
@@ -93,7 +97,7 @@ class SimulatedInstructions:
             raise BrokerError('not connected')
         if not self.account_matches:
             self._closed = True
-            raise BrokerError('paper account check failed')
+            raise AccountMismatchError('paper account check failed')
         if wait_seconds is not None:
             wait_budget(wait_seconds)
 
@@ -143,10 +147,21 @@ class SimulatedInstructions:
         self._check(wait_seconds)
         return self.fills.copy()
 
-    def open_orders(self) -> list[WorkingOrder]:
+    def open_orders(
+        self, contracts: Collection[int] | None = None
+    ) -> list[WorkingOrder]:
         """Remember this snapshot for cancellation and stale completion checks."""
+        return self._shown(contracts)
+
+    def _shown(self, contracts: Collection[int] | None = None) -> list[WorkingOrder]:
         self._check()
-        rows = [row for row in self.working if row.order.status not in FINISHED]
+        rows = [
+            row
+            for row in self.working
+            if row.order.status not in FINISHED
+            and row.order.order_ref not in self.hidden
+            and (contracts is None or row.order.contract_id in contracts)
+        ]
         self._seen_open.update(_identity(row.order) for row in rows)
         self._listed = {row: row for row in rows}
         return rows
@@ -154,7 +169,7 @@ class SimulatedInstructions:
     def listed_orders(self) -> list[ListedOrder]:
         """Keep only cancel identities from the current snapshot."""
         rows: list[ListedOrder] = []
-        snapshot = self.open_orders()
+        snapshot = self._shown()
         self._listed.clear()
         for working in snapshot:
             order = working.order
@@ -237,13 +252,21 @@ class SimulatedInstructions:
             cancelling=cancelling,
         )
 
-    def place(self, request: Request, *, wait_seconds: float | None = None) -> Reply:
+    def place(
+        self,
+        request: Request,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[], None] | None = None,
+    ) -> Reply:
         """Allow an order to arrive even when the caller receives no acknowledgment."""
         self._check(wait_seconds)
         if request.stock not in self._qualified:
             raise BrokerError('qualify the stock first')
         if request.order_ref in self._submitted:
             raise BrokerError('order reference already used on this connection')
+        if guard is not None:
+            guard()
         self._submitted.add(request.order_ref)
         self.sent.append(request)
         order_id = len(self.sent)

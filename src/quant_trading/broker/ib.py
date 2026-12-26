@@ -37,6 +37,7 @@ from quant_trading.broker.hours import HoursError, parse_hours
 from quant_trading.broker.port import (
     MAX_CANCELS_PER_CONNECTION,
     AccountFigure,
+    AccountMismatchError,
     AccountSummary,
     BrokerError,
     BrokerExecution,
@@ -111,7 +112,7 @@ def _own(what: str, account: str, expected: str) -> None:
     """
     if account != expected:
         message = f'IB returned {what} that does not name the configured account'
-        raise BrokerError(message)
+        raise AccountMismatchError(message)
 
 
 _OPTIONAL_FIGURES = frozenset({AccountFigure.SETTLED_CASH})
@@ -419,7 +420,7 @@ def _connected(connection: Connection, given: IB | None) -> IB:
             f'IB manages {len(managed)} account(s) and they are not exactly '
             'the configured one'
         )
-        raise BrokerError(message)
+        raise AccountMismatchError(message)
     return ib
 
 

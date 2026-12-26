@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from typing import Literal, Protocol
+lazy from collections.abc import Callable, Collection
 lazy from datetime import date, datetime
 lazy from decimal import Decimal
 
@@ -90,6 +91,14 @@ class Problem:
     code: int
     message: str
     advanced: str = ''
+
+
+class SessionError(BrokerError):
+    """Nothing this session says or does can be relied on any more. End the pass."""
+
+
+class NotSentError(BrokerError):
+    """The last check refused an order. It is certain that it did not leave."""
 
 
 class ReadError(BrokerError):
@@ -276,8 +285,13 @@ class InstructionBroker(ProbeReader, Protocol):
         """Return each execution, commission and fees, and currency. None means missing."""
         ...
 
-    def open_orders(self) -> list[WorkingOrder]:
+    def open_orders(
+        self, contracts: Collection[int] | None = None
+    ) -> list[WorkingOrder]:
         """Read strict rows for reconciliation. Check status before acting.
+
+        `contracts` leaves out the rows of every other contract unread, so an
+        unusable one there stops nothing.
 
         Filled and cancelled orders can arrive during a request and are excluded.
         An Inactive row alone cannot prove rejection.
@@ -296,8 +310,19 @@ class InstructionBroker(ProbeReader, Protocol):
         """
         ...
 
-    def place(self, request: Request, *, wait_seconds: float | None = None) -> Reply:
-        """Reject repeated references in this session. The ledger guards across sessions."""
+    def place(
+        self,
+        request: Request,
+        *,
+        wait_seconds: float | None = None,
+        guard: Callable[[], None] | None = None,
+    ) -> Reply:
+        """Reject repeated references in this session. The ledger guards across sessions.
+
+        `guard` runs last, after the account check and right before the order
+        leaves. Whatever it raises keeps the order here. Every error raised by
+        this method means that nothing was sent.
+        """
         ...
 
     def cancel(
