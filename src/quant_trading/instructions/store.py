@@ -15,9 +15,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Self
 lazy from collections.abc import Generator
-lazy from pathlib import Path
 
 from quant_trading.instructions.files import Instruction, read_instruction
 from quant_trading.instructions.limits import Limits, opening_refusal
@@ -199,27 +200,27 @@ class InstructionLedger:
 
     @classmethod
     def _create(cls, path: Path, account: str, purpose: Purpose) -> None:
-        """Write a whole ledger under another name, then give it its own.
+        """Write a whole ledger in a new folder beside `path`, then link it there.
 
-        A crash on the way leaves no file at `path`. A file that has appeared
-        there in the meantime is not replaced.
+        The folder has a name nothing had before, so the draft, its journal
+        and the clean-up touch no file of anybody else. A crash can leave the
+        folder behind, and never a file at `path`. A file that has appeared
+        there in the meantime is not replaced: the link then fails.
         """
-        draft = path.with_name(f'.{path.name}.new')
-        for left in (draft, draft.with_name(f'{draft.name}-journal')):
-            left.unlink(missing_ok=True)
-        ledger = cls(_connect(draft))
-        try:
-            with ledger._transaction():
-                for statement in _SCHEMA:
-                    ledger._db.execute(statement)
-                ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-                ledger._db.execute(
-                    'INSERT INTO ledger VALUES (?, ?)', (account, purpose)
-                )
-        finally:
-            ledger.close()
-        path.hardlink_to(draft)
-        draft.unlink()
+        with TemporaryDirectory(prefix='.new-ledger-', dir=path.parent) as folder:
+            draft = Path(folder) / 'ledger'
+            ledger = cls(_connect(draft))
+            try:
+                with ledger._transaction():
+                    for statement in _SCHEMA:
+                        ledger._db.execute(statement)
+                    ledger._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+                    ledger._db.execute(
+                        'INSERT INTO ledger VALUES (?, ?)', (account, purpose)
+                    )
+            finally:
+                ledger.close()
+            path.hardlink_to(draft)
 
     def _check(self, account: str, purpose: Purpose) -> None:
         """Refuse a file that is not this version's ledger for the account and purpose."""

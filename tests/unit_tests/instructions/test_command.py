@@ -390,6 +390,20 @@ def test_a_ledger_that_became_empty_stops_the_command(trial: Trial):
     assert last.startswith('stopped: the ledger file is empty')
 
 
+def test_the_first_dry_run_keeps_a_configuration_of_any_name(tmp_path: Path):
+    """It once had the name of a draft of the ledger, and was removed."""
+    (tmp_path / 'inbox').mkdir()
+    file = tmp_path / '.book.dry-run.sqlite.new'
+    text = CONFIG.replace('state/instructions.sqlite', 'book.sqlite')
+    file.write_text(text, encoding='utf-8')
+
+    status, _ = command(argparse.Namespace(config=file, dry_run=True), print)
+
+    assert status == 0
+    assert file.read_text(encoding='utf-8') == text
+    assert (tmp_path / 'book.dry-run.sqlite').is_file()
+
+
 def test_a_missing_folder_is_not_an_empty_one(trial: Trial):
     """A mistyped path would otherwise look like a day without instructions."""
     (trial.folder / 'inbox').rmdir()

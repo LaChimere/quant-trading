@@ -2,11 +2,13 @@
 
 import hashlib
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
@@ -22,9 +24,6 @@ from quant_trading.instructions.store import (
 )
 from quant_trading.ledger.store import Ledger
 from tests.simulation.instructions import ACCOUNT, raw, symbol
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 LIMITS = Limits(per_order=Decimal(1000), total=Decimal(2500), positions=3)
 START = datetime(2026, 3, 3, 14, tzinfo=UTC)
@@ -87,13 +86,66 @@ def test_an_empty_file_is_not_a_new_ledger(path: Path):
     assert path.read_bytes() == b''
 
 
-def test_a_creation_that_was_cut_short_is_begun_again(path: Path):
-    """What a crash leaves is under another name, so the next pass is not stopped."""
-    path.with_name(f'.{path.name}.new').write_bytes(b'half a ledger')
+def test_creating_a_ledger_touches_no_other_file(path: Path):
+    """Whatever their names, files beside it belong to somebody else."""
+    others = {
+        path.with_name(name): name.encode()
+        for name in (
+            f'.{path.name}.new',
+            f'.{path.name}.new-journal',
+            f'{path.name}.new',
+            '.new-ledger-',
+        )
+    }
+    for file, content in others.items():
+        file.write_bytes(content)
 
     InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN).close()
 
-    assert [item.name for item in path.parent.iterdir()] == [path.name]
+    assert {file: file.read_bytes() for file in others} == others
+    assert set(path.parent.iterdir()) == {path, *others}
+
+
+CRASH = """
+import os, sys
+from pathlib import Path
+from quant_trading.instructions.store import InstructionLedger, Purpose
+Path.hardlink_to = lambda *_: os._exit(17)
+InstructionLedger.open(Path(sys.argv[1]), sys.argv[2], Purpose.DRY_RUN)
+"""
+
+
+def test_a_creation_that_was_cut_short_is_begun_again(path: Path):
+    """A process that ends before the ledger has its name leaves only its own folder."""
+    done = subprocess.run(  # noqa: S603 - this interpreter and a fixed script
+        [sys.executable, '-c', CRASH, str(path), ACCOUNT], check=False
+    )
+    (left,) = path.parent.iterdir()
+
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
+        add(ledger)
+
+    assert done.returncode == 17
+    assert set(path.parent.iterdir()) == {path, left}
+
+
+def test_a_ledger_that_appears_during_the_creation_is_not_replaced(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Another process was faster; its file stays, and nothing else is left."""
+    link = Path.hardlink_to
+
+    def appear_first(self: Path, target: Path) -> None:
+        self.write_bytes(b'from another process')
+        link(self, target)
+
+    monkeypatch.setattr(Path, 'hardlink_to', appear_first)
+
+    with pytest.raises(FileExistsError):
+        InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)
+
+    assert path.read_bytes() == b'from another process'
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_another_file_is_refused_and_not_changed(path: Path):
