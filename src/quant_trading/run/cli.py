@@ -51,6 +51,7 @@ from quant_trading.run.rebalance import (
 from quant_trading.run.report import append_section, eastern
 from quant_trading.run.resolve import OUTCOMES, Resolution, resolve
 from quant_trading.run.schedule import Frequency, sessions_near
+lazy from quant_trading.instructions.run import OpenBroker
 lazy from quant_trading.run.config import Config
 lazy from quant_trading.run.kill_cli import KillPortsFactory
 lazy from quant_trading.run.rebalance import Ports
@@ -80,7 +81,9 @@ _INTERRUPTED = {
         'stopped: interrupted; the attempt is recorded, and a later run '
         'settles what was left'
     ),
-    instructions.INSTRUCTIONS: 'stopped: interrupted; nothing was sent',
+    instructions.INSTRUCTIONS: (
+        'stopped: interrupted; the next pass looks at what was sent'
+    ),
     ADJUST: (
         'stopped: interrupted; `status` shows whether the difference is still open'
     ),
@@ -270,14 +273,9 @@ def _parser() -> argparse.ArgumentParser:
     shown.add_argument('--config', required=True, type=Path)
     outside = commands.add_parser(
         instructions.INSTRUCTIONS,
-        help='carry out instruction files on the paper account; so far only a dry run',
+        help='carry out instruction files on the paper account, one pass at a time',
     )
-    outside.add_argument('--config', required=True, type=Path)
-    outside.add_argument(
-        '--dry-run',
-        action='store_true',
-        help='check the files and keep a ledger, without a connection to IB',
-    )
+    _instruction_arguments(outside)
     for name, summary in (
         (kill_cli.KILL, 'set the kill switch, end a run and cancel the program orders'),
         (kill_cli.CANCEL, 'cancel one order of the program'),
@@ -296,6 +294,23 @@ def _parser() -> argparse.ArgumentParser:
                 help='kept in the ledger with the kill switch',
             )
     return parser
+
+
+def _instruction_arguments(command: argparse.ArgumentParser) -> None:
+    """Add the options of the paper instructions; at most one of them is given."""
+    command.add_argument('--config', required=True, type=Path)
+    for option, summary in (
+        ('--dry-run', 'check the files and keep a ledger, without a connection to IB'),
+        ('--first-run', 'create the ledger for sending, which must not exist yet'),
+        ('--halt', 'open nothing more and cancel openings; closing orders stay'),
+        ('--flatten', 'cancel every order of the instructions and close at the market'),
+        ('--resume', 'end --halt or --flatten'),
+        ('--reset-clock', 'count the clock from now on, after it once ran ahead'),
+    ):
+        command.add_argument(option, action='store_true', help=summary)
+    command.add_argument(
+        '--reason', default='', help='why; kept in the ledger with the last four'
+    )
 
 
 def _resolve_arguments(command: argparse.ArgumentParser) -> None:
@@ -506,6 +521,7 @@ def _command(
     build_ports: PortsFactory,
     build_kill_ports: KillPortsFactory,
     console: StreamConsole,
+    open_broker: OpenBroker | None,
 ) -> Ending:
     """Load the configuration, take the run lock and run the command."""
     if arguments.command in paper.COMMANDS:
@@ -515,7 +531,7 @@ def _command(
         return Ending(*status.command(arguments, console))
     if arguments.command == instructions.INSTRUCTIONS:
         # It has a configuration and a ledger of its own (section 4.11).
-        return Ending(*instructions.command(arguments, console.say))
+        return Ending(*instructions.command(arguments, console.say, open_broker))
     if arguments.command in kill_cli.COMMANDS:
         # These read the configuration and take the run lock themselves:
         # `kill` ends the run that holds the lock, and waits for nothing.
@@ -1009,6 +1025,7 @@ def main(
     stdin: TextIO,
     stdout: TextIO,
     several_manual_targets: bool = False,
+    open_broker: OpenBroker | None = None,
 ) -> int:
     """Run one command and return its exit status.
 
@@ -1016,10 +1033,12 @@ def main(
     a buy in one batch, the buy can fill while the sell that pays for it does
     not (design section 8.4). `several_manual_targets` lifts that for the
     end-to-end tests, which have no other way to a batch of two orders.
+    `open_broker` opens a session for the paper instructions (section 4.11).
 
     0 for sent, for nothing to do and for a run that only settled; 1 for
     stopped by a check, a failure, a rejection, an order still resting or the
-    kill switch; 2 for wrong usage or configuration. The last line shown says
+    kill switch; 2 for wrong usage or configuration. The paper instructions also
+    end with 3, when another process has the account. The last line shown says
     how the run ended; after `kill` and `cancel` a warning about the paths
     may follow it.
     """
@@ -1032,7 +1051,9 @@ def main(
         if len(named) > 1 and not several_manual_targets:
             ending = Ending(USAGE, f'usage: {_ONE_MANUAL_TARGET}')
         else:
-            ending = _command(arguments, build_ports, build_kill_ports, console)
+            ending = _command(
+                arguments, build_ports, build_kill_ports, console, open_broker
+            )
     except KeyboardInterrupt:
         ending = Ending(1, _INTERRUPTED.get(arguments.command, _INTERRUPTED[RUN]))
     except Exception as error:  # noqa: BLE001 - every ending has one line and a status

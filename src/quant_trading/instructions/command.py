@@ -1,61 +1,228 @@
-"""The `instructions` command (design section 4.11). Only its dry run exists so far.
+"""The `instructions` command (design section 4.11).
 
-A dry run does everything up to the point where an order would be sent: it
-checks the files, applies the times and the limits, and keeps a ledger. It
-opens no connection.
+Without another option it makes one pass: it takes in the files, sends what is
+due and looks after what is open. A timer calls it every minute. A dry run does
+everything up to the point where an order would be sent, on a ledger of its own
+and without a connection. The other options are for a person: they stop or
+resume the openings, close everything, or start a new count of the clock.
 """
 
 import sqlite3
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 lazy import argparse
 lazy from collections.abc import Callable
-lazy from pathlib import Path
 
-from quant_trading.common.checks import show
 from quant_trading.instructions.config import (
     InstructionConfig,
     check_paths,
     load_config,
 )
-from quant_trading.instructions.files import (
-    MAX_BYTES,
-    SUFFIX,
-    Instruction,
-    InstructionError,
-    auction_time,
-    check_calendar,
-    read_instruction,
+from quant_trading.instructions.files import InstructionError, auction_time
+from quant_trading.instructions.intake import describe, take_files
+from quant_trading.instructions.results import write_heartbeat, write_results
+from quant_trading.instructions.run import (
+    Executor,
+    OpenBroker,
+    PassReport,
+    Tools,
+    record_alarms,
 )
 from quant_trading.instructions.store import (
     InstructionLedger,
     InstructionLedgerError,
     Kind,
-    Offer,
     Purpose,
+    Switch,
 )
 from quant_trading.run.config import ConfigError
 from quant_trading.run.lock import RunLock, RunLockHeldError, lock_path
 from quant_trading.run.report import eastern
 
 INSTRUCTIONS = 'instructions'
+SWITCHES = {'halt': Switch.HALT, 'flatten': Switch.FLATTEN, 'resume': Switch.OFF}
+"""The options that change what the command does until further notice."""
+RESET_CLOCK = 'reset_clock'
 _STOPPED = 1
 _USAGE = 2
+BUSY = 3
+"""Another process holds the account's run lock; nothing was done."""
+_LOCK_WAIT_SECONDS = 300.0
+"""A person's command waits for the pass that is under way."""
 
 type Say = Callable[[str], None]
 type Clock = Callable[[], datetime]
 
 
-def command(arguments: argparse.Namespace, say: Say) -> tuple[int, str]:
+def _asked(arguments: argparse.Namespace) -> list[str]:
+    """Return the options for a person that were given."""
+    return [name for name in (*SWITCHES, RESET_CLOCK) if getattr(arguments, name)]
+
+
+def _usage(arguments: argparse.Namespace) -> str:
+    """Say what is wrong with the options, or return an empty string."""
+    asked = _asked(arguments)
+    if len(asked) + arguments.dry_run + arguments.first_run > 1:
+        return 'give one option at a time'
+    if bool(asked) != bool(arguments.reason.strip()):
+        return '--reason goes with --halt, --flatten, --resume and --reset-clock'
+    return ''
+
+
+def command(
+    arguments: argparse.Namespace, say: Say, open_broker: OpenBroker | None = None
+) -> tuple[int, str]:
     """Run the command; return its exit status and last line."""
-    if not arguments.dry_run:
-        return _USAGE, 'usage: sending instructions is not built yet; use --dry-run'
+    if problem := _usage(arguments):
+        return _USAGE, f'usage: {problem}'
     try:
         config = load_config(arguments.config)
         check_paths(arguments.config, config)
     except ConfigError as error:
         return _USAGE, f'usage: {error}'
-    return dry_run(config, lambda: datetime.now(UTC), say)
+    if arguments.dry_run:
+        return dry_run(config, _now, say)
+    if open_broker is None:
+        return _USAGE, 'usage: this program was started without a broker'
+    tools = Tools(open_broker, _now, say, time.sleep)
+    asked = _asked(arguments)
+    if not asked:
+        return make_pass(config, tools, first_run=arguments.first_run)
+    if asked[0] == RESET_CLOCK:
+        return reset_clock(config, arguments.reason, _now)
+    return set_switch(config, SWITCHES[asked[0]], arguments.reason, tools)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _failure(error: Exception) -> str:
+    """Describe a failure without a path: a lock file is named after the account."""
+    if isinstance(error, OSError):
+        return f'{type(error).__name__}: {error.strerror}'
+    if isinstance(error, InstructionLedgerError | InstructionError):
+        return str(error)
+    return type(error).__name__
+
+
+def _open_ledger(
+    config: InstructionConfig, *, first_run: bool = False
+) -> InstructionLedger:
+    if first_run and config.ledger.exists():
+        message = '--first-run is only for an account without a ledger; there is one'
+        raise InstructionLedgerError(message)
+    config.ledger.parent.mkdir(parents=True, exist_ok=True)
+    return InstructionLedger.open(
+        config.ledger, config.account, Purpose.SEND, create=first_run
+    )
+
+
+def make_pass(
+    config: InstructionConfig,
+    tools: Tools,
+    *,
+    first_run: bool = False,
+    wait_seconds: float = 0,
+) -> tuple[int, str]:
+    """Make one pass under the account's run lock and write the heartbeat.
+
+    The status is 0 when nobody is needed, 1 with an alarm, and `BUSY` when
+    another process holds the lock. That process writes the heartbeat then.
+    """
+    started, report = tools.clock(), PassReport()
+    try:
+        config.locks.mkdir(parents=True, exist_ok=True)
+        lock = RunLock.acquire(
+            lock_path(config.locks, config.account), wait_seconds=wait_seconds
+        )
+    except RunLockHeldError:
+        return BUSY, "another process holds the account's run lock; nothing was done"
+    except OSError as error:
+        return _STOPPED, f'stopped: {_failure(error)}'
+    with lock:
+        ledger = None
+        try:
+            ledger = _open_ledger(config, first_run=first_run)
+            executor = Executor(config, ledger, tools)
+            report = executor.report
+            executor.run()
+            write_results(config.results, ledger)
+            record_alarms(ledger, report, tools.clock())
+        except Exception as error:  # noqa: BLE001 - whatever it is, a person has to know
+            report.alarms.append(f'the pass stopped: {_failure(error)}')
+        try:
+            return _end(config, tools, report, ledger, started)
+        finally:
+            if ledger is not None:
+                ledger.close()
+
+
+def _end(
+    config: InstructionConfig,
+    tools: Tools,
+    report: PassReport,
+    ledger: InstructionLedger | None,
+    started: datetime,
+) -> tuple[int, str]:
+    """Write the heartbeat and return the status and the last line."""
+    status = int(bool(report.alarms))
+    try:
+        write_heartbeat(
+            config.heartbeat,
+            report,
+            ledger,
+            started=started,
+            ended=tools.clock(),
+            status=status,
+        )
+    except (OSError, sqlite3.Error) as error:
+        return _STOPPED, f'stopped: no heartbeat was written: {_failure(error)}'
+    if ledger is None:
+        return status, report.alarms[-1]
+    return status, (
+        f'pass: sent: {report.sent}; cancels requested: {report.cancelled}; waiting: '
+        f'{len(ledger.undecided())}; unfinished: {len(ledger.unfinished())}; '
+        f'gateway: {report.gateway}; alarms: {len(report.alarms)}'
+    )
+
+
+def set_switch(
+    config: InstructionConfig, state: Switch, reason: str, tools: Tools
+) -> tuple[int, str]:
+    """Record what a person decided, then make a pass that carries it out.
+
+    It is recorded before the lock is taken, so that a pass under way stops
+    opening at its next order.
+    """
+    try:
+        with closing(_open_ledger(config)) as ledger:
+            ledger.set_switch(state, reason, tools.clock())
+    except (InstructionLedgerError, OSError, sqlite3.Error) as error:
+        return _STOPPED, f'stopped: nothing was changed: {_failure(error)}'
+    tools.say(f'recorded: {state}')
+    return make_pass(config, tools, wait_seconds=_LOCK_WAIT_SECONDS)
+
+
+def reset_clock(
+    config: InstructionConfig, reason: str, clock: Clock
+) -> tuple[int, str]:
+    """Let the ledger count the clock from now on again."""
+    try:
+        with (
+            RunLock.acquire(
+                lock_path(config.locks, config.account),
+                wait_seconds=_LOCK_WAIT_SECONDS,
+            ),
+            closing(_open_ledger(config)) as ledger,
+        ):
+            former = ledger.reset_clock(clock(), reason)
+    except RunLockHeldError:
+        return BUSY, "another process holds the account's run lock; nothing was done"
+    except (InstructionLedgerError, OSError, sqlite3.Error) as error:
+        return _STOPPED, f'stopped: nothing was changed: {_failure(error)}'
+    return 0, f'the clock counts from now on; {eastern(former)} was given up'
 
 
 def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str]:
@@ -90,43 +257,6 @@ def dry_run(config: InstructionConfig, clock: Clock, say: Say) -> tuple[int, str
         return _STOPPED, f'stopped: the ledger cannot be used: {type(error).__name__}'
 
 
-def _read(path: Path) -> bytes:
-    """Return a file's content, refusing what cannot be an instruction."""
-    if path.is_symlink() or not path.is_file():
-        message = 'it is not a regular file'
-        raise InstructionError(message)
-    try:
-        with path.open('rb') as file:
-            raw = file.read(MAX_BYTES + 1)
-    except OSError as error:
-        message = f'it cannot be read: {type(error).__name__}'
-        raise InstructionError(message) from error
-    if len(raw) > MAX_BYTES:
-        message = f'it is larger than {MAX_BYTES} bytes'
-        raise InstructionError(message)
-    return raw
-
-
-def _instruction(name: str, raw: bytes) -> Instruction:
-    """Return the instruction in a file of this name and content."""
-    instruction = read_instruction(raw)
-    if name != f'{instruction.instruction_id}{SUFFIX}':
-        message = 'its name is not its id'
-        raise InstructionError(message)
-    check_calendar(instruction)
-    return instruction
-
-
-def describe(instruction: Instruction) -> str:
-    """Describe both orders in one line."""
-    opening, closing = instruction.opening, instruction.closing
-    return (
-        f'{opening.side} {instruction.shares} {instruction.symbol} at the '
-        f'{opening.auction} of {opening.session}, {closing.side} at the '
-        f'{closing.auction} of {closing.session}'
-    )
-
-
 class _Pass:
     """One pass of a dry run over the folder and the ledger."""
 
@@ -141,67 +271,28 @@ class _Pass:
         self._ledger = ledger
         self._clock = clock
         self._say = say
-        self._problems = 0
         self._claims = 0
 
     def run(self) -> tuple[int, str]:
         self._now()
-        offered = self._take_files()
+        offered, problems = take_files(
+            self._config.instructions, self._ledger, self._now, self._say
+        )
         self._finish()
         self._decide(offered)
         line = (
             f'dry run: would send now: {self._claims}; waiting: '
             f'{len(self._ledger.undecided())}; positions: '
             f'{len(self._ledger.unfinished())}; files refused or changed: '
-            f'{self._problems}; nothing was sent'
+            f'{len(problems)}; nothing was sent'
         )
-        return int(self._problems > 0), line
+        return int(bool(problems)), line
 
     def _now(self) -> datetime:
         """Read the clock, and stop if it is behind what the ledger has seen."""
         now = self._clock()
         self._ledger.observe(now)
         return now
-
-    def _take_files(self) -> set[str]:
-        """Read the folder; return the ids whose file is there and unchanged.
-
-        The rest of the pass goes by this reading: a file removed after it
-        counts as there until the next pass.
-        """
-        offered: set[str] = set()
-        for path in sorted(self._config.instructions.iterdir()):
-            if path.suffix != SUFFIX or path.name.startswith('.'):
-                continue
-            raw = b''
-            try:
-                raw = _read(path)
-                instruction = _instruction(path.name, raw)
-            except InstructionError as error:
-                self._refuse(path.name, raw, str(error))
-                continue
-            if self._offer(instruction, raw):
-                offered.add(instruction.instruction_id)
-        return offered
-
-    def _refuse(self, name: str, raw: bytes, reason: str) -> None:
-        self._problems += 1
-        name = show(name)
-        self._ledger.refuse(name, raw, reason, self._now())
-        self._say(f'refused: {name}: {reason}')
-
-    def _offer(self, instruction: Instruction, raw: bytes) -> bool:
-        key = instruction.instruction_id
-        match self._ledger.offer(instruction, raw, self._now()):
-            case Offer.NEW:
-                self._say(f'recorded: {key}: {describe(instruction)}')
-            case Offer.KNOWN:
-                pass
-            case Offer.CHANGED:
-                self._problems += 1
-                self._say(f'changed: {key}: the recorded instruction stands')
-                return False
-        return True
 
     def _finish(self) -> None:
         """End the instructions whose closing auction has passed.

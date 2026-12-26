@@ -11,6 +11,7 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+lazy from contextlib import AbstractContextManager
 
 from quant_trading.broker.flex import source_from
 from quant_trading.broker.ib import (
@@ -20,11 +21,14 @@ from quant_trading.broker.ib import (
     quiet_ib_logging,
 )
 from quant_trading.data.yahoo import YfinanceSource
+from quant_trading.instruction_broker.ib import paper_broker
 from quant_trading.run.cli import SETTLE, PortsNotBuiltError, main
 from quant_trading.run.config import Mode
 from quant_trading.run.kill_cli import KillPorts
 from quant_trading.run.rebalance import Ports
 from quant_trading.submit.port import SubmitterError
+lazy from quant_trading.instruction_broker.port import InstructionBroker
+lazy from quant_trading.instructions.config import InstructionConfig
 lazy from quant_trading.run.config import Config, KillConfig
 lazy from quant_trading.submit.nautilus import (
     NautilusSubmitter,
@@ -82,6 +86,24 @@ def _kill_ports(config: KillConfig) -> KillPorts:
     return KillPorts(
         open_canceller=lambda client_id: IbCanceller(_connection(config, client_id)),
         now=_SystemClock().now,
+    )
+
+
+def _open_broker(
+    config: InstructionConfig,
+) -> AbstractContextManager[InstructionBroker]:
+    """Open a session for the paper instructions (section 4.11), a paper account only."""
+    gateway = config.gateway
+    quiet_ib_logging()
+    return paper_broker(
+        Connection(
+            host=gateway.host,
+            port=gateway.port,
+            client_id=gateway.client_id,
+            account=config.account,
+            connect_seconds=float(gateway.connect_seconds),
+            request_seconds=float(gateway.request_seconds),
+        )
     )
 
 
@@ -161,4 +183,13 @@ def _leave(status: int) -> None:
 
 
 if __name__ == '__main__':
-    _leave(main(sys.argv[1:], _ports, _kill_ports, stdin=sys.stdin, stdout=sys.stdout))
+    _leave(
+        main(
+            sys.argv[1:],
+            _ports,
+            _kill_ports,
+            stdin=sys.stdin,
+            stdout=sys.stdout,
+            open_broker=_open_broker,
+        )
+    )

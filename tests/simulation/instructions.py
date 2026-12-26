@@ -12,12 +12,20 @@ mode = "paper"
 id = "DU0000000"
 
 [gateway]
+host = "127.0.0.1"
 port = 4002
+client_id = 41
+connect_seconds = 5
+request_seconds = 10
 
 [paths]
 instructions = "inbox"
 ledger = "state/instructions.sqlite"
 locks = "locks"
+results = "out/results.jsonl"
+heartbeat = "out/heartbeat.json"
+borrow_list = "lists/borrow.json"
+restricted_list = "lists/restricted.json"
 
 [limits]
 per_order = "1000"

@@ -6,8 +6,10 @@ unknown keys are refused. There is no mode but paper.
 
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from datetime import timedelta
 from decimal import Decimal
+from itertools import combinations
 from typing import Any, cast
 lazy from collections.abc import Mapping
 lazy from pathlib import Path
@@ -20,11 +22,60 @@ PAPER_PORT = 4002
 _PAPER_ACCOUNT = re.compile(r'DU[A-Z]?[0-9]{1,16}')
 _AMOUNT = re.compile(r'[0-9]{1,12}(\.[0-9]{1,6})?')
 _MAX_POSITIONS = 1000
+_HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9.:-]{0,252}[A-Za-z0-9])?')
 
+_MAX_SECONDS = 60
+_MAX_MINUTES = 180
 _ROOT = {'mode': str, 'account': dict, 'gateway': dict, 'paths': dict, 'limits': dict}
-_PATHS = {'instructions': str, 'ledger': str, 'locks': str}
+_GATEWAY = {
+    'host': str,
+    'port': int,
+    'client_id': int,
+    'connect_seconds': int,
+    'request_seconds': int,
+}
+_PATHS = {
+    'instructions': str,
+    'ledger': str,
+    'locks': str,
+    'results': str,
+    'heartbeat': str,
+    'borrow_list': str,
+    'restricted_list': str,
+}
 _LIMITS = {'per_order': str, 'total': str, 'positions': int}
 _KINDS: dict[type, str] = {str: 'text', int: 'a whole number', dict: 'a table'}
+
+
+@dataclass(frozen=True, slots=True)
+class Gateway:
+    """How to reach IB Gateway. The client id is this command's alone."""
+
+    host: str
+    port: int
+    client_id: int
+    connect_seconds: int
+    request_seconds: int
+    """How long one request may take. No opening order is begun with less time left."""
+
+
+@dataclass(frozen=True, slots=True)
+class ClosingTimes:
+    """When closing orders are sent, as distances from that day's open and close.
+
+    An early close moves with the day. The last moments for the two auctions
+    are not here: they are those of `files`, for opening and closing orders
+    alike.
+    """
+
+    open_auction_from: timedelta = timedelta(minutes=25)
+    """An order for the opening auction goes out from this long before the open."""
+    close_auction_from: timedelta = timedelta(minutes=11)
+    """An order for the closing auction goes out from this long after the open."""
+    day_order_from: timedelta = timedelta(minutes=1)
+    """A market order goes out from this long after the open."""
+    day_order_until: timedelta = timedelta(minutes=2)
+    """No market order goes out from this long before the close."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,13 +83,23 @@ class InstructionConfig:
     """What the command works with. All paths are absolute."""
 
     account: str
+    gateway: Gateway
     instructions: Path
     """The folder the instruction files are in."""
     ledger: Path
     """The command's own ledger. A dry run uses `dry_run_ledger`."""
     locks: Path
     """The folder of the account's run lock, the one the rule's configuration names."""
+    results: Path
+    """One line of JSON for each instruction that was decided on."""
+    heartbeat: Path
+    """Written anew by every pass, with what needs a person."""
+    borrow_list: Path
+    """Shares that can be borrowed, written by something else."""
+    restricted_list: Path
+    """Stocks under a short-sale price restriction, written by something else."""
     limits: Limits
+    closing: ClosingTimes
 
     @property
     def dry_run_ledger(self) -> Path:
@@ -102,6 +163,47 @@ def _limits(value: object) -> Limits:
     return limits
 
 
+def _whole(name: str, value: int, *, maximum: int, minimum: int = 1) -> int:
+    if not minimum <= value <= maximum:
+        message = f'{name} must be from {minimum} to {maximum}'
+        raise ConfigError(message)
+    return value
+
+
+def _gateway(value: object) -> Gateway:
+    table = _table('gateway', value, _GATEWAY)
+    if not _HOST.fullmatch(table['host']):
+        message = 'gateway.host is not a host name or address'
+        raise ConfigError(message)
+    return Gateway(
+        table['host'],
+        table['port'],
+        _whole('gateway.client_id', table['client_id'], maximum=2**31 - 1),
+        *(
+            _whole(f'gateway.{key}', table[key], maximum=_MAX_SECONDS)
+            for key in ('connect_seconds', 'request_seconds')
+        ),
+    )
+
+
+def _closing(value: object) -> ClosingTimes:
+    """Read the closing times, in minutes. Each has a default (section 4.11)."""
+    if not isinstance(value, dict):
+        message = 'closing must be a table'
+        raise ConfigError(message)
+    given = cast('dict[str, Any]', value)
+    names = {f'{field.name}_minutes': field.name for field in fields(ClosingTimes)}
+    table = _table('closing', given, dict.fromkeys(given.keys() & names.keys(), int))
+    return ClosingTimes(
+        **{
+            names[key]: timedelta(
+                minutes=_whole(f'closing.{key}', minutes, maximum=_MAX_MINUTES)
+            )
+            for key, minutes in table.items()
+        }
+    )
+
+
 def _path(key: str, text: str, base: Path) -> Path:
     if not text.strip():
         message = f'paths.{key} must not be empty'
@@ -117,18 +219,19 @@ def load_config(path: Path) -> InstructionConfig:
     except (OSError, ValueError) as error:
         message = f'the configuration file cannot be read: {type(error).__name__}'
         raise ConfigError(message) from error
+    closing = _closing(values.pop('closing', {}))
     root = _table('configuration', values, _ROOT)
     account: str = _table('account', root['account'], {'id': str})['id']
-    port: int = _table('gateway', root['gateway'], {'port': int})['port']
-    require_paper(root['mode'], port, account)
+    gateway = _gateway(root['gateway'])
+    require_paper(root['mode'], gateway.port, account)
     paths = _table('paths', root['paths'], _PATHS)
     base = path.resolve().parent
     return InstructionConfig(
         account=account,
-        instructions=_path('instructions', paths['instructions'], base),
-        ledger=_path('ledger', paths['ledger'], base),
-        locks=_path('locks', paths['locks'], base),
+        gateway=gateway,
+        **{key: _path(key, paths[key], base) for key in _PATHS},
         limits=_limits(root['limits']),
+        closing=closing,
     )
 
 
@@ -152,7 +255,7 @@ def _same_file(one: Path, other: Path) -> bool:
 
 
 def check_paths(config_file: Path, config: InstructionConfig) -> None:
-    """Refuse every path in a git working copy, and one file for both ledgers.
+    """Refuse every path in a git working copy, and one file for two purposes.
 
     The repository is public. What git ignores can change with one line, so
     the ignore rules are not asked.
@@ -162,6 +265,10 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
         'paths.instructions': [config.instructions],
         'paths.ledger': [config.ledger, config.dry_run_ledger],
         'paths.locks': [config.locks],
+        'paths.results': [config.results],
+        'paths.heartbeat': [config.heartbeat],
+        'paths.borrow_list': [config.borrow_list],
+        'paths.restricted_list': [config.restricted_list],
     }
     for name, paths in named.items():
         if any(_in_a_working_copy(path) for path in paths):
@@ -170,6 +277,16 @@ def check_paths(config_file: Path, config: InstructionConfig) -> None:
                 'when git ignores it'
             )
             raise ConfigError(message)
-    if _same_file(config.ledger, config.dry_run_ledger):
-        message = 'the ledger of dry runs is the same file as paths.ledger'
-        raise ConfigError(message)
+    files = {
+        'the configuration file': config_file,
+        'paths.ledger': config.ledger,
+        'the ledger of dry runs': config.dry_run_ledger,
+        'paths.results': config.results,
+        'paths.heartbeat': config.heartbeat,
+        'paths.borrow_list': config.borrow_list,
+        'paths.restricted_list': config.restricted_list,
+    }
+    for (one, path), (other, second) in combinations(files.items(), 2):
+        if _same_file(path, second):
+            message = f'{other} is the same file as {one}'
+            raise ConfigError(message)

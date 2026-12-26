@@ -1,0 +1,127 @@
+"""Read the two lists something outside this repository writes (design section 4.11).
+
+The borrow list says how many shares of a stock can be borrowed and at what
+rate, the restricted list which stocks are under a short-sale price
+restriction. Each says when it was generated. Whoever writes them replaces the
+file in one step.
+"""
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, NoReturn, cast
+lazy from pathlib import Path
+
+from quant_trading.common.checks import MAX_SHARES
+
+SCHEMA = 1
+MAX_BYTES = 16 * 1024 * 1024
+BORROW_MULTIPLE = 3
+"""The list has to show this many times the shares of the order."""
+BORROW_AGE = timedelta(minutes=30)
+"""An older borrow list says nothing about now."""
+_RATE = re.compile(r'[0-9]{1,6}(\.[0-9]{1,6})?')
+
+
+class ListError(ValueError):
+    """A list that cannot be used; the message says why, without a path."""
+
+
+@dataclass(frozen=True, slots=True)
+class Borrow:
+    """What the borrow list says of one stock."""
+
+    generated: datetime
+    shares: int | None
+    """None when the stock is not on the list."""
+    fee_rate: Decimal | None
+    """The yearly rate in percent."""
+
+
+@dataclass(frozen=True, slots=True)
+class Restriction:
+    """Whether the restricted list names a stock."""
+
+    generated: datetime
+    listed: bool
+    triggered_at: str
+
+
+def _refuse(message: str) -> NoReturn:
+    raise ListError(message)
+
+
+def _moment(value: object) -> datetime:
+    if isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            moment = None
+        if moment is not None and moment.utcoffset() is not None:
+            return moment
+    _refuse('its time is not a time with a UTC offset')
+
+
+def _read(path: Path, symbol: str) -> tuple[datetime, dict[str, Any] | None]:
+    """Return when a list was generated and its row for a stock."""
+    try:
+        with path.open('rb') as file:
+            raw = file.read(MAX_BYTES + 1)
+        values = json.loads(raw) if len(raw) <= MAX_BYTES else None
+    except (OSError, ValueError, RecursionError) as error:
+        message = f'it cannot be read ({type(error).__name__})'
+        raise ListError(message) from error
+    if not isinstance(values, dict):
+        _refuse('it is not a list of this kind')
+    table = cast('dict[str, Any]', values)
+    rows = table.get('rows')
+    if table.get('schema') != SCHEMA or not isinstance(rows, list):
+        _refuse('it is not a list of this kind')
+    found = [
+        cast('dict[str, Any]', row)
+        for row in cast('list[Any]', rows)
+        if isinstance(row, dict) and cast('dict[str, Any]', row).get('symbol') == symbol
+    ]
+    if len(found) > 1:
+        _refuse('it names the stock twice')
+    return _moment(table.get('generated')), found[0] if found else None
+
+
+def read_borrow(path: Path, symbol: str) -> Borrow:
+    """Return the borrow list's row for a stock, or raise `ListError`."""
+    generated, row = _read(path, symbol)
+    if row is None:
+        return Borrow(generated, None, None)
+    shares, rate = row.get('shares'), row.get('fee_rate')
+    if type(shares) is not int or not 0 <= shares <= MAX_SHARES:
+        _refuse('its shares are not a whole number')
+    if rate is not None and not (isinstance(rate, str) and _RATE.fullmatch(rate)):
+        _refuse('its fee rate is not a percentage written as text')
+    return Borrow(generated, shares, None if rate is None else Decimal(rate))
+
+
+def borrow_refusal(borrow: Borrow, shares: int, now: datetime) -> str:
+    """Say why an order that sells first must not be sent, or return an empty string."""
+    age = now - borrow.generated
+    if age > BORROW_AGE:
+        return 'the borrow list is too old'
+    if age < -BORROW_AGE:
+        return 'the borrow list is from the future'
+    if borrow.shares is None:
+        return 'the stock is not on the borrow list'
+    if borrow.shares < BORROW_MULTIPLE * shares:
+        return 'too few shares can be borrowed'
+    return ''
+
+
+def read_restriction(path: Path, symbol: str) -> Restriction:
+    """Return whether the restricted list names a stock, or raise `ListError`."""
+    generated, row = _read(path, symbol)
+    triggered = '' if row is None else row.get('triggered_at', '')
+    return Restriction(
+        generated,
+        listed=row is not None,
+        triggered_at=triggered if isinstance(triggered, str) else '',
+    )

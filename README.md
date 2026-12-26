@@ -285,15 +285,36 @@ A closed port sends no message. Look at `status`, or have something else watch t
 
 ### Paper instructions
 
-On the paper account the program can take trade instructions from files (design section
-4.11). So far there is only a dry run. It checks the files, applies the times and the limits
-and keeps a ledger, without a connection to IB:
+On the paper account the program can carry out trade instructions from files (design
+section 4.11). One call is one pass: it takes in new files, sends what is due, and looks
+after what is open. Something outside this repository calls it every minute:
 
 ```sh
-uv run --locked python -m quant_trading instructions --config <file> --dry-run
+uv run --locked python -m quant_trading instructions --config <file>
 ```
 
-It has a configuration file of its own. Every value is required, `mode` and `port` take no
+| Option | What it does |
+|---|---|
+| none | One pass |
+| `--dry-run` | Check the files, the times and the limits on a ledger of its own, without a connection |
+| `--first-run` | Create the ledger for sending. Only for an account from which no instruction was ever sent |
+| `--halt --reason "why"` | Open nothing more and cancel opening orders. Closing orders stay and are still sent |
+| `--flatten --reason "why"` | Cancel every order of the instructions and close the positions at the market, during a session |
+| `--resume --reason "why"` | End `--halt` or `--flatten` |
+| `--reset-clock --reason "why"` | Count the clock from now on. Only after it ran ahead and is right again: compare it with another clock first |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Nobody is needed |
+| 1 | An alarm; the heartbeat says which |
+| 2 | Wrong options or configuration; no heartbeat is written |
+| 3 | Another process holds the account's run lock, such as the pass before; nothing was done |
+
+**Before the first pass that sends:** stop the rule's scheduled agent (`launchctl bootout`,
+above), because the rule stops at a position or an order that is not its own. Turn off the
+Gateway's Read-Only API.
+
+It has a configuration file of its own. Every value outside `[closing]` is required, `mode` and `port` take no
 other value, and relative paths start at the file's folder. The amounts here are invented:
 
 ```toml
@@ -303,17 +324,32 @@ mode = "paper"
 id = "DU0000000"
 
 [gateway]
+host = "127.0.0.1"
 port = 4002
+client_id = 41         # used by nothing else
+connect_seconds = 10
+request_seconds = 10
 
 [paths]
 instructions = "instructions"          # the folder with the instruction files
 ledger = "ledger/instructions.sqlite"  # a dry run uses instructions.dry-run.sqlite
 locks = "locks"                        # the same folder as paths.locks of the rule
+results = "results.jsonl"
+heartbeat = "heartbeat.json"
+borrow_list = "borrow.json"
+restricted_list = "restricted.json"
 
 [limits]
 per_order = "1000"  # US dollars at the reference price
 total = "2500"      # all unfinished instructions together
 positions = 3       # how many may be unfinished
+
+# This table may be left out, and so may each line. These are the defaults, in minutes.
+[closing]
+open_auction_from_minutes = 25   # before the open: an order for the opening auction
+close_auction_from_minutes = 11  # after the open: an order for the closing auction
+day_order_from_minutes = 1       # after the open: a market order for what is left
+day_order_until_minutes = 2      # before the close: no market order from here on
 ```
 
 One file holds one instruction and is named after its `id`. Write it under a name that does
@@ -353,19 +389,45 @@ must be on their session's day, at 09:26 Eastern or earlier for the opening auct
 at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
 `send_by` must also be after the opening auction.
 
-Each line says what happened to one instruction: `recorded`, `would send`, `skipped`,
-`expired`, `finished`, `refused` or `changed`. The command says each once, except `refused`
-and `changed`, which it repeats with status 1 for as long as the file is there. The last line
-gives the number of orders this pass would send, of instructions still waiting, of positions
-that have not ended, and of files refused or changed.
-
 To withdraw an opening order, remove its file before the pass that would send the order
 reads the folder. Later in that pass it is too late.
 
-Keep the configuration file, the instructions, the ledger and the locks outside every git
-working copy. The command refuses a path inside one, also when git ignores it. It also stops
-when its clock is behind a moment the ledger has seen, and when the ledger file is empty:
-restore that from a backup, since a new one would not know what was already decided.
+**The two lists.** An order that sells first is sent only when the borrow list shows three
+times its shares and is at most 30 minutes old. The restricted list only marks the result.
+Whoever writes them replaces each file in one step. `fee_rate` is the yearly rate in percent:
+
+```json
+{"schema": 1, "generated": "2026-03-03T09:00:00-05:00",
+ "rows": [{"symbol": "FAKECO", "shares": 1000, "fee_rate": "1.25"}]}
+```
+
+```json
+{"schema": 1, "generated": "2026-03-03T09:00:00-05:00",
+ "rows": [{"symbol": "FAKECO", "triggered_at": "2026-03-02T10:00:00-05:00"}]}
+```
+
+**The heartbeat** is replaced by every pass that held the lock. Somebody is needed when
+`alarm` is not empty, when `at` is several minutes old, or when the file cannot be read:
+
+| Key | Content |
+|---|---|
+| `at`, `started_at` | When the pass ended and began, Eastern |
+| `status` | The exit status, 0 or 1 |
+| `alarm` | What this pass found, one text each; empty when nobody is needed |
+| `recent_alarms` | The alarms of the last 24 hours with their times, each at most once an hour |
+| `gateway` | `connected`, `not needed`, `failed`, or what the port did |
+| `clock` | `ok` or `behind` |
+| `switch` | `off`, `halt` or `flatten` |
+| `sent`, `cancelled` | Orders sent and cancels requested in this pass |
+| `waiting`, `unfinished` | How many openings are undecided, and the ids that are not finished |
+
+`recent_alarms`, `switch`, `waiting` and `unfinished` are missing when the ledger could not
+be opened. The results file has one line of JSON for each instruction that was decided on;
+design section 4.11 says what is in it. Both files hold positions: keep them private.
+
+Keep the configuration file and everything it names outside every git working copy. The
+command refuses a path inside one, also when git ignores it. When it says that the ledger is
+missing or empty, restore it from a backup: a new one would not know what was already sent.
 
 ### Paper performance
 
@@ -730,7 +792,7 @@ uv run --locked python -m tests.paper_tests.hours show
 uv run --locked python -m tests.paper_tests.reads all
 ```
 
-`reads all` runs every read the program itself will use (design section 4.8) and names
+`reads all` runs every read of the rule's own broker (design section 4.8) and names
 the ones that failed in `failed_reads`.
 
 To check US common stocks, supply each symbol and primary exchange as a pair.

@@ -6,23 +6,33 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from quant_trading.common.records import Fill
+from quant_trading.instruction_broker.port import Timing
 from quant_trading.instructions.files import Instruction, read_instruction
 from quant_trading.instructions.limits import Limits
 from quant_trading.instructions.store import (
     ClockWentBackError,
+    Commission,
     InstructionLedger,
     InstructionLedgerError,
     Kind,
+    MissingLedgerError,
+    NewOrder,
     Offer,
     Purpose,
+    Role,
+    Step,
+    Switch,
 )
 from quant_trading.ledger.store import Ledger
+from quant_trading.orders.planning import Side
 from tests.simulation.instructions import ACCOUNT, raw, symbol
 
 LIMITS = Limits(per_order=Decimal(1000), total=Decimal(2500), positions=3)
@@ -36,6 +46,11 @@ SECOND = timedelta(seconds=1)
 def path(tmp_path: Path) -> Path:
     """Return where the ledger is kept."""
     return tmp_path / 'instructions.sqlite'
+
+
+def fill(key: str, ref: str = 'pi-a1-o', shares: int = 10, price: str = '50') -> Fill:
+    """Return an execution of an order."""
+    return Fill(key, ref, 901, shares, Decimal(price), START, 'api')
 
 
 def add(ledger: InstructionLedger, name: str = 'a1') -> Instruction:
@@ -159,21 +174,52 @@ def test_another_file_is_refused_and_not_changed(path: Path):
     assert path.read_bytes() == before
 
 
+TABLES = (
+    'ledger',
+    'clock',
+    'switch',
+    'alarm',
+    'instruction',
+    'event',
+    'sent',
+    'step',
+    'fill',
+    'commission',
+    'refusal',
+)
+OPENING = NewOrder('pi-a1-o', Role.OPEN, Side.BUY, 10, Timing.OPEN, 901)
+"""The opening order of the good file."""
+
+
 def rows(path: Path) -> dict[str, list[object]]:
     """Return every row of every table, read by a connection of its own."""
     with closing(sqlite3.connect(path)) as db:
         return {
             table: db.execute(f'SELECT * FROM {table}').fetchall()  # noqa: S608 - names below
-            for table in ('ledger', 'clock', 'instruction', 'event', 'refusal')
+            for table in TABLES
         }
 
 
 @pytest.mark.parametrize(
     'statement',
     [
-        *(f'DELETE FROM {name}' for name in ('ledger', 'instruction', 'event')),  # noqa: S608
-        'DELETE FROM refusal',
-        'DELETE FROM clock',
+        *(f'DELETE FROM {name}' for name in TABLES),  # noqa: S608 - names above
+        "UPDATE switch SET state = 'off'",
+        "UPDATE alarm SET text = ''",
+        'UPDATE sent SET shares = 1',
+        "UPDATE step SET kind = 'missing'",
+        'UPDATE fill SET shares = 1',
+        "UPDATE commission SET amount = '0'",
+        'UPDATE clock SET era = 2',
+        "UPDATE clock SET reason = 'x'",
+        "INSERT {how} INTO clock VALUES (0, '2027', '')",
+        "INSERT {how} INTO switch VALUES (1, '', 'off', '')",
+        "INSERT {how} INTO alarm VALUES (1, '', '')",
+        "INSERT {how} INTO sent VALUES ('pi-b1-o', 'b1', 'close', 'buy', 1, 'day', 1, '')",
+        "INSERT {how} INTO sent VALUES ('other', 'b1', 'open', 'buy', 1, 'day', 1, '')",
+        "INSERT {how} INTO step VALUES (1, 'pi-b1-o', '', 'ended', 0, '')",
+        "INSERT {how} INTO fill VALUES ('x.01', 'pi-b1-o', 1, '1', '')",
+        "INSERT {how} INTO commission VALUES ('x.01', '0', 'USD')",
         "UPDATE ledger SET purpose = 'send'",
         "UPDATE instruction SET content = ''",
         "UPDATE event SET kind = 'claimed'",
@@ -181,7 +227,7 @@ def rows(path: Path) -> dict[str, list[object]]:
         "UPDATE clock SET latest = '2026-03-03T13:00:00.000000+00:00'",
         "INSERT {how} INTO ledger VALUES ('DU0000000', 'send')",
         "INSERT {how} INTO ledger VALUES ('DU1111111', 'send')",
-        "INSERT {how} INTO clock VALUES (1, '2026-03-03T13:00:00.000000+00:00')",
+        "INSERT {how} INTO clock VALUES (1, '2026-03-03T13:00:00.000000+00:00', '')",
         "INSERT {how} INTO instruction VALUES ('a1', '', '', '')",
         "INSERT {how} INTO refusal VALUES ('b.json', '{digest}', '', '')",
         "INSERT {how} INTO event VALUES (1, 'b1', '', 'changed', '')",
@@ -199,7 +245,12 @@ def test_the_file_refuses_to_change_remove_or_replace_a_row(
     with closing(InstructionLedger.open(path, ACCOUNT, Purpose.DRY_RUN)) as ledger:
         first, second = add(ledger), add(ledger, 'b1')
         ledger.refuse('b.json', b'', 'why', START)
-        ledger.decide_opening(second, LIMITS, START, offered=True)
+        order = replace(OPENING, order_ref='pi-b1-o')
+        ledger.decide_opening(second, LIMITS, START, offered=True, order=order)
+        ledger.add_step('pi-b1-o', Step.ACCEPTED, START)
+        ledger.add_fill(fill('x.01', 'pi-b1-o'), Commission(Decimal(1), 'USD'))
+        ledger.set_switch(Switch.HALT, 'why', START)
+        ledger.record_alarm('look', START, quiet=SECOND)
         ledger.finish('b1', 'done', START)
         ledger.decide_opening(first, LIMITS, SEND_BY, offered=True)
     before = rows(path)
@@ -367,3 +418,94 @@ def test_claims_made_at_the_same_time_stay_within_the_limits(path: Path):
         results = list(pool.map(claim, names))
 
     assert sorted(filter(None, results)) == [Kind.CLAIMED] * 2 + [Kind.SKIPPED] * 4
+
+
+def test_a_missing_ledger_is_created_only_when_asked(path: Path):
+    """The message says what to do first."""
+    with pytest.raises(MissingLedgerError, match='--first-run'):
+        InstructionLedger.open(path, ACCOUNT, Purpose.SEND, create=False)
+    assert not path.exists()
+
+    InstructionLedger.open(path, ACCOUNT, Purpose.SEND).close()
+    InstructionLedger.open(path, ACCOUNT, Purpose.SEND, create=False).close()
+
+
+def test_the_opening_order_is_stored_with_its_claim(path: Path):
+    """A claim without its order would leave a sent order unknown."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        instruction = add(ledger)
+        lead = timedelta(seconds=30)
+        for now in (SEND_BY - lead, SEND_BY - SECOND):
+            assert (
+                ledger.decide_opening(
+                    instruction, LIMITS, now, offered=True, order=OPENING, lead=lead
+                )
+                is None
+            )
+        assert ledger.orders('a1') == []
+
+        event = ledger.decide_opening(
+            instruction, LIMITS, SEND_BY - SECOND, offered=True, order=OPENING
+        )
+
+        assert event is not None
+        (order,) = ledger.orders('a1')
+        assert (order.order, order.remaining) == (OPENING, 10)
+
+
+def test_a_switch_stops_a_decision_that_is_under_way(path: Path):
+    """A person sets it while another process goes through the files."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        instruction = add(ledger)
+        with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as person:
+            person.set_switch(Switch.HALT, 'why', START)
+        assert ledger.decide_opening(instruction, LIMITS, START, offered=True) is None
+
+        ledger.set_switch(Switch.OFF, 'why', START)
+        event = ledger.decide_opening(instruction, LIMITS, START, offered=True)
+        assert event is not None
+
+
+def test_fills_count_once_and_the_larger_number_stands(path: Path):
+    """IB's own count of an order can be ahead of its executions."""
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.decide_opening(add(ledger), LIMITS, START, offered=True, order=OPENING)
+        for _ in range(2):
+            ledger.add_fill(fill('x.01', shares=4), None)
+        ledger.add_fill(fill('x.02', shares=4, price='49'), None)
+        ledger.add_step('pi-a1-o', Step.COUNTED, START, shares=3)
+        assert ledger.orders('a1')[0].filled == 4
+        ledger.add_step('pi-a1-o', Step.COUNTED, START, shares=6)
+        (order,) = ledger.orders('a1')
+        assert (order.filled, order.remaining) == (6, 4)
+        assert ledger.commissions(order) == [None]
+
+        with pytest.raises(InstructionLedgerError, match='reported twice'):
+            ledger.add_fill(fill('x.01', shares=5), None)
+        ledger.add_step('pi-a1-o', Step.ENDED, START)
+        assert ledger.orders('a1')[0].remaining == 0
+
+
+def test_a_new_count_of_the_clock_keeps_the_former_one(path: Path):
+    """It needs a clock that is behind, and moves forward from there."""
+    ahead = START + timedelta(days=30)
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        ledger.observe(ahead)
+        with pytest.raises(InstructionLedgerError, match='not behind'):
+            ledger.reset_clock(ahead, 'why')
+
+        assert ledger.reset_clock(START, 'it ran ahead') == ahead
+        ledger.observe(START)
+        with pytest.raises(ClockWentBackError):
+            ledger.observe(START - SECOND)
+    assert len(rows(path)['clock']) == 2
+
+
+def test_the_same_alarm_is_kept_once_in_a_while(path: Path):
+    """A pass every minute would otherwise fill the ledger."""
+    hour = timedelta(hours=1)
+    with closing(InstructionLedger.open(path, ACCOUNT, Purpose.SEND)) as ledger:
+        for minutes in (0, 1, 59, 60, 61):
+            ledger.record_alarm('look', START + minutes * hour / 60, quiet=hour)
+
+        assert [at for at, _ in ledger.alarms(START)] == [START, START + hour]

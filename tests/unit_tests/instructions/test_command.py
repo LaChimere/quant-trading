@@ -74,6 +74,14 @@ class Trial:
             return [event.kind for event in ledger.events(name)]
 
 
+def options(config: Path, **given: Any) -> argparse.Namespace:
+    """Return the command's options as the command line gives them."""
+    names = ('dry_run', 'first_run', 'halt', 'flatten', 'resume', 'reset_clock')
+    return argparse.Namespace(
+        **{'config': config, 'reason': '', **dict.fromkeys(names, False), **given}
+    )
+
+
 @pytest.fixture
 def trial(tmp_path: Path) -> Trial:
     """Return a trial with nothing in its folder."""
@@ -397,7 +405,7 @@ def test_the_first_dry_run_keeps_a_configuration_of_any_name(tmp_path: Path):
     text = CONFIG.replace('state/instructions.sqlite', 'book.sqlite')
     file.write_text(text, encoding='utf-8')
 
-    status, _ = command(argparse.Namespace(config=file, dry_run=True), print)
+    status, _ = command(options(file, dry_run=True), print)
 
     assert status == 0
     assert file.read_text(encoding='utf-8') == text
@@ -548,7 +556,7 @@ def no_kill_ports(config: KillConfig) -> KillPorts:
 
 
 def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
-    """Sending does not exist yet, so the command without `--dry-run` is refused."""
+    """It asks for no connection of any kind."""
     write(trial.folder, **future())
     out = io.StringIO()
 
@@ -558,16 +566,13 @@ def test_the_command_line_makes_a_dry_run_and_nothing_else(trial: Trial):
 
     umask = os.umask(0o077)
     try:
-        assert run() == 2
-        assert 'not built yet' in out.getvalue()
-        assert not (trial.folder / 'state').exists()
         assert run('--dry-run') == 0
     finally:
         os.umask(umask)
 
     lines = out.getvalue().splitlines()
-    assert lines[1].startswith('recorded: a1: buy 10 FAKECO')
-    assert lines[2] == (
+    assert lines[0].startswith('recorded: a1: buy 10 FAKECO')
+    assert lines[1] == (
         'dry run: would send now: 0; waiting: 1; positions: 0; '
         'files refused or changed: 0; nothing was sent'
     )
@@ -582,10 +587,32 @@ def test_a_folder_in_a_working_copy_is_refused(trial: Trial):
     assert git is not None
     subprocess.run([git, 'init', '-q', str(trial.folder)], check=True)  # noqa: S603
 
-    status, line = command(argparse.Namespace(config=trial.file, dry_run=True), print)
+    status, line = command(options(trial.file, dry_run=True), print)
 
     assert status == 2
     assert 'inside a git working copy' in line
+    assert not (trial.folder / 'state').exists()
+
+
+@pytest.mark.parametrize(
+    ('given', 'says'),
+    [
+        ({'halt': True, 'flatten': True, 'reason': 'x'}, 'one option at a time'),
+        ({'dry_run': True, 'first_run': True}, 'one option at a time'),
+        ({'halt': True}, '--reason goes with'),
+        ({'reset_clock': True, 'reason': ' '}, '--reason goes with'),
+        ({'reason': 'x'}, '--reason goes with'),
+        ({}, 'without a broker'),
+    ],
+)
+def test_options_that_do_not_fit_are_refused(
+    trial: Trial, given: dict[str, Any], says: str
+):
+    """Nothing is written for them."""
+    status, line = command(options(trial.file, **given), print)
+
+    assert status == 2
+    assert says in line
     assert not (trial.folder / 'state').exists()
 
 

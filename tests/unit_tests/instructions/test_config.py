@@ -2,12 +2,14 @@
 
 import shutil
 import subprocess
+from datetime import timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
 
 from quant_trading.instructions.config import (
+    ClosingTimes,
     check_paths,
     load_config,
     require_paper,
@@ -99,7 +101,11 @@ def test_both_forms_of_a_paper_account_id_are_accepted(account: str):
         ('total = "2500"', 'total = "-1"', 'total must be an amount'),
         ('total = "2500"', 'total = "inf"', 'total must be an amount'),
         ('instructions = "inbox"', 'instructions = " "', 'must not be empty'),
-        ('[gateway]\nport = 4002', 'gateway = 4002', 'gateway must be a table'),
+        ('[limits]\n', '[limit]\n', 'lacks limits'),
+        ('client_id = 41', 'client_id = 0', 'gateway.client_id must be from 1'),
+        ('request_seconds = 10', 'request_seconds = 61', 'must be from 1 to 60'),
+        ('host = "127.0.0.1"', 'host = "a b"', 'gateway.host is not a host'),
+        ('results = "out/results.jsonl"', '', 'paths lacks results'),
         ('[gateway]', '[gateway', 'cannot be read'),
     ],
 )
@@ -108,8 +114,6 @@ def test_a_file_that_differs_in_one_thing_is_refused(
 ):
     """No value has a default."""
     text = CONFIG.replace(old, new)
-    if new == 'gateway = 4002':
-        text = f'{new}\n{CONFIG.replace(old, "")}'
     assert text != CONFIG
 
     with pytest.raises(ConfigError, match=says) as refusal:
@@ -128,6 +132,10 @@ def test_a_missing_file_is_refused_without_its_path(tmp_path: Path):
 
 PLACES = {
     'instructions.toml': 'the configuration file',
+    'out/results': 'paths.results',
+    'out/heartbeat': 'paths.heartbeat',
+    'lists/borrow': 'paths.borrow_list',
+    'lists/restricted': 'paths.restricted_list',
     'inbox': 'paths.instructions',
     'state': 'paths.ledger',
     'locks': 'paths.locks',
@@ -150,7 +158,7 @@ def test_each_place_must_be_outside_a_working_copy(tmp_path: Path, place: str):
     init(inside)
     outside.mkdir()
     text = CONFIG
-    for name in ('inbox', 'state', 'locks'):
+    for name in list(PLACES)[1:]:
         folder = inside if name == place else outside
         text = text.replace(f'"{name}', f'"{folder.as_posix()}/deep/{name}')
     path = write(inside if place == 'instructions.toml' else outside, text)
@@ -212,3 +220,44 @@ def test_one_file_cannot_be_both_ledgers(tmp_path: Path, link: str):
 
     with pytest.raises(ConfigError, match='is the same file as'):
         check_paths(path, config)
+
+
+def test_two_other_files_cannot_be_one_either(tmp_path: Path):
+    """The heartbeat would replace the results."""
+    text = CONFIG.replace('out/heartbeat.json', 'out/results.jsonl')
+    path = write(tmp_path, text)
+
+    with pytest.raises(
+        ConfigError, match=r'heartbeat is the same file as paths\.results'
+    ):
+        check_paths(path, load_config(path))
+
+
+def test_the_closing_times_have_defaults_and_can_be_changed(tmp_path: Path):
+    """They are minutes from the open or the close of the day."""
+    assert load_config(write(tmp_path)).closing == ClosingTimes(
+        timedelta(minutes=25),
+        timedelta(minutes=11),
+        timedelta(minutes=1),
+        timedelta(minutes=2),
+    )
+
+    changed = f'{CONFIG}\n[closing]\nclose_auction_from_minutes = 20\n'
+    times = load_config(write(tmp_path, changed)).closing
+    assert times.close_auction_from == timedelta(minutes=20)
+    assert times.open_auction_from == timedelta(minutes=25)
+
+
+@pytest.mark.parametrize(
+    ('line', 'says'),
+    [
+        ('close_auction_from = 20', 'unknown keys'),
+        ('close_auction_from_minutes = "20"', 'must be a whole number'),
+        ('close_auction_from_minutes = 0', 'must be from 1 to 180'),
+        ('day_order_until_minutes = 181', 'must be from 1 to 180'),
+    ],
+)
+def test_a_wrong_closing_time_is_refused(tmp_path: Path, line: str, says: str):
+    """An unknown name would otherwise leave the default in place unseen."""
+    with pytest.raises(ConfigError, match=says):
+        load_config(write(tmp_path, f'{CONFIG}\n[closing]\n{line}\n'))
