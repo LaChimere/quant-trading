@@ -322,7 +322,7 @@ not end in `.json`, rename it when it is whole, and do not change it afterwards:
 {
   "schema": 1,
   "id": "a1",
-  "symbol": "AAAA",
+  "symbol": "FAKECO",
   "primary_exchange": "NYSE",
   "currency": "USD",
   "shares": 10,
@@ -346,15 +346,25 @@ not end in `.json`, rename it when it is whole, and do not change it afterwards:
 ```
 
 `side` is `buy` or `sell`, and the closing order is on the other side. `auction` is `open`
-or `close`. `id` has 2 to 32 lowercase letters, digits and hyphens. Both `send_by` times
+or `close`. `id` has 2 to 32 lowercase letters, digits and hyphens, begins and ends with a letter or
+digit, and does not begin with `qt-`, which the rule's orders use. Both `send_by` times
 must be on their session's day, at 09:26 Eastern or earlier for the opening auction and
-at 15:40 or earlier for the closing one (12:40 on an early close).
+at 15:40 or earlier for the closing one (12:40 on an early close). The closing order's
+`send_by` must also be after the opening auction.
 
 Each line says what happened to one instruction: `recorded`, `would send`, `skipped`,
 `expired`, `finished`, `refused` or `changed`. The command says each once, except `refused`
 and `changed`, which it repeats with status 1 for as long as the file is there. The last line
-counts them. Keep all of these files outside the repository; the command refuses paths that
-git could commit.
+gives the number of orders this pass would send, of instructions still waiting, of positions
+that have not ended, and of files refused or changed.
+
+To withdraw an opening order, remove its file before the pass that would send the order
+reads the folder. Later in that pass it is too late.
+
+Keep the configuration file, the instructions, the ledger and the locks outside every git
+working copy. The command refuses a path inside one, also when git ignores it. It also stops
+when its clock is behind a moment the ledger has seen, and when the ledger file is empty:
+restore that from a backup, since a new one would not know what was already decided.
 
 ### Paper performance
 

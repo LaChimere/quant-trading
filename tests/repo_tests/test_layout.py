@@ -135,7 +135,8 @@ def test_only_the_ledger_package_and_the_run_command_know_the_ledger_and_sqlite(
     """Signals, targets, orders and data stay usable without the ledger, as in a backtest.
 
     The run lock, the schedule, the configuration and the reports stay free
-    of it too; only the modules that join everything into a run are exempt.
+    of it too; only the modules that join everything into a run are exempt. The
+    paper instructions may use SQLite for their own ledger, and not the rule's.
     """
     package = ROOT / 'src' / 'quant_trading'
     offenders = sorted(
