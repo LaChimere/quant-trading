@@ -626,9 +626,7 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     def refuse(timeout: float) -> bool:
         assert timeout > 0
         assert gateway.wait.call_count == 1
-        gateway.ib.wrapper.error(
-            subscribe.call_args.args[0], 354, 'no subscription', ''
-        )
+        gateway.ib.wrapper.error(subscribe.call_args.args[0], 200, 'no stock', '')
         return True
 
     gateway.wait.side_effect = refuse
@@ -638,7 +636,119 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
         assert broker.system_errors() == ()
     gateway.wait.assert_called_once()
     cancel.assert_not_called()
-    assert quote.errors == (Problem(354, 'no subscription'),)
+    subscribe.assert_called_once()
+    assert quote == Availability(None, None, (Problem(200, 'no stock'),))
+
+
+type Callback = tuple[str, int, *tuple[str | float, ...]]
+BORROW: list[Callback] = [('tickGeneric', 46, 3.0), ('tickSize', 89, 500)]
+FELL_BACK = ['request 1', 'type 3', 'request 3', 'cancel', 'type 1']
+
+
+class Quotes:
+    """Send scripted callbacks for each requested market data type."""
+
+    def __init__(
+        self,
+        gateway: Gateway,
+        patch: pytest.MonkeyPatch,
+        answers: dict[int, list[Callback]],
+    ) -> None:
+        self.log: list[str] = []
+        self._wrapper = gateway.ib.wrapper
+        self._answers = answers
+        self._pending: list[tuple[int, Callback]] = []
+        self._kind = 1
+        client = gateway.ib.client
+        patch.setattr(client, 'reqMarketDataType', self._switch)
+        patch.setattr(client, 'reqMktData', self._request)
+        patch.setattr(client, 'cancelMktData', self._cancel)
+        gateway.wait.side_effect = self._deliver
+
+    def _switch(self, kind: int) -> None:
+        self._kind = kind
+        self.log.append(f'type {kind:d}')
+
+    def _cancel(self, _number: int) -> None:
+        self.log.append('cancel')
+
+    def _request(self, number: int, *_args: object) -> None:
+        self.log.append(f'request {self._kind:d}')
+        self._pending = [(number, answer) for answer in self._answers[self._kind]]
+
+    def _deliver(self, timeout: float) -> bool:
+        assert timeout > 0
+        if not self._pending:
+            return False
+        number, (name, *values) = self._pending.pop(0)
+        getattr(self._wrapper, name)(number, *values)
+        return True
+
+
+@pytest.mark.parametrize('code', [354, 10089, 10186])
+def test_delayed_data_without_a_subscription(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, code: int
+):
+    """Wait for every delayed field, keep both errors and go back to live."""
+    quotes = Quotes(
+        gateway,
+        monkeypatch,
+        {
+            1: [('error', code, 'refused', '')],
+            3: [
+                ('marketDataType', 3),
+                ('error', 10167, 'delayed', ''),
+                *BORROW,
+                ('tickGeneric', 90, 0.0),
+                ('priceSizeTick', 66, 10.0, 1),
+                ('priceSizeTick', 67, 11.0, 1),
+                ('priceSizeTick', 68, 10.5, 1),
+                ('priceSizeTick', 75, 9.0, 0),
+            ],
+        },
+    )
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        quote = broker.availability(broker.resolve(*LISTING))
+    problems = (Problem(code, 'refused'), Problem(10167, 'delayed'))
+    assert quote == Availability(
+        3.0, 500, problems, 10.0, 11.0, 10.5, 9.0, 0, 'delayed'
+    )
+    assert quotes.log == FELL_BACK
+
+
+def test_live_data_stays_live(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """Never ask for delayed data when IB serves live data."""
+    answers: list[Callback] = [
+        ('marketDataType', 1),
+        ('tickGeneric', 49, 1.0),
+        *BORROW,
+    ]
+    quotes = Quotes(gateway, monkeypatch, {1: answers})
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        quote = broker.availability(broker.resolve(*LISTING))
+    assert quote == Availability(3.0, 500, halted=1, market_data='live')
+    assert quotes.log == ['request 1', 'cancel']
+
+
+@pytest.mark.parametrize('halt', [None, -1.0, 3.0])
+def test_unusable_delayed_halt(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, halt: float | None
+):
+    """Report only the halt codes IB documents, and restore live data anyway."""
+    ticks: list[Callback] = [] if halt is None else [('tickGeneric', 90, halt)]
+    quotes = Quotes(
+        gateway,
+        monkeypatch,
+        {
+            1: [('error', 10089, 'refused', '')],
+            3: [('marketDataType', 3), *BORROW, *ticks],
+        },
+    )
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        quote = broker.availability(broker.resolve(*LISTING))
+    assert quote.halted is None
+    assert quote.market_data == 'delayed'
+    assert quotes.log == FELL_BACK
 
 
 def test_commission_pairing(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):

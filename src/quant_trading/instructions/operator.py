@@ -11,6 +11,7 @@ from quant_trading.broker.port import BrokerError
 from quant_trading.common.checks import require_shares
 from quant_trading.instruction_broker.ib import SnapshotError, paper_broker
 from quant_trading.instruction_broker.port import (
+    DELAYED_NOTICES,
     Outcome,
     SessionError,
     SessionFault,
@@ -144,9 +145,17 @@ def _stock(broker: PaperBroker, symbol: str, exchange: str) -> Row:
         last=quote.last,
         close=quote.close,
         halted=quote.halted,
+        market_data=quote.market_data,
         errors=[error.code for error in quote.errors],
     )
     return row
+
+
+def _unexpected(quote: Row) -> bool:
+    codes = set(quote.get('errors', ()))
+    if quote.get('market_data') == 'delayed':
+        codes -= DELAYED_NOTICES
+    return bool(codes)
 
 
 def _missing_fee(fill: Execution) -> bool:
@@ -207,7 +216,7 @@ def _status(broker: PaperBroker, stocks: list[Listing]) -> Result:
         )
         quotes[key] = quote
         if quote and (
-            quote.get('errors')
+            _unexpected(quote)
             or any(
                 quote.get(field) is None
                 for field in (

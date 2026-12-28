@@ -15,7 +15,6 @@ from ib_async import (
     Execution,
     Order,
     OrderState,
-    Ticker,
 )
 
 from quant_trading.instruction_broker import ib
@@ -24,6 +23,7 @@ from quant_trading.instructions.files import EASTERN
 from tests.simulation.instructions import ACCOUNT, CONFIG, SYMBOL, values
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     import pytest
@@ -86,6 +86,11 @@ class Desk:
         self.after = Mock()
         self.before_end = Mock()
         self.wait = Mock(return_value=False)
+        self.subscribed = True
+        self.halt = 0
+        self.warnings: list[int] = []
+        self.data_types = [1]
+        self.updates: list[Callable[[], None]] = []
         self.working_contract = CONTRACT
         self.perm = 100
         self.ids = iter(range(11, 10000))
@@ -116,22 +121,44 @@ class Desk:
         client.reqExecutions = Mock(side_effect=self._executions)
         client.reqCompletedOrders = Mock(side_effect=self._completed)
         gateway.reqContractDetails = Mock(return_value=self.details)
-        gateway.reqMktData = Mock(
-            return_value=Ticker(
-                shortable=3,
-                shortableShares=100,
-                bid=1,
-                ask=2,
-                last=1,
-                close=1,
-                halted=0,
-            )
-        )
-        gateway.cancelMktData = Mock()
+        client.reqMktData = Mock(side_effect=self._quotes)
+        client.cancelMktData = Mock()
+        client.reqMarketDataType = Mock(side_effect=self.data_types.append)
         client.placeOrder = Mock(side_effect=self._place)
         client.cancelOrder = Mock(side_effect=self._cancel)
-        gateway.waitOnUpdate = self.wait
+        gateway.waitOnUpdate = self._update
         return gateway
+
+    def _update(self, timeout: float = 0) -> bool:
+        if self.updates:
+            self.updates.pop(0)()
+            return True
+        return self.wait(timeout=timeout)
+
+    def _quotes(self, request: int, *_args: object) -> None:
+        """Answer as IB does with or without a live data subscription."""
+        wrapper = self.ib.wrapper
+        kind = self.data_types[-1]
+        if not self.subscribed:
+            code = 10089 if kind == 1 else 10167
+            self.updates.append(lambda: wrapper.error(request, code, 'example', ''))
+            if kind == 1:
+                return
+        bid, ask, last, close, halted = (
+            (1, 2, 4, 9, 49) if kind == 1 else (66, 67, 68, 75, 90)
+        )
+
+        def ticks() -> None:
+            wrapper.marketDataType(request, kind)
+            for warning in self.warnings:
+                wrapper.error(request, warning, 'example', '')
+            wrapper.tickGeneric(request, 46, 3)
+            wrapper.tickSize(request, 89, 100)
+            for tick, price in ((bid, 1), (ask, 2), (last, 1), (close, 1)):
+                wrapper.priceSizeTick(request, tick, price, 1)
+            wrapper.tickGeneric(request, halted, self.halt)
+
+        self.updates.append(ticks)
 
     def _connect(self, *_args: object, **_options: object) -> None:
         """Name the accounts as the Gateway's greeting does."""

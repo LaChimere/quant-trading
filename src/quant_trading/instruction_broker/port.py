@@ -18,6 +18,10 @@ _SESSIONS = 21
 _REJECTED = 201
 _LOCATING = 404
 FINISHED = frozenset({'Filled', 'Cancelled', 'ApiCancelled'})
+NOT_SUBSCRIBED = frozenset({354, 10089, 10186})
+"""Errors that refuse live market data for want of a subscription."""
+DELAYED_NOTICES = NOT_SUBSCRIBED | {10167}
+"""Errors to expect with delayed data: the refusal and IB's notice."""
 
 
 def wait_budget(seconds: float) -> float:
@@ -129,7 +133,7 @@ class ReadError(BrokerError):
 
 @dataclass(frozen=True, slots=True)
 class Availability:
-    """Generic tick 236. None means the tick did not arrive."""
+    """Generic tick 236 and quotes. None means the tick did not arrive."""
 
     shortable: float | None
     shortable_shares: float | None
@@ -139,6 +143,7 @@ class Availability:
     last: float | None = None
     close: float | None = None
     halted: float | None = None
+    market_data: Literal['live', 'delayed'] | None = None
 
 
 @dataclass(frozen=True, slots=True)

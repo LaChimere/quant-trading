@@ -15,9 +15,11 @@ lazy from ib_async import (
     Contract,
     ContractDetails,
     ExecutionFilter,
+    MarketDataType,
     Order,
     OrderStatus,
     RequestError,
+    Ticker,
     Trade,
 )
 lazy from ib_async import Stock as IbStock
@@ -34,6 +36,7 @@ from quant_trading.common.checks import MAX_CONTRACT_ID
 from quant_trading.instruction_broker.events import Messages
 from quant_trading.instruction_broker.port import (
     FINISHED,
+    NOT_SUBSCRIBED,
     Availability,
     DailyBar,
     Execution,
@@ -123,6 +126,23 @@ def _wait(ib: IB, ready: Callable[[], bool], seconds: float) -> None:
 
 def _tick(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
+
+
+def _halt(ticker: Ticker) -> float | None:
+    """Read tick 90 for delayed data and tick 49 otherwise."""
+    delayed = ticker.marketDataType == MarketDataType.DELAYED
+    value = ticker.delayedHalted if delayed else ticker.halted
+    return value if value in {0, 1, 2} else None
+
+
+def _source(ticker: Ticker) -> Literal['live', 'delayed'] | None:
+    match ticker.marketDataType:
+        case MarketDataType.LIVE:
+            return 'live'
+        case MarketDataType.DELAYED:
+            return 'delayed'
+        case _:
+            return None
 
 
 class SnapshotError(SessionError):
@@ -352,10 +372,26 @@ class PaperBroker:
     def availability(
         self, stock: Stock, *, wait_seconds: float | None = None
     ) -> Availability:
-        """Read borrow ticks and quotes in one subscription."""
+        """Read borrow ticks and quotes, delayed if there is no live subscription.
+
+        The wait applies to each of the two requests.
+        """
         budget = self._budget(wait_seconds)
-        ib = self._ib
         contract = self._contract(stock)
+        live = self._quote(contract, budget)
+        if not any(error.code in NOT_SUBSCRIBED for error in live.errors):
+            return live
+        # Sessions here are always paper. A live account must have live data.
+        _read(lambda: self._ib.reqMarketDataType(MarketDataType.DELAYED))
+        try:
+            delayed = self._quote(contract, budget)
+        finally:
+            _read(lambda: self._ib.reqMarketDataType(MarketDataType.LIVE))
+        return replace(delayed, errors=live.errors + delayed.errors)
+
+    def _quote(self, contract: Contract, budget: float) -> Availability:
+        """Read one subscription of the type last requested."""
+        ib = self._ib
         errors: list[Problem] = []
         ended = False
 
@@ -373,10 +409,12 @@ class PaperBroker:
         ticker = _read(lambda: ib.reqMktData(contract, genericTickList='236'))
 
         def ready() -> bool:
-            return ended or (
-                _tick(ticker.shortable) is not None
-                and _tick(ticker.shortableShares) is not None
-            )
+            needed = [_tick(ticker.shortable), _tick(ticker.shortableShares)]
+            if _source(ticker) == 'delayed':
+                # The borrow ticks can come before the quotes.
+                prices = (ticker.bid, ticker.ask, ticker.last, ticker.close)
+                needed += [_halt(ticker), *map(_tick, prices)]
+            return ended or None not in needed
 
         ib.streamErrorEvent += on_error
         try:
@@ -389,7 +427,8 @@ class PaperBroker:
                 _tick(ticker.ask),
                 _tick(ticker.last),
                 _tick(ticker.close),
-                _tick(ticker.halted),
+                _halt(ticker),
+                _source(ticker),
             )
         finally:
             ib.streamErrorEvent -= on_error
