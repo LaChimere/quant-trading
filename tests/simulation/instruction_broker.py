@@ -97,6 +97,10 @@ class SimulatedInstructions:
         if wait_seconds is not None:
             wait_budget(wait_seconds)
 
+    def check_session(self) -> None:
+        """Refuse a closed or changed session."""
+        self._check()
+
     def resolve(self, symbol: str, primary_exchange: str, currency: str) -> Stock:
         """Look up the exact listing."""
         self._check()

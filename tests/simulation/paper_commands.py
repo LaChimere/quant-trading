@@ -88,8 +88,11 @@ class Desk:
         self.wait = Mock(return_value=False)
         self.subscribed = True
         self.halt = 0
+        self.requests = 0
         self.warnings: list[int] = []
+        self.before_quotes = Mock()
         self.data_types = [1]
+        self.switch = Mock(side_effect=self.data_types.append)
         self.updates: list[Callable[[], None]] = []
         self.working_contract = CONTRACT
         self.perm = 100
@@ -123,7 +126,7 @@ class Desk:
         gateway.reqContractDetails = Mock(return_value=self.details)
         client.reqMktData = Mock(side_effect=self._quotes)
         client.cancelMktData = Mock()
-        client.reqMarketDataType = Mock(side_effect=self.data_types.append)
+        client.reqMarketDataType = self.switch
         client.placeOrder = Mock(side_effect=self._place)
         client.cancelOrder = Mock(side_effect=self._cancel)
         gateway.waitOnUpdate = self._update
@@ -139,6 +142,8 @@ class Desk:
         """Answer as IB does with or without a live data subscription."""
         wrapper = self.ib.wrapper
         kind = self.data_types[-1]
+        self.requests += 1
+        self.updates.append(self.before_quotes)
         if not self.subscribed:
             code = 10089 if kind == 1 else 10167
             self.updates.append(lambda: wrapper.error(request, code, 'example', ''))

@@ -19,7 +19,6 @@ lazy from ib_async import (
     Order,
     OrderStatus,
     RequestError,
-    Ticker,
     Trade,
 )
 lazy from ib_async import Stock as IbStock
@@ -126,23 +125,6 @@ def _wait(ib: IB, ready: Callable[[], bool], seconds: float) -> None:
 
 def _tick(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
-
-
-def _halt(ticker: Ticker) -> float | None:
-    """Read tick 90 for delayed data and tick 49 otherwise."""
-    delayed = ticker.marketDataType == MarketDataType.DELAYED
-    value = ticker.delayedHalted if delayed else ticker.halted
-    return value if value in {0, 1, 2} else None
-
-
-def _source(ticker: Ticker) -> Literal['live', 'delayed'] | None:
-    match ticker.marketDataType:
-        case MarketDataType.LIVE:
-            return 'live'
-        case MarketDataType.DELAYED:
-            return 'delayed'
-        case _:
-            return None
 
 
 class SnapshotError(SessionError):
@@ -374,24 +356,38 @@ class PaperBroker:
     ) -> Availability:
         """Read borrow ticks and quotes, delayed if there is no live subscription.
 
-        The wait applies to each of the two requests.
+        The wait applies to each of the two requests. A session fault ends the
+        read with SessionError, before any further request.
         """
         budget = self._budget(wait_seconds)
         contract = self._contract(stock)
         live = self._quote(contract, budget)
-        if not any(error.code in NOT_SUBSCRIBED for error in live.errors):
+        refused = any(error.code in NOT_SUBSCRIBED for error in live.errors)
+        if live.halted or not refused:
             return live
         # Sessions here are always paper. A live account must have live data.
-        _read(lambda: self._ib.reqMarketDataType(MarketDataType.DELAYED))
+        self._request_type(MarketDataType.DELAYED)
         try:
             delayed = self._quote(contract, budget)
         finally:
-            _read(lambda: self._ib.reqMarketDataType(MarketDataType.LIVE))
-        return replace(delayed, errors=live.errors + delayed.errors)
+            if not self._messages.invalid:
+                self._request_type(MarketDataType.LIVE)
+        return replace(delayed, live_errors=live.errors)
+
+    def _request_type(self, kind: MarketDataType) -> None:
+        """End the session if the type of the next stream would be unknown."""
+        try:
+            self._ib.reqMarketDataType(kind)
+        except Exception:
+            self._messages.request_failed()
+            self.check_session()
+            raise
 
     def _quote(self, contract: Contract, budget: float) -> Availability:
         """Read one subscription of the type last requested."""
-        ib = self._ib
+        ib, messages = self._ib, self._messages
+        messages.check_managed(ib.managedAccounts())
+        self.check_session()
         errors: list[Problem] = []
         ended = False
 
@@ -407,29 +403,35 @@ class PaperBroker:
                 ended = stopped
 
         ticker = _read(lambda: ib.reqMktData(contract, genericTickList='236'))
+        (request,) = ib.streams(contract)
 
-        def ready() -> bool:
-            needed = [_tick(ticker.shortable), _tick(ticker.shortableShares)]
-            if _source(ticker) == 'delayed':
-                # The borrow ticks can come before the quotes.
-                prices = (ticker.bid, ticker.ask, ticker.last, ticker.close)
-                needed += [_halt(ticker), *map(_tick, prices)]
-            return ended or None not in needed
-
-        ib.streamErrorEvent += on_error
-        try:
-            _read(lambda: _wait(ib, ready, budget))
+        def quote() -> Availability:
+            source, halted = messages.halt(request)
+            bid, ask, last, close = (
+                price if ticker.defaults.isPrice(price) else None
+                for price in (ticker.bid, ticker.ask, ticker.last, ticker.close)
+            )
             return Availability(
                 _tick(ticker.shortable),
                 _tick(ticker.shortableShares),
                 tuple(errors),
-                _tick(ticker.bid),
-                _tick(ticker.ask),
-                _tick(ticker.last),
-                _tick(ticker.close),
-                _halt(ticker),
-                _source(ticker),
+                bid,
+                ask,
+                last,
+                close,
+                # IB can refuse a stream just after a 0. A halt still counts.
+                None if ended and halted == 0 else halted,
+                source,
             )
+
+        def ready() -> bool:
+            return messages.invalid or ended or quote().arrived
+
+        ib.streamErrorEvent += on_error
+        try:
+            _read(lambda: _wait(ib, ready, budget))
+            self.check_session()
+            return quote()
         finally:
             ib.streamErrorEvent -= on_error
             if not ended:

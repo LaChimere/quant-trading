@@ -16,7 +16,7 @@ lazy from collections.abc import Callable
 from quant_trading.broker.ib import Connection
 from quant_trading.broker.port import BrokerError
 from quant_trading.instruction_broker.ib import paper_broker
-from quant_trading.instruction_broker.port import ReadError
+from quant_trading.instruction_broker.port import ReadError, SessionError
 from tests.paper_tests.common import RESULTS, PaperOnlyError
 from tests.paper_tests.gateway import load_settings, stop
 lazy from quant_trading.instruction_broker.port import ProbeReader
@@ -38,6 +38,8 @@ def _failure(error: BrokerError) -> dict[str, object]:
 def _read(request: Callable[[], object]) -> object:
     try:
         return request()
+    except SessionError:
+        raise
     except BrokerError as error:
         return _failure(error)
 
@@ -45,6 +47,8 @@ def _read(request: Callable[[], object]) -> object:
 def _sample(reader: ProbeReader, symbol: str, exchange: str) -> dict[str, object]:
     try:
         stock = reader.resolve(symbol, exchange, 'USD')
+    except SessionError:
+        raise
     except BrokerError as error:
         return {'symbol': symbol, 'primary_exchange': exchange, **_failure(error)}
     return {
@@ -69,6 +73,7 @@ def probe(
         'account_type': reader.account_type,
         'stocks': [_sample(reader, symbol, exchange) for symbol, exchange in listings],
     }
+    reader.check_session()
     directory.mkdir(exist_ok=True)
     with NamedTemporaryFile(
         mode='w',

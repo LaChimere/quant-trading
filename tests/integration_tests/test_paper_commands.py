@@ -137,6 +137,49 @@ def test_unexpected_quote_error(desk: Desk, subscribed: bool, code: int):  # noq
     assert code in result['stocks'][STOCK]['errors']
 
 
+@pytest.mark.parametrize('fault', ['account', 'type'])
+def test_status_stops_at_a_session_fault(desk: Desk, fault: str):
+    """End the whole read, not just the stock that saw the fault."""
+    desk.subscribed = False
+
+    def fail() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if fault == 'account':
+            wrapper.managedAccounts(LIVE)
+            wrapper.managedAccounts(ACCOUNT)
+        else:
+            wrapper.updateAccountValue('AccountType', 'LIVE', '', ACCOUNT)
+
+    desk.before_quotes.side_effect = fail
+    result = desk.run('status', STOCK, 'YQXZ:NASDAQ', code=1)
+    assert result['reason'] == 'paper session invalid'
+    assert result['session_fault']
+    assert 'stocks' not in result
+    assert desk.requests == 1
+    assert desk.data_types == [1]
+    details: Any = desk.ib.reqContractDetails
+    details.assert_called_once()
+
+
+def test_status_stops_when_the_data_type_is_unknown(desk: Desk):
+    """Read no further stock after live data could not be restored."""
+    desk.subscribed = False
+
+    def switch(kind: int) -> None:
+        desk.data_types.append(kind)
+        if kind == 1:
+            raise TimeoutError
+
+    desk.switch.side_effect = switch
+    result = desk.run('status', STOCK, 'YQXZ:NASDAQ', code=1)
+    assert result['reason'] == 'paper session invalid'
+    assert result['session_fault'] == 'the API connection to the Gateway failed'
+    assert desk.requests == 2
+    assert desk.data_types == [1, 3, 1]
+    details: Any = desk.ib.reqContractDetails
+    details.assert_called_once()
+
+
 def test_status_without_a_halt_value(desk: Desk):
     """Delayed data without a usable halt value leaves the stock incomplete."""
     desk.subscribed = False
