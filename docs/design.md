@@ -539,6 +539,21 @@ gives the file format, limits and acceptance checks.
   the latest execution revision and flags conflicting terminal reports.
   After a lost reply it can recover a permanent id from one exact working
   order match.
+  Stock data is requested live. If IB answers that the account has no
+  subscription (error 354, 10089 or 10186), `status` asks once more for
+  delayed data, then sets the connection back to live. After any other error
+  the fields that arrived stay in the output, and the stock is incomplete.
+  `market_data` says which kind IB served, if IB confirmed one kind for the
+  whole request. Only then does the halt value count: tick 49 for live data,
+  tick 90 for delayed data, and exactly 0, 1 or 2. It is read as IB sends it,
+  because ib_async cuts a fraction off. If IB ends a request, its 0 no longer
+  counts, but a 1 or 2 does.
+  Before each request the command checks the session and its only account. A
+  session fault ends the whole read, and so does a failure to change the
+  market data type, because the type of the next request would be unknown.
+  Delayed data is about 15 minutes old, so it cannot show a halt that has just
+  begun. This fallback is for paper accounts. Trading these instructions on a
+  live account first needs live data and the owner's decision.
 - `open` checks the auction window, an unused reference, a flat non-base contract
   and the per-order and aggregate limits. `close` requires consistent opening
   fills and an exact position match. `reduce` takes a reason and at most the

@@ -115,7 +115,8 @@ def _parse(args: list[str]) -> tuple[Path, Command, list[Listing]]:
             raise ValueError
 
 
-def _stock(broker: PaperBroker, symbol: str, exchange: str) -> Row:
+def _stock(broker: PaperBroker, symbol: str, exchange: str) -> tuple[Row, bool]:
+    """Return what is known about a stock and whether that is complete."""
     details = broker.listings(symbol, exchange, 'USD')
     row: Row = {
         'unique': len(details) == 1,
@@ -124,7 +125,7 @@ def _stock(broker: PaperBroker, symbol: str, exchange: str) -> Row:
         'primary_exchange': None,
     }
     if len(details) != 1 or details[0].contract is None:
-        return row
+        return row, False
     contract = details[0].contract
     row.update(
         common=contract.secType == 'STK' and details[0].stockType == 'COMMON',
@@ -134,8 +135,10 @@ def _stock(broker: PaperBroker, symbol: str, exchange: str) -> Row:
     try:
         stock = broker.qualify(symbol, exchange, 'USD', details)
         quote = broker.availability(stock, wait_seconds=2)
+    except SessionError:
+        raise
     except BrokerError:
-        return row
+        return row, False
     row.update(
         shortable=quote.shortable,
         shortable_shares=quote.shortable_shares,
@@ -144,9 +147,10 @@ def _stock(broker: PaperBroker, symbol: str, exchange: str) -> Row:
         last=quote.last,
         close=quote.close,
         halted=quote.halted,
-        errors=[error.code for error in quote.errors],
+        market_data=quote.market_data,
+        errors=[error.code for error in quote.live_errors + quote.errors],
     )
-    return row
+    return row, quote.complete
 
 
 def _missing_fee(fill: Execution) -> bool:
@@ -162,6 +166,8 @@ def _status(broker: PaperBroker, stocks: list[Listing]) -> Result:
     def read[T](name: str, request: Callable[[], T]) -> T | None:
         try:
             return request()
+        except SessionError:
+            raise
         except BrokerError, ValueError, OSError:
             missing.append(name)
             return None
@@ -201,26 +207,12 @@ def _status(broker: PaperBroker, stocks: list[Listing]) -> Result:
     quotes: Row = {}
     for symbol, exchange in stocks:
         key = f'{symbol}:{exchange}'
-        quote = read(
+        found = read(
             key,
             lambda symbol=symbol, exchange=exchange: _stock(broker, symbol, exchange),
         )
-        quotes[key] = quote
-        if quote and (
-            quote.get('errors')
-            or any(
-                quote.get(field) is None
-                for field in (
-                    'shortable',
-                    'shortable_shares',
-                    'bid',
-                    'ask',
-                    'last',
-                    'close',
-                    'halted',
-                )
-            )
-        ):
+        quotes[key] = found and found[0]
+        if found and not found[1]:
             missing.append(key)
     data['stocks'] = quotes
     broker.check_session()

@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +18,7 @@ from quant_trading.instruction_broker.port import (
     Outcome,
     Problem,
     Request,
+    SessionError,
     Stock,
     Timing,
 )
@@ -79,6 +81,27 @@ def test_probe_records_partial_results(
     assert sample['TRADES'][0]['close'] == '2.10'
     assert broker.sent == []
     assert broker.cancelled == []
+
+
+@pytest.mark.parametrize('when', ['during', 'after'])
+def test_probe_writes_nothing_after_a_session_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+):
+    """A fault ends the probe, even one that no single read reports."""
+    broker = SimulatedInstructions([STOCK])
+    fault = Mock(side_effect=SessionError('paper session invalid'))
+    history = Mock()
+    monkeypatch.setattr(broker, 'history', history)
+    if when == 'during':
+        monkeypatch.setattr(broker, 'availability', fault)
+    else:
+        history.side_effect = BrokerError('no history')
+        monkeypatch.setattr(broker, 'check_session', fault)
+    with pytest.raises(SessionError):
+        instructions.probe(broker, [('ZQZX', 'NYSE')], tmp_path)
+    fault.assert_called_once()
+    assert history.call_count == (0 if when == 'during' else 2)
+    assert not list(tmp_path.iterdir())
 
 
 def test_simulated_session():

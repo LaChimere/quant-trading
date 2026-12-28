@@ -23,6 +23,7 @@ lazy from ib_async import (
 )
 
 from quant_trading.instruction_broker.port import OrderEvent, Problem, SessionFault
+lazy from quant_trading.instruction_broker.port import Source
 
 _PAPER_ACCOUNT = re.compile(r'DU[A-Z]?[0-9]+')
 _LOSS_CODES = {
@@ -36,6 +37,8 @@ _LOSS_CODES = {
     1300: SessionFault.API_ERROR,
     2110: SessionFault.SERVER_LOST,
 }
+_SOURCES: dict[int | None, tuple[Source, int]] = {1: ('live', 49), 3: ('delayed', 90)}
+"""The market data types that are used, each with its halt tick."""
 
 
 def _managed_fault(names: list[str], account: str) -> SessionFault | None:
@@ -71,6 +74,8 @@ class Messages:
         self.own_ids: set[int] = set()
         self.updates: list[Trade | OrderStatus] = []
         self.system_errors: list[Problem] = []
+        self._data_types: dict[int, int | None] = {}
+        self._generics: dict[tuple[int, int], float | None] = {}
 
     @property
     def invalid(self) -> bool:
@@ -111,6 +116,27 @@ class Messages:
         """Remember the loss even after a reconnect."""
         self._fail(SessionFault.CLOSED)
 
+    def request_failed(self) -> None:
+        """End the session after a failed send left its state unknown."""
+        self._fail(SessionFault.API_ERROR)
+
+    def check_managed(self, names: list[str]) -> None:
+        """Compare the accounts the session manages now with the only one allowed."""
+        fault = _managed_fault(names, self.account)
+        if fault is not None:
+            self._fail(fault)
+
+    def halt(self, request: int) -> tuple[Source | None, int | None]:
+        """Return a market data stream's type and its halt code of 0, 1 or 2.
+
+        Both are None unless IB reported exactly one usable type for the
+        stream. The Ticker cannot show that the type changed, and it turns a
+        fractional halt value into a whole one.
+        """
+        source, tick = _SOURCES.get(self._data_types.get(request), (None, 0))
+        value = self._generics.get((request, tick))
+        return source, int(value) if value in {0, 1, 2} else None
+
     def _update(self, section: str) -> None:
         # End callbacks can share a network packet with the next live update.
         if section in self.finished:
@@ -130,9 +156,14 @@ class Messages:
             stack.callback(setattr, wrapper, name, original)
 
         def managed(names: str) -> None:
-            fault = _managed_fault(list(filter(None, names.split(','))), self.account)
-            if fault is not None:
-                self._fail(fault)
+            self.check_managed(list(filter(None, names.split(','))))
+
+        def data_type(request: int, kind: int | None) -> None:
+            same = self._data_types.setdefault(request, kind) == kind
+            self._data_types[request] = kind if same else None
+
+        def generic(request: int, tick: int, value: float | None) -> None:
+            self._generics[request, tick] = value
 
         def position(account: str, *_: object) -> None:
             self.check(account)
@@ -167,6 +198,8 @@ class Messages:
         wrapper.execDetails = execution_row
         stack.callback(setattr, wrapper, 'execDetails', wrapper_exec)
         watch('managedAccounts', managed)
+        watch('marketDataType', data_type)
+        watch('tickGeneric', generic)
         watch('position', position)
         self._watch_accounts(watch, position)
         watch('completedOrder', completed)

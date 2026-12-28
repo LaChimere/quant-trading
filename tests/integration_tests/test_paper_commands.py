@@ -94,6 +94,99 @@ def test_status(desk: Desk):
     assert result['executions'][0]['commission_and_fees'] == '0.01'
     assert result['completed'][0]['filled_quantity'] == 10
     assert result['clock_seconds'] == 0
+    assert result['stocks'][STOCK]['market_data'] == 'live'
+    assert result['stocks'][STOCK]['errors'] == []
+    assert desk.data_types == [1]
+
+
+@pytest.mark.parametrize('halt', [0, 1, 2])
+def test_status_without_live_data(desk: Desk, halt: int):
+    """Complete a stock from delayed data, name the source and go back to live."""
+    desk.subscribed = False
+    desk.halt = halt
+    result = desk.run('status', STOCK, 'YQXZ:NASDAQ', code=1)
+    assert result['incomplete'] == ['YQXZ:NASDAQ']
+    assert result['stocks'][STOCK] == {
+        'unique': True,
+        'common': True,
+        'contract_id': 901,
+        'primary_exchange': 'NYSE',
+        'shortable': 3,
+        'shortable_shares': 100,
+        'bid': 1,
+        'ask': 2,
+        'last': 1,
+        'close': 1,
+        'halted': halt,
+        'market_data': 'delayed',
+        'errors': [10089, 10167],
+    }
+    assert desk.data_types == [1, 3, 1]
+
+
+@pytest.mark.parametrize(
+    ('subscribed', 'code'), [(True, 10197), (False, 10197), (True, 10167)]
+)
+def test_unexpected_quote_error(desk: Desk, subscribed: bool, code: int):  # noqa: FBT001 - parametrized
+    """Only the notices that come with delayed data leave a full quote complete."""
+    desk.subscribed = subscribed
+    desk.warnings = [code]
+    result = desk.run('status', STOCK, code=1)
+    assert result['incomplete'] == [STOCK]
+    assert result['stocks'][STOCK]['close'] == 1
+    assert code in result['stocks'][STOCK]['errors']
+
+
+@pytest.mark.parametrize('fault', ['account', 'type'])
+def test_status_stops_at_a_session_fault(desk: Desk, fault: str):
+    """End the whole read, not just the stock that saw the fault."""
+    desk.subscribed = False
+
+    def fail() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if fault == 'account':
+            wrapper.managedAccounts(LIVE)
+            wrapper.managedAccounts(ACCOUNT)
+        else:
+            wrapper.updateAccountValue('AccountType', 'LIVE', '', ACCOUNT)
+
+    desk.before_quotes.side_effect = fail
+    result = desk.run('status', STOCK, 'YQXZ:NASDAQ', code=1)
+    assert result['reason'] == 'paper session invalid'
+    assert result['session_fault']
+    assert 'stocks' not in result
+    assert desk.requests == 1
+    assert desk.data_types == [1]
+    details: Any = desk.ib.reqContractDetails
+    details.assert_called_once()
+
+
+def test_status_stops_when_the_data_type_is_unknown(desk: Desk):
+    """Read no further stock after live data could not be restored."""
+    desk.subscribed = False
+
+    def switch(kind: int) -> None:
+        desk.data_types.append(kind)
+        if kind == 1:
+            raise TimeoutError
+
+    desk.switch.side_effect = switch
+    result = desk.run('status', STOCK, 'YQXZ:NASDAQ', code=1)
+    assert result['reason'] == 'paper session invalid'
+    assert result['session_fault'] == 'the API connection to the Gateway failed'
+    assert desk.requests == 2
+    assert desk.data_types == [1, 3, 1]
+    details: Any = desk.ib.reqContractDetails
+    details.assert_called_once()
+
+
+def test_status_without_a_halt_value(desk: Desk):
+    """Delayed data without a usable halt value leaves the stock incomplete."""
+    desk.subscribed = False
+    desk.halt = -1
+    result = desk.run('status', STOCK, code=1)
+    assert result['incomplete'] == [STOCK]
+    assert result['stocks'][STOCK]['halted'] is None
 
 
 def test_ledger_totals_do_not_change_status(desk: Desk):

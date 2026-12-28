@@ -18,6 +18,9 @@ _SESSIONS = 21
 _REJECTED = 201
 _LOCATING = 404
 FINISHED = frozenset({'Filled', 'Cancelled', 'ApiCancelled'})
+NOT_SUBSCRIBED = frozenset({354, 10089, 10186})
+"""Errors that refuse live market data for want of a subscription."""
+_DELAYED_NOTICE = 10167
 
 
 def wait_budget(seconds: float) -> float:
@@ -127,9 +130,12 @@ class ReadError(BrokerError):
         self.problem = problem
 
 
+type Source = Literal['live', 'delayed']
+
+
 @dataclass(frozen=True, slots=True)
 class Availability:
-    """Generic tick 236. None means the tick did not arrive."""
+    """Generic tick 236 and quotes. None means the tick did not arrive."""
 
     shortable: float | None
     shortable_shares: float | None
@@ -138,7 +144,39 @@ class Availability:
     ask: float | None = None
     last: float | None = None
     close: float | None = None
-    halted: float | None = None
+    halted: int | None = None
+    market_data: Source | None = None
+    live_errors: tuple[Problem, ...] = ()
+    """Errors of the refused live request, if this is the answer to a second one."""
+
+    @property
+    def arrived(self) -> bool:
+        """Tell whether every field came from a stream of one known type."""
+        return None not in {
+            self.shortable,
+            self.shortable_shares,
+            self.bid,
+            self.ask,
+            self.last,
+            self.close,
+            self.halted,
+            self.market_data,
+        }
+
+    @property
+    def complete(self) -> bool:
+        """Allow only the errors that delayed data always brings.
+
+        They are the refusal of the live request and the notice on a stream
+        that IB confirmed as delayed. Any other error can mean that the data
+        stopped, even if every field arrived.
+        """
+        notices = {_DELAYED_NOTICE} if self.market_data == 'delayed' else set[int]()
+        return (
+            self.arrived
+            and NOT_SUBSCRIBED.issuperset(error.code for error in self.live_errors)
+            and notices.issuperset(error.code for error in self.errors)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +321,10 @@ class ProbeReader(Protocol):
     @property
     def account_type(self) -> str:
         """Return the checked account type."""
+        ...
+
+    def check_session(self) -> None:
+        """Raise SessionError once anything has gone wrong with the session."""
         ...
 
     def resolve(self, symbol: str, primary_exchange: str, currency: str) -> Stock:

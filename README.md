@@ -457,7 +457,18 @@ cannot be matched, the account owner must handle it in the IBKR interface.
   Each working row adds `held`, `why_held` and `remaining` to a nested `order`.
   Missing fields are null. Each stock shows uniqueness, common-stock status,
   contract id, primary exchange, tick 236 (`shortable`, `shortable_shares`),
-  bid, ask, last, close, `halted` and error codes when available.
+  bid, ask, last, close, `halted`, `market_data` and error codes when available.
+  `halted` is 0 for trading, 1 or 2 for halted and null for any other value.
+  A price is null when IB reports that side as empty.
+- `market_data` is `live` or `delayed`. It is null, and so is `halted`, if IB
+  named no type, another type or more than one type for the data. A paper
+  account without a live subscription gets delayed data, about 15 minutes old.
+  A delayed `halted` of 0 does not rule out a halt that began since then.
+- A stock is `incomplete` if any of these fields is null or IB sent an error.
+  Fields that arrived stay in the output. Two errors are expected with delayed
+  data and do not count: the refusal of the live request (354, 10089 or 10186)
+  and the notice 10167. If IB also ends the delayed request, the stock is
+  incomplete and an unhalted 0 becomes null.
 - The commands exclusively lock and append to `paths.locks/paper-orders.jsonl`.
   Preserve it and back it up. `new_journal: true` means this invocation
   created a missing file. The first line binds the account by digest.

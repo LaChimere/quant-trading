@@ -1,9 +1,10 @@
 """Exercise the actual ib_async client with a disconnected transport."""
 
+import math
 from dataclasses import fields, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
@@ -38,11 +39,16 @@ from quant_trading.instruction_broker.port import (
     ReadError,
     Reply,
     Request,
+    SessionError,
+    SessionFault,
     Stock,
     Timing,
 )
 from quant_trading.orders.planning import Side
 from quant_trading.run.schedule import exchange_sessions
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 ACCOUNT = 'DU' + '0' * 6
 CLIENT = 17
@@ -626,9 +632,7 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
     def refuse(timeout: float) -> bool:
         assert timeout > 0
         assert gateway.wait.call_count == 1
-        gateway.ib.wrapper.error(
-            subscribe.call_args.args[0], 354, 'no subscription', ''
-        )
+        gateway.ib.wrapper.error(subscribe.call_args.args[0], 200, 'no stock', '')
         return True
 
     gateway.wait.side_effect = refuse
@@ -638,7 +642,336 @@ def test_market_data_refusal(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
         assert broker.system_errors() == ()
     gateway.wait.assert_called_once()
     cancel.assert_not_called()
-    assert quote.errors == (Problem(354, 'no subscription'),)
+    subscribe.assert_called_once()
+    assert quote == Availability(None, None, (Problem(200, 'no stock'),))
+
+
+type Callback = tuple[str, *tuple[str | float, ...]]
+type Step = Callback | list[Callback]
+"""One callback, or several that arrive in one network packet."""
+BORROW: list[Callback] = [('tickGeneric', 46, 3.0), ('tickSize', 89, 500)]
+DELAYED_PRICES: list[Callback] = [
+    ('priceSizeTick', 66, 10.0, 1),
+    ('priceSizeTick', 67, 11.0, 1),
+    ('priceSizeTick', 68, 10.5, 1),
+    ('priceSizeTick', 75, 9.0, 0),
+]
+LIVE_PRICES: list[Callback] = [
+    ('priceSizeTick', 1, 10.0, 1),
+    ('priceSizeTick', 2, 11.0, 1),
+    ('priceSizeTick', 4, 10.5, 1),
+    ('priceSizeTick', 9, 9.0, 0),
+]
+DELAYED: Callback = ('marketDataType', 3)
+LIVE: Callback = ('marketDataType', 1)
+REFUSED: Callback = ('error', 10089, 'refused', '')
+NOTICE: Callback = ('error', 10167, 'delayed', '')
+UNHALTED: Callback = ('tickGeneric', 90, 0.0)
+FELL_BACK = ['request 1', 'type 3', 'request 3', 'cancel', 'type 1']
+FULL = Availability(
+    3.0, 500, (Problem(10167, 'delayed'),), 10.0, 11.0, 10.5, 9.0, 0, 'delayed'
+)
+FULL_LIVE = Availability(3.0, 500, (), 10.0, 11.0, 10.5, 9.0, 0, 'live')
+
+
+class Quotes:
+    """Send scripted callbacks for each requested market data type."""
+
+    def __init__(
+        self,
+        gateway: Gateway,
+        patch: pytest.MonkeyPatch,
+        answers: Mapping[int, Sequence[Step]],
+    ) -> None:
+        self.log: list[str] = []
+        self.failing: int | None = None
+        self.unread: list[Step] = []
+        self._gateway = gateway
+        self._answers = answers
+        self._number = 0
+        self._kind = 1
+        client = gateway.ib.client
+        patch.setattr(client, 'reqMarketDataType', self._switch)
+        patch.setattr(client, 'reqMktData', self._request)
+        patch.setattr(client, 'cancelMktData', self._cancel)
+        gateway.wait.side_effect = self._deliver
+
+    def read(self) -> Availability:
+        """Read the stock in a session of its own."""
+        with paper_broker(CONNECTION, gateway=self._gateway.ib) as broker:
+            return broker.availability(broker.resolve(*LISTING))
+
+    def _switch(self, kind: int) -> None:
+        self.log.append(f'type {kind:d}')
+        if kind == self.failing:
+            raise TimeoutError
+        self._kind = kind
+
+    def _cancel(self, _number: int) -> None:
+        self.log.append('cancel')
+
+    def _request(self, number: int, *_args: object) -> None:
+        self.log.append(f'request {self._kind:d}')
+        self._number = number
+        self.unread = list(self._answers[self._kind])
+
+    def _deliver(self, timeout: float) -> bool:
+        assert timeout > 0
+        if not self.unread:
+            return False
+        step = self.unread.pop(0)
+        for name, *values in step if isinstance(step, list) else [step]:
+            callback = getattr(self._gateway.ib.wrapper, name)
+            if name in {'managedAccounts', 'updateAccountValue'}:
+                callback(*values)
+            else:
+                callback(self._number, *values)
+        return True
+
+
+@pytest.mark.parametrize('code', [354, 10089, 10186])
+def test_delayed_data_without_a_subscription(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, code: int
+):
+    """Wait for every delayed field, keep both errors and go back to live."""
+    delayed = [DELAYED, NOTICE, *BORROW, UNHALTED, *DELAYED_PRICES]
+    refusal: list[Step] = [('error', code, 'refused', '')]
+    quotes = Quotes(gateway, monkeypatch, {1: refusal, 3: delayed})
+    quote = quotes.read()
+    assert quote == replace(FULL, live_errors=(Problem(code, 'refused'),))
+    assert quote.complete
+    assert quotes.log == FELL_BACK
+
+
+@pytest.mark.parametrize('halt', [0, 1, 2])
+def test_live_data_stays_live(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, halt: int
+):
+    """Never ask for delayed data when IB serves live data."""
+    code: Callback = ('tickGeneric', 49, float(halt))
+    quotes = Quotes(gateway, monkeypatch, {1: [LIVE, code, *BORROW, *LIVE_PRICES]})
+    quote = quotes.read()
+    assert quote == replace(FULL_LIVE, halted=halt)
+    assert quote.complete
+    assert quotes.log == ['request 1', 'cancel']
+
+
+@pytest.mark.parametrize('halt', [None, -1.0, 3.0, 0.5, 1.5, math.nan])
+@pytest.mark.parametrize('kind', [1, 3])
+def test_unusable_halt(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, kind: int, halt: float | None
+):
+    """Accept exactly 0, 1 and 2, although ib_async cuts a fraction off."""
+    tick = 49 if kind == 1 else 90
+    prices = LIVE_PRICES if kind == 1 else DELAYED_PRICES
+    answer: list[Step] = [('marketDataType', kind), *BORROW, *prices]
+    if halt is not None:
+        answer.append(('tickGeneric', tick, halt))
+    quotes = Quotes(
+        gateway, monkeypatch, {1: answer if kind == 1 else [REFUSED], 3: answer}
+    )
+    quote = quotes.read()
+    assert quote.halted is None
+    assert quote.market_data == ('live' if kind == 1 else 'delayed')
+    assert not quote.complete
+
+
+@pytest.mark.parametrize('code', [354, 200])
+@pytest.mark.parametrize(('halt', 'shown'), [(0, None), (1, 1), (2, 2)])
+def test_refusal_of_the_delayed_stream(
+    gateway: Gateway,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    halt: float,
+    shown: int | None,
+):
+    """A stream that IB ends in the same packet cannot show an unhalted stock."""
+    answer: list[Callback] = [
+        DELAYED,
+        NOTICE,
+        *BORROW,
+        *DELAYED_PRICES,
+        ('tickGeneric', 90, halt),
+        ('error', code, 'ended', ''),
+    ]
+    quotes = Quotes(gateway, monkeypatch, {1: [REFUSED], 3: [answer]})
+    quote = quotes.read()
+    assert quote.halted == shown
+    assert [error.code for error in quote.errors] == [10167, code]
+    assert not quote.complete
+    assert quotes.log == ['request 1', 'type 3', 'request 3', 'type 1']
+
+
+def test_refusal_with_live_data(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """A refusal outweighs a live 0 in the same packet, but not a halt."""
+    delayed = [DELAYED, NOTICE, *BORROW, UNHALTED, *DELAYED_PRICES]
+    live = [LIVE, *BORROW, *LIVE_PRICES]
+    answers: dict[int, list[Step]] = {
+        1: [[*live, ('tickGeneric', 49, 0.0), REFUSED]],
+        3: [delayed],
+    }
+    quotes = Quotes(gateway, monkeypatch, answers)
+    assert quotes.read() == replace(FULL, live_errors=(Problem(10089, 'refused'),))
+    assert quotes.log == FELL_BACK
+    answers[1] = [[*live, ('tickGeneric', 49, 1.0), REFUSED]]
+    halted = quotes.read()
+    assert (halted.halted, halted.market_data) == (1, 'live')
+    assert not halted.complete
+
+
+def test_other_error_before_the_refusal(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """Only the refusal itself is excused on the first stream."""
+    delayed = [DELAYED, NOTICE, *BORROW, UNHALTED, *DELAYED_PRICES]
+    refusal: list[Step] = [('error', 10197, 'competing', ''), REFUSED]
+    quote = Quotes(gateway, monkeypatch, {1: refusal, 3: delayed}).read()
+    assert quote.arrived
+    assert not quote.complete
+
+
+@pytest.mark.parametrize('types', [[], [2], [4], [3, 1], [1, 3], [3, 1, 3]])
+def test_unconfirmed_source(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, types: list[int]
+):
+    """Without one known type for the whole stream, show no source or halt value."""
+    answer: list[Callback] = [
+        *BORROW,
+        *DELAYED_PRICES,
+        ('tickGeneric', 49, 0.0),
+        UNHALTED,
+        *(('marketDataType', kind) for kind in types),
+    ]
+    quotes = Quotes(gateway, monkeypatch, {1: [answer]})
+    quote = quotes.read()
+    assert (quote.market_data, quote.halted) == (None, None)
+    assert not quote.complete
+    assert quotes.log == ['request 1', 'cancel']
+
+
+@pytest.mark.parametrize('field', ['bid', 'ask', 'last'])
+@pytest.mark.parametrize('kind', [1, 3])
+def test_empty_price(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, kind: int, field: str
+):
+    """IB's mark for no price is a missing field, until a price arrives."""
+    index = ['bid', 'ask', 'last'].index(field)
+    prices = LIVE_PRICES if kind == 1 else DELAYED_PRICES
+    full = FULL_LIVE
+    if kind == 3:
+        full = replace(FULL, live_errors=(Problem(10089, 'refused'),))
+    empty: Callback = ('priceSizeTick', prices[index][1], -1.0, 0)
+    halt: Callback = ('tickGeneric', 49 if kind == 1 else 90, 0.0)
+    first: list[Callback] = [
+        ('marketDataType', kind),
+        *([NOTICE] if kind == 3 else []),
+        *BORROW,
+        halt,
+        *(empty if row == prices[index] else row for row in prices),
+    ]
+    answers: dict[int, list[Step]] = {1: [REFUSED], kind: [first]}
+    quotes = Quotes(gateway, monkeypatch, answers)
+    quote = quotes.read()
+    assert getattr(quote, field) is None
+    assert not quote.complete
+    answers[kind].append(prices[index])
+    quote = quotes.read()
+    assert quote == full
+    assert quote.complete
+
+
+def test_no_shares_is_a_value(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """Zero shares to borrow is an answer, unlike a price without a size."""
+    borrow: list[Callback] = [('tickGeneric', 46, 1.0), ('tickSize', 89, 0)]
+    unhalted: Callback = ('tickGeneric', 49, 0.0)
+    answer: list[Step] = [LIVE, unhalted, *LIVE_PRICES, *borrow]
+    quote = Quotes(gateway, monkeypatch, {1: answer}).read()
+    assert quote.shortable_shares == 0
+    assert quote.complete
+
+
+def test_complete_needs_a_source():
+    """A full quote of unknown origin is not complete."""
+    assert FULL_LIVE.complete
+    assert not replace(FULL_LIVE, market_data=None).complete
+
+
+def test_borrow_ticks_first(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """Borrow ticks do not end either wait before IB names the source."""
+    quotes = Quotes(
+        gateway,
+        monkeypatch,
+        {
+            1: [[*BORROW], REFUSED],
+            3: [[NOTICE, *BORROW], [DELAYED, UNHALTED, *DELAYED_PRICES]],
+        },
+    )
+    assert quotes.read().complete
+    assert quotes.log == FELL_BACK
+    assert not quotes.unread
+
+
+@pytest.mark.parametrize(
+    ('events', 'fault'),
+    [
+        ([('managedAccounts', 'U0000000')], SessionFault.NOT_PAPER),
+        (
+            [('managedAccounts', 'U0000000'), ('managedAccounts', ACCOUNT)],
+            SessionFault.NOT_PAPER,
+        ),
+        (
+            [('updateAccountValue', 'AccountType', 'LIVE', '', ACCOUNT)],
+            SessionFault.TYPE_LIVE,
+        ),
+    ],
+    ids=['account', 'recovered', 'liveType'],
+)
+def test_no_request_after_a_session_fault(
+    gateway: Gateway,
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[Callback],
+    fault: SessionFault,
+):
+    """A session that fails while waiting sends nothing more, now or later."""
+    quotes = Quotes(gateway, monkeypatch, {1: [[*events, REFUSED]], 3: []})
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        stock = broker.resolve(*LISTING)
+        for _ in range(2):
+            with pytest.raises(SessionError, match='paper session invalid') as raised:
+                broker.availability(stock)
+            assert raised.value.fault == fault
+            assert quotes.log == ['request 1']
+
+
+def test_changed_account_list(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
+    """Compare the managed accounts again before the first request."""
+    quotes = Quotes(gateway, monkeypatch, {1: []})
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        stock = broker.resolve(*LISTING)
+        gateway.ib.wrapper.accounts = [ACCOUNT, f'{ACCOUNT}1']
+        with pytest.raises(SessionError) as raised:
+            broker.availability(stock)
+    assert raised.value.fault == SessionFault.EXTRA_ACCOUNT
+    assert quotes.log == []
+
+
+@pytest.mark.parametrize(
+    ('failing', 'log'), [(3, FELL_BACK[:2]), (1, FELL_BACK)], ids=['switch', 'restore']
+)
+def test_failed_type_request(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, failing: int, log: list[str]
+):
+    """Never use the connection again once its market data type is unknown."""
+    delayed = [DELAYED, NOTICE, *BORROW, UNHALTED, *DELAYED_PRICES]
+    quotes = Quotes(gateway, monkeypatch, {1: [REFUSED], 3: delayed})
+    quotes.failing = failing
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        stock = broker.resolve(*LISTING)
+        for _ in range(2):
+            with pytest.raises(SessionError) as raised:
+                broker.availability(stock)
+            assert raised.value.fault == SessionFault.API_ERROR
+            assert quotes.log == log
 
 
 def test_commission_pairing(gateway: Gateway, monkeypatch: pytest.MonkeyPatch):
