@@ -72,7 +72,7 @@ class Messages:
         self._order_ends = 0
         self._other_ends = 1
         self._extra_list = False
-        self.progress = Progress()
+        self.progress = Progress(client_id)
         self.references: set[str] = set()
         self.completed: list[Trade] = []
         self.fills: list[Fill] = []
@@ -162,15 +162,16 @@ class Messages:
         end marker. That marker names no request, so a late one looks like the end
         of the answer. The list is taken as complete after more markers than the
         earlier requests and one unasked list can account for. Nothing in the
-        protocol confirms that there is only one. Two of them can hide a missing
-        answer until it arrives.
+        protocol confirms that there is only one.
         """
         self.ask('orders')
+        self.progress.start()
         self.updates.clear()
         self._other_ends = self.order_requests + 1
 
     def _orders_end(self) -> None:
         self._order_ends += 1
+        self.progress.end()
         # More than one marker came unasked, so counting them proves nothing.
         self._extra_list |= self._order_ends > self.order_requests + 1
         if self._order_ends > self._other_ends:
@@ -300,6 +301,9 @@ class Messages:
             self.check(order.account)
             self.references.add(order.orderRef)
             self._update('orders')
+            if 'orders' in self.finished:
+                # Outside a read, a row could stand in for one the next list lacks.
+                self.progress.moved = True
             self.progress.row(
                 (order.clientId, orderId, order.permId), orderState.status
             )

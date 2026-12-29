@@ -872,7 +872,8 @@ def test_change_beside_own_orders(desk: Desk, case: str, change: str, when: str)
 
     reason = 'snapshot changed'
     if when == 'with the end marker':
-        desk.answers = [answer]
+        # The orders are read before and after the positions.
+        desk.answers = [desk.answer, answer]
         if change in {'filled', 'order'}:
             # The list itself shows these two. Other checks can refuse first.
             reason = ''
@@ -989,7 +990,13 @@ def _refused(desk: Desk, args: tuple[str, ...], reason: str) -> None:
     assert not desk.answers
 
 
-STAGES = ['in the positions', 'after the positions', 'in the list', 'between lists']
+STAGES = [
+    'in the first list',
+    'between two answers',
+    'in the positions',
+    'after the positions',
+    'in the last list',
+]
 
 
 def _during(desk: Desk, stage: str, change: Callable[[], None]) -> None:
@@ -999,15 +1006,22 @@ def _during(desk: Desk, stage: str, change: Callable[[], None]) -> None:
         desk.answer()
         change()
 
+    def last() -> None:
+        desk.rows(desk.working)
+        change()
+        desk.ib.wrapper.openOrderEnd()
+
     if stage == 'in the positions':
         desk.in_positions.side_effect = change
     elif stage == 'after the positions':
         desk.after_positions.side_effect = change
-    elif stage == 'in the list':
+    elif stage == 'in the first list':
         desk.before_end.side_effect = change
-    else:
+    elif stage == 'between two answers':
         desk.unasked.side_effect = None
         desk.answers = [first, desk.answer]
+    else:
+        desk.answers = [desk.answer, last]
 
 
 @pytest.mark.parametrize('command', ['open', 'close', 'reduce'])
@@ -1029,7 +1043,7 @@ def test_fill_missing_from_the_positions(
 
 
 @pytest.mark.parametrize('command', ['open', 'close', 'reduce'])
-@pytest.mark.parametrize('stage', STAGES[:2])
+@pytest.mark.parametrize('stage', ['in the positions', 'after the positions'])
 def test_order_gone_without_a_status(desk: Desk, command: str, stage: str):
     """IB does not report every fill with a status. The order only disappears."""
     args = _selling(desk, command)
@@ -1110,15 +1124,51 @@ def test_old_row_after_the_end(desk: Desk, end: str, replay: str, command: str):
     assert not desk.cancelled
 
 
-@pytest.mark.parametrize('first', ['on connecting', 'after connecting'])
-@pytest.mark.parametrize('answer', ['late', 'later'])
-def test_two_unasked_lists(desk: Desk, first: str, answer: str):
-    """Known gap: two unasked lists before any answer look like a whole answer.
+@pytest.mark.parametrize('stage', ['after the positions', 'in the first list'])
+def test_only_a_working_status(desk: Desk, stage: str):
+    """A status that no list confirms is a doubt, although nothing has ended.
 
-    The markers name no request. Another client's order in the same stock then
-    stays unseen until the answer comes. The command refuses if that is before
-    it sends (`late`), and sends if it is not (`later`).
+    The order traded 3 shares and left without a list row or a final status.
     """
+    args = _selling(desk, 'reduce')
+    order = desk.working[0]
+    desk.unasked.side_effect = None
+
+    def trade() -> None:
+        desk.working.clear()
+        desk.status(order, 'Submitted', 3)
+
+    def first() -> None:
+        trade()
+        desk.answer()
+
+    if stage == 'after the positions':
+        desk.after_positions.side_effect = trade
+    else:
+        desk.answers = [first, desk.answer]
+    _refused(desk, args, 'snapshot changed')
+
+
+@pytest.mark.parametrize('together', [False, True])
+def test_unasked_row_without_an_answer(desk: Desk, *, together: bool):
+    """A list without the order outweighs an older row that still has it."""
+    args = _beside_own_orders(desk, 'cancel')
+    desk.unasked.side_effect = None
+
+    def first() -> None:
+        desk.push()
+        desk.working.clear()
+        if together:
+            desk.answer()
+
+    desk.answers = [first] if together else [first, desk.answer]
+    _refused(desk, args, 'no unique working order')
+    assert not desk.cancelled
+
+
+@pytest.mark.parametrize('first', ['on connecting', 'after connecting'])
+def test_two_unasked_lists(desk: Desk, first: str):
+    """The second read shows another client's order that two lists had hidden."""
     args = _beside_own_orders(desk, 'open')
     other = replace(desk.working[0], clientId=18, permId=80, orderRef='other')
     desk.contracts[80] = CONTRACT
@@ -1127,16 +1177,36 @@ def test_two_unasked_lists(desk: Desk, first: str, answer: str):
     if first == 'after connecting':
         desk.unasked.side_effect = None
         desk.answers.append(desk.push)
-    if answer == 'later':
-        desk.run(*args, writes=1)
-        assert not desk.answers
-        return
+    _refused(desk, args, 'snapshot changed')
 
-    def arrive(_wrapper: Any) -> None:
+
+@pytest.mark.parametrize('answer', ['late', 'later'])
+def test_old_answer_after_two_unasked_lists(desk: Desk, answer: str):
+    """Known gap: two unasked lists let an answer from before a change pass as new.
+
+    The markers name no request. The first read takes the unasked lists for its
+    answer, and the second read takes the first answer for its own. The command
+    refuses if the real second answer comes before it sends (`late`). It cancels
+    an order that is gone if that comes after (`later`).
+    """
+    args = _beside_own_orders(desk, 'cancel')
+    old = list(desk.working)
+
+    def first_answer() -> None:
+        desk.rows(old)
+        desk.ib.wrapper.openOrderEnd()
+
+    def second_answer(_wrapper: Any) -> None:
         desk.answer()
 
-    desk.inject.side_effect = arrive
-    _refused(desk, args, 'snapshot changed')
+    desk.after_positions.side_effect = desk.working.clear
+    desk.answers = [desk.push, first_answer]
+    if answer == 'late':
+        desk.inject.side_effect = second_answer
+        _refused(desk, args, 'snapshot changed')
+        return
+    desk.run(*args, code=3, writes=1)
+    assert desk.cancelled == [old[0].orderId]
 
 
 @pytest.mark.parametrize('when', ['on connecting', 'before sending'])

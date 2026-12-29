@@ -289,8 +289,10 @@ class Desk:
     def _cancel(self, number: int, _request: object) -> None:
         self.cancelled.append(number)
         if self.reply:
-            (order,) = (row for row in self.working if row.orderId == number)
-            self.status(order, self.reply)
+            # An order that is gone gets no answer.
+            for order in self.working:
+                if order.orderId == number:
+                    self.status(order, self.reply)
         self.after(self.ib.wrapper)
 
     def run(

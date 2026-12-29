@@ -265,10 +265,16 @@ class PaperBroker:
         return self._reads.positions()
 
     def holdings(self) -> dict[int, tuple[int, Decimal | None]]:
-        """Get signed shares and USD stock cost on the same read."""
+        """Get signed shares and USD stock cost on the same read.
+
+        The orders are read first. A command that then calls `open_orders` has
+        one list before the positions and one after them. `check_snapshot`
+        accepts the positions only if the two agree.
+        """
         # Reduce and cancel have no execution request. Invalidate on a live
         # fill just as for a fill after the execution list's end marker.
         self._messages.finished.add('executions')
+        self._snapshot()
         self._messages.ask('positions')
         rows = _read(self._ib.reqPositions)
         positions = positions_from(rows, self._connection.account)
@@ -480,10 +486,7 @@ class PaperBroker:
                 trade.orderStatus = status
             if trade.orderStatus.status not in FINISHED:
                 result.append((trade, status.whyHeld if status is not None else None))
-        messages.progress.settle(
-            (trade.order.clientId, trade.order.orderId, trade.order.permId)
-            for trade, _ in result
-        )
+        messages.progress.settle()
         return result
 
     def open_orders(self) -> list[WorkingOrder]:

@@ -559,6 +559,11 @@ gives the file format, limits and acceptance checks.
   fills and an exact position match. `reduce` takes a reason and at most the
   current position in the opposite direction. All three require a clear
   order book for the contract across all clients.
+  A `close` on the day of the opening fill needs IB's own report of that fill in
+  the same call. The paper Gateway stopped listing the day's earlier fills after
+  its computer's local midnight (seen once, 2026-12-29), so from then on such a
+  `close` is refused as `unconfirmed opening fill`, even after `record`. Only
+  `reduce` is left for that day. Whether a saved `record` should count is open.
 - `cancel` checks one working order against its recorded permanent id and
   submission details. A request alone does not establish cancellation.
 
@@ -596,34 +601,49 @@ unless another check refuses first, for example because the order to cancel is
 gone. `status` checks only the session, so its lists can be from slightly
 different moments.
 
-Positions and orders come from separate requests, and a fill can fall between
-them. `open`, `close`, `reduce` and `cancel` therefore also refuse in these
-cases, whatever the order of the messages:
+**One rule for orders and positions.** They come from separate requests, and no
+message says which of two reports is newer. So `open`, `close`, `reduce` and
+`cancel` read the working orders twice, before and after the positions. They act
+only if everything the connection has said about every order fits both reads:
 
-- An order's filled quantity grew during the connection.
-- An order was first reported after the positions were requested, and it ended
-  with a fill that no completed order or execution had shown before.
-- An order seen on this connection left the list of working orders without a
-  final quantity. IB does not send a status for every fill.
+- An order of another client is in both reads. An order of this client is in every
+  list since the first request.
+- All its reports show the same status, and its filled quantity never grew.
+- Or it ended with a reported total that adds nothing to the fills known before
+  the first read.
 
-An unchanged working order stops nothing, even if it is partly filled. If an
-order is reported as working after it finished, all five commands refuse.
+The rule does not depend on the order of the messages. If a listed order trades or
+ends between the two reads, the second list lacks it or shows another quantity. So
+if both lists agree, the positions read between them include every fill of the
+listed orders. A report that fits neither list, such as a lone status, shows that
+something changed, and the command refuses. The next call starts afresh.
+Orders that only wait stop nothing, even if they are partly filled. `record` reads
+no positions and one order list. It refuses only if rows arrive after a list, if an
+end marker is surplus, or if an order is reported as working after it finished.
 
 After connecting, the Gateway sends this client's own working orders unasked,
 with the same end marker as an answer (seen on the paper account, 2026-12-29).
-They are neither an answer nor a change. The marker names no request, so a late
-one could end our request before other clients' orders arrive. The program counts
-markers. It asks until it has one more than its earlier requests and one unasked
-list can account for, which is usually one or two requests, and joins everything
-received since it first asked.
+The marker names no request, so a late one could end our request before the answer
+arrives. The program counts markers. Each read asks until it has one more than the
+earlier requests and one unasked list can account for, which is one or two
+requests. An unasked list that arrives while the command reads can make it refuse.
 
-**What this does not prove.** The count is right only if at most one list comes
-unasked. No message confirms that: requests and end markers carry no id, and
-IB's documentation promises neither the number of unasked lists nor an order
-between them and the answers. Two unasked lists before the first answer look
-exactly like one unasked list and an answer without other clients' orders. The
-command can then miss such an order. It refuses if the answer or a surplus marker
-arrives before it sends. More requests would only move the gap.
+**What the rule relies on.** None of this is documented by IB:
+
+- An answer shows the orders at one moment after its request.
+- Positions include every fill from before the first read. A fill that they lack
+  is found only if some message on the connection shows it.
+- At most one list comes unasked. Requests and markers carry no id. With two, an
+  answer from before a change can pass for the second read, and the command can,
+  for example, cancel an order that is gone.
+- Nobody else opens and fills a new order between the two reads.
+
+A change after the last list is seen only if a message about it arrives before the
+command sends.
+
+`tests/integration_tests/test_paper_timelines.py` checks the rule against a small
+model of the Gateway. It runs every order of events for one working order and one
+change, and random orders for more. The exceptions above are counted there by name.
 
 Changes in the final gap before IB receives the request, malformed messages
 discarded by the library and concurrent trading in the same stock are
