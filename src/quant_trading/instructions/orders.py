@@ -175,6 +175,9 @@ class Command:
         fills = broker.executions(wait_seconds=0) if item else []
         holdings = broker.holdings()
         working = broker.open_orders()
+        require(
+            not item or not broker.saw_reference(self.ref), 'reference already used'
+        )
         broker.check_snapshot()
         position = holdings.get(contract, (0, None))[0]
         require(
@@ -183,10 +186,6 @@ class Command:
         )
         if item:
             reports = Reports(completed, latest_fills(fills), broker.events())
-            require(
-                not broker.saw_reference(self.ref),
-                'reference already used',
-            )
             leg = item.opening if self.action == 'open' else item.closing
             self.side, self.timing = leg.side, Timing(leg.auction)
             if self.action == 'open':

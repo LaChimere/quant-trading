@@ -97,6 +97,9 @@ class Desk:
         self.working_contract = CONTRACT
         self.contracts: dict[int, Contract] = {}
         self.listed = 'Submitted'
+        self.part = 0
+        self.in_positions = Mock()
+        self.after_positions = Mock()
         self.unasked = Mock(side_effect=self.push)
         self.answers: list[Callable[[], None]] = []
         self.perm = 100
@@ -196,7 +199,9 @@ class Desk:
             self.ib.wrapper.position(
                 ACCOUNT, replace(CONTRACT, conId=key), Decimal(quantity), Decimal(50)
             )
+        self.in_positions()
         self.ib.wrapper.positionEnd()
+        self.after_positions()
 
     def _contract(self, order: Order | Execution, default: Contract) -> Contract:
         return self.contracts.get(order.permId, default)
@@ -210,7 +215,7 @@ class Desk:
                 order,
                 OrderState(status=self.listed),
             )
-            self.status(order, self.listed)
+            self.status(order, self.listed, self.part)
 
     def push(self) -> None:
         """List this client's orders unasked, as the Gateway does on connecting.

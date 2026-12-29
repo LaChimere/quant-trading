@@ -181,7 +181,7 @@ class PaperBroker:
             raise SnapshotError(message, self._messages.fault or SessionFault.CLOSED)
 
     def check_snapshot(self) -> None:
-        """Reject updates received after the corresponding end marker."""
+        """Reject reads that later or contradictory reports may have outdated."""
         self.check_session()
         if self._messages.changed:
             message = 'snapshot changed'
@@ -480,6 +480,10 @@ class PaperBroker:
                 trade.orderStatus = status
             if trade.orderStatus.status not in FINISHED:
                 result.append((trade, status.whyHeld if status is not None else None))
+        messages.progress.settle(
+            (trade.order.clientId, trade.order.orderId, trade.order.permId)
+            for trade, _ in result
+        )
         return result
 
     def open_orders(self) -> list[WorkingOrder]:

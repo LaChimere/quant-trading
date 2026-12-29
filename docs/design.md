@@ -589,19 +589,41 @@ status is `Submitted` or `PreSubmitted` with an explicitly empty hold reason,
 and nothing was rejected or lost. Check with `status` whether the order is
 still held.
 
-A changed snapshot stops submission. Each command reads the lists it needs. A
-row that arrives after the end of a list, such as a new order status, a fill or
-a position, is a change, and the command answers `snapshot changed`. A list read
-again replaces the earlier one and is judged afresh.
+A changed snapshot stops `open`, `close`, `reduce`, `cancel` and `record`. A
+row that arrives after the end of a list the command uses is a change. A list
+read again replaces the earlier one. The answer is then `snapshot changed`,
+unless another check refuses first, for example because the order to cancel is
+gone. `status` checks only the session, so its lists can be from slightly
+different moments.
 
-Orders need more care. After connecting, the Gateway sends this client's own
-working orders unasked, with the same end marker as an answer (seen on the paper
-account, 2026-12-29). They are neither an answer nor a change. The marker names
-no request, so a late one could end our request before other clients' orders
-arrive. The program therefore asks once if the unasked list came first, and
-twice if not, and joins everything received since it asked. This assumes at most
-one unasked list per connection. If rows still arrive after that, the command
-refuses and can be run again.
+Positions and orders come from separate requests, and a fill can fall between
+them. `open`, `close`, `reduce` and `cancel` therefore also refuse in these
+cases, whatever the order of the messages:
+
+- An order's filled quantity grew during the connection.
+- An order was first reported after the positions were requested, and it ended
+  with a fill that no completed order or execution had shown before.
+- An order seen on this connection left the list of working orders without a
+  final quantity. IB does not send a status for every fill.
+
+An unchanged working order stops nothing, even if it is partly filled. If an
+order is reported as working after it finished, all five commands refuse.
+
+After connecting, the Gateway sends this client's own working orders unasked,
+with the same end marker as an answer (seen on the paper account, 2026-12-29).
+They are neither an answer nor a change. The marker names no request, so a late
+one could end our request before other clients' orders arrive. The program counts
+markers. It asks until it has one more than its earlier requests and one unasked
+list can account for, which is usually one or two requests, and joins everything
+received since it first asked.
+
+**What this does not prove.** The count is right only if at most one list comes
+unasked. No message confirms that: requests and end markers carry no id, and
+IB's documentation promises neither the number of unasked lists nor an order
+between them and the answers. Two unasked lists before the first answer look
+exactly like one unasked list and an answer without other clients' orders. The
+command can then miss such an order. It refuses if the answer or a surplus marker
+arrives before it sends. More requests would only move the gap.
 
 Changes in the final gap before IB receives the request, malformed messages
 discarded by the library and concurrent trading in the same stock are
