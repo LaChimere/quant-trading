@@ -65,8 +65,11 @@ class Messages:
         self.client_id = client_id
         self.account = account
         self.fault: SessionFault | None = None
-        self.changed = False
         self.finished: set[str] = set()
+        self.updated: set[str] = set()
+        self.order_requests = 0
+        self._order_ends = 0
+        self._other_ends = 1
         self.references: set[str] = set()
         self.completed: list[Trade] = []
         self.fills: list[Fill] = []
@@ -81,6 +84,11 @@ class Messages:
     def invalid(self) -> bool:
         """Tell whether anything has ended the session."""
         return self.fault is not None
+
+    @property
+    def changed(self) -> bool:
+        """Tell whether any section changed after its last complete answer."""
+        return bool(self.updated)
 
     def _fail(self, fault: SessionFault) -> None:
         """Keep the first cause. What follows it, such as a disconnect, is an effect."""
@@ -137,10 +145,32 @@ class Messages:
         value = self._generics.get((request, tick))
         return source, int(value) if value in {0, 1, 2} else None
 
+    def ask(self, section: str) -> None:
+        """Expect a new answer. Its rows are not updates of an earlier one."""
+        self.finished.discard(section)
+        self.updated.discard(section)
+
+    def ask_orders(self) -> None:
+        """Expect a list of every client's orders, which can take two requests.
+
+        Unasked, the Gateway sends this client's orders after connecting, with an
+        end marker. That marker names no request, so a late one looks like the end
+        of the answer. The list is complete only after more markers than the
+        earlier requests and this one unasked list can account for.
+        """
+        self.ask('orders')
+        self.updates.clear()
+        self._other_ends = self.order_requests + 1
+
+    def _orders_end(self) -> None:
+        self._order_ends += 1
+        if self._order_ends > self._other_ends:
+            self.finished.add('orders')
+
     def _update(self, section: str) -> None:
         # End callbacks can share a network packet with the next live update.
         if section in self.finished:
-            self.changed = True
+            self.updated.add(section)
 
     def _watch(self, ib: IB, stack: ExitStack) -> None:
         wrapper = ib.wrapper
@@ -204,7 +234,7 @@ class Messages:
         self._watch_accounts(watch, position)
         watch('completedOrder', completed)
         watch('positionEnd', lambda: self.finished.add('positions'))
-        watch('openOrderEnd', lambda: self.finished.add('orders'))
+        watch('openOrderEnd', self._orders_end)
         watch('completedOrdersEnd', lambda: self.finished.add('completed'))
         watch('execDetailsEnd', execution_end)
 

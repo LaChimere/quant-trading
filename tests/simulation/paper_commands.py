@@ -95,6 +95,9 @@ class Desk:
         self.switch = Mock(side_effect=self.data_types.append)
         self.updates: list[Callable[[], None]] = []
         self.working_contract = CONTRACT
+        self.contracts: dict[int, Contract] = {}
+        self.unasked = Mock(side_effect=self.push)
+        self.answers: list[Callable[[], None]] = []
         self.perm = 100
         self.ids = iter(range(11, 10000))
 
@@ -120,7 +123,7 @@ class Desk:
             )
         )
         client.reqPositions = Mock(side_effect=self._positions)
-        client.reqAllOpenOrders = Mock(side_effect=self._working)
+        client.reqAllOpenOrders = Mock(side_effect=self._list)
         client.reqExecutions = Mock(side_effect=self._executions)
         client.reqCompletedOrders = Mock(side_effect=self._completed)
         gateway.reqContractDetails = Mock(return_value=self.details)
@@ -172,6 +175,7 @@ class Desk:
             library: Any = self.ib
             library.disconnectedEvent.emit()
             raise TimeoutError
+        self.unasked()
 
     def _summary(self, number: int, _group: str, _tags: str) -> None:
         wrapper = self.ib.wrapper
@@ -193,28 +197,58 @@ class Desk:
             )
         self.ib.wrapper.positionEnd()
 
-    def _working(self) -> None:
-        for order in self.working:
+    def _contract(self, order: Order | Execution, default: Contract) -> Contract:
+        return self.contracts.get(order.permId, default)
+
+    def rows(self, orders: list[Order]) -> None:
+        """Describe working orders without an end marker."""
+        for order in orders:
             self.ib.wrapper.openOrder(
                 order.orderId,
-                self.working_contract,
+                self._contract(order, self.working_contract),
                 order,
                 OrderState(status='Submitted'),
             )
             self.status(order, 'Submitted')
-        self.before_end()
+
+    def push(self) -> None:
+        """List this client's orders unasked, as the Gateway does on connecting.
+
+        No list came when the client had no order (paper account, 2026-12-29).
+        """
+        own = [order for order in self.working if order.clientId == orders.CLIENT]
+        if own:
+            self.rows(own)
+            self.ib.wrapper.openOrderEnd()
+
+    def answer(self) -> None:
+        """List every client's orders. The marker does not say what it ends."""
+        self.rows(self.working)
+        self.ib.wrapper.openOrderEnd()
+
+    def _list(self) -> None:
+        """Answer one request, or run the next script of a test instead."""
+        if self.answers:
+            self.answers.pop(0)()
+            return
+        self.rows(self.working)
+        requests: Any = self.ib.client.reqAllOpenOrders
+        if requests.call_count == 1:
+            self.before_end()
         self.ib.wrapper.openOrderEnd()
 
     def _completed(self, _api: object) -> None:
         for order, status in self.completions:
             self.ib.wrapper.completedOrder(
-                CONTRACT, order, OrderState(completedStatus=status)
+                self._contract(order, CONTRACT),
+                order,
+                OrderState(completedStatus=status),
             )
         self.ib.wrapper.completedOrdersEnd()
 
     def _executions(self, number: int, _query: object) -> None:
         for row in self.executions:
-            self.ib.wrapper.execDetails(number, CONTRACT, row)
+            self.ib.wrapper.execDetails(number, self._contract(row, CONTRACT), row)
             if self.fees:
                 self.ib.wrapper.commissionReport(
                     CommissionReport(row.execId, Decimal('0.01'), self.fees)

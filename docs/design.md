@@ -587,7 +587,22 @@ means that IB is locating shares, the result stays `held` while IB sends only
 the order itself, without a hold reason. It becomes `accepted` when a later
 status is `Submitted` or `PreSubmitted` with an explicitly empty hold reason,
 and nothing was rejected or lost. Check with `status` whether the order is
-still held. A changed snapshot stops submission.
+still held.
+
+A changed snapshot stops submission. Each command reads the lists it needs. A
+row that arrives after the end of a list, such as a new order status, a fill or
+a position, is a change, and the command answers `snapshot changed`. A list read
+again replaces the earlier one and is judged afresh.
+
+Orders need more care. After connecting, the Gateway sends this client's own
+working orders unasked, with the same end marker as an answer (seen on the paper
+account, 2026-12-29). They are neither an answer nor a change. The marker names
+no request, so a late one could end our request before other clients' orders
+arrive. The program therefore asks once if the unasked list came first, and
+twice if not, and joins everything received since it asked. This assumes at most
+one unasked list per connection. If rows still arrive after that, the command
+refuses and can be run again.
+
 Changes in the final gap before IB receives the request, malformed messages
 discarded by the library and concurrent trading in the same stock are
 outside this guarantee. Keep other
