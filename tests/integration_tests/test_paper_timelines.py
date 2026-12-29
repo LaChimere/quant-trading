@@ -1,7 +1,12 @@
 """Commands against messages in every order. A seed or a path is one timeline.
 
 `Timeline` knows the truth when a command sends. A test fails if the command had
-read something else, except in the cases that `Outcome.excused` names.
+read something else, unless `Outcome.excused` names a known limit that explains it.
+These cases are counted by name. They are not proof that nothing could be seen.
+
+No random test here is a proof. `test_live_row_hides_an_empty_answer` is a wrong
+send that the seeds of the other tests do not reach. Other seeds can reach more of
+the same kind.
 """
 
 from collections import Counter
@@ -51,6 +56,9 @@ def _count(seen: Counter[str], result: Outcome, scope: Scope, name: object) -> N
     """Fail with everything needed to play a wrong timeline again."""
     steps = '\n'.join(result.log)
     assert not result.wrong, f'{result.wrong}\n{scope}\n{name}\n{steps}'
+    if scope.command != 'cancel' and not scope.lagging:
+        # Whatever a limit hides, it is not in the stock that is traded.
+        assert not result.target, f'{result.excused}\n{scope}\n{name}\n{steps}'
     seen['timelines'] += 1
     if result.excused:
         seen[result.excused] += 1
@@ -101,8 +109,8 @@ def test_random_timelines(timeline: Timeline, command: str, arrival: str):
             _count(seen, timeline.play(scope, Seeded(seed)), scope, f'seed {seed}')
     assert seen['refused after a change']
     assert seen['sent']
-    if arrival != 'lagging':
-        assert not seen['missing from late positions']
+    late = {name for name in seen if name.startswith('missing')}
+    assert arrival == 'lagging' or not late
 
 
 def test_silent_end_beside_a_late_list(timeline: Timeline):
@@ -116,6 +124,29 @@ def test_silent_end_beside_a_late_list(timeline: Timeline):
         _count(seen, timeline.play(scope, Seeded(seed)), scope, f'seed {seed}')
     assert seen['refused after a change']
     assert seen['sent']
+
+
+def test_live_row_hides_an_empty_answer(timeline: Timeline):
+    """Known gap: a live row in the last read passes for a row of the answer.
+
+    During the last read the order trades in part, which sends a row without a
+    quantity. Then the rest trades, and no other message arrives before sending.
+    The answer is empty, but its end marker does not say that the row is not its
+    own. The command asks IB to cancel an order that is filled.
+    """
+    scope = Scope(
+        'cancel',
+        ((True, OTHER),),
+        kinds=('part', 'fill'),
+        reports=('row',),
+        early=True,
+    )
+    result = timeline.play(scope, Seeded(5931))
+    assert timeline.world.changes[-1].ends
+    assert result.sent
+    assert result.target
+    assert result.wrong
+    assert not result.excused
 
 
 @pytest.mark.parametrize('command', COMMANDS)

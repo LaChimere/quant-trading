@@ -1209,6 +1209,46 @@ def test_old_answer_after_two_unasked_lists(desk: Desk, answer: str):
     assert desk.cancelled == [old[0].orderId]
 
 
+@pytest.mark.parametrize('source', ['none', 'live', 'late unasked list'])
+def test_other_row_in_the_last_read(desk: Desk, source: str):
+    """Known gap: a cancel can go to an order that filled during the last read.
+
+    A row that is no part of the answer arrives before the empty answer ends. No
+    fill or final status arrives before sending. A row names no request, so this
+    one passes for a part of the answer. Without it the command refuses.
+    """
+    args = _beside_own_orders(desk, 'cancel')
+    (order,) = desk.working
+
+    def end(_wrapper: Any = None) -> None:
+        desk.ib.wrapper.openOrderEnd()
+
+    def last_answer() -> None:
+        if source == 'live':
+            # The Gateway sends no status and no quantity with it.
+            state = OrderState(status=desk.listed)
+            contract = desk.contracts[order.permId]
+            desk.ib.wrapper.openOrder(order.orderId, contract, order, state)
+        elif source == 'late unasked list':
+            desk.rows([order])
+        desk.working.clear()
+        end()
+
+    desk.answers = [desk.answer, last_answer]
+    if source == 'late unasked list':
+        # Until that list has ended, each read takes two requests. Its own end
+        # comes after the read, and by then it looks like the one allowed marker.
+        desk.inject.reset_mock()
+        desk.inject.side_effect = end
+        desk.unasked.side_effect = None
+        desk.answers = [desk.answer] * 3 + [last_answer]
+    if source == 'none':
+        _refused(desk, args, 'no unique working order')
+        return
+    desk.run(*args, code=3, writes=1)
+    assert desk.cancelled == [order.orderId]
+
+
 @pytest.mark.parametrize('when', ['on connecting', 'before sending'])
 def test_too_many_end_markers(desk: Desk, when: str):
     """More markers than one unasked list explains disprove the count."""

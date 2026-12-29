@@ -4,6 +4,10 @@ The world has two stocks, their positions and one or two working orders. While
 a command reads, orders fill or end, the Gateway serves requests, and messages
 arrive. A chooser decides what happens next, so one seed is one timeline. The
 world knows the truth at the moment of sending and what the command had read.
+
+The model has limits. It does not check the contents of the order that is sent.
+Lists bring each row together with its status. A quantity that is not known does
+not count as wrong.
 """
 
 import json
@@ -31,7 +35,10 @@ TARGET, OTHER = 901, 902
 SIZE = 10
 PART = 3
 TARGET_PERM = 501
-_LATE = 'after the last list'
+_AFTER = 'after the last list'
+_BETWEEN = 'between the answers of the last read'
+_MISSING = 'missing from late positions'
+_REPORTED = 'missing from late positions, although reported'
 COMMANDS = ('open', 'close', 'reduce', 'cancel')
 
 
@@ -135,9 +142,11 @@ class Outcome:
     reason: str
     changed: bool
     excused: str = ''
-    """Why a sent command could not know the truth."""
+    """The known limits that explain why a sent command had read something else."""
     wrong: str = ''
-    """How the truth differs from what a sent command should have known."""
+    """How the truth differs from what was read, if no known limit explains it."""
+    target: bool = False
+    """The difference concerns the stock to trade, or the order to cancel."""
     log: list[str] = field(default_factory=list[str])
 
 
@@ -163,9 +172,10 @@ class _World:
     positions_read: bool = False
     ended: bool = False
     positions_at: int = 0
-    first_list: int | None = None
-    last_list: int | None = None
-    """When the first list asked for after the positions was served."""
+    served: dict[int, int] = field(default_factory=dict[int, int])
+    """When each requested list was fixed."""
+    answered: list[int] = field(default_factory=list[int])
+    """The requested lists whose end has arrived."""
     after_positions: int = 1 << 30
     """The number of that request."""
     read_positions: dict[int, int] = field(default_factory=dict[int, int])
@@ -393,11 +403,15 @@ class Timeline(Desk):
     def _serve(self) -> None:
         number = self.world.requests.pop(0)
         now = self._note(f'serve list {number}')
-        if self.world.first_list is None:
-            self.world.first_list = now
-        if self.world.last_list is None and number >= self.world.after_positions:
-            self.world.last_list = now
-        self.world.streams.append(self._rows(f'list {number}', own=False))
+        self.world.served[number] = now
+        rows = self._rows(f'list {number}', own=False)
+        name, end = rows.pop()
+
+        def answered() -> None:
+            self.world.answered.append(number)
+            end()
+
+        self.world.streams.append([*rows, (name, answered)])
 
     def _push(self) -> None:
         self.world.lists -= 1
@@ -520,19 +534,31 @@ class Timeline(Desk):
             self._note('SEND')
             self.world.sent = self._state(self.world.changes, self.world.changes)
 
-    def _known(self, change: _Change) -> str:
-        """Tell why a command cannot see a change, or return an empty text."""
-        assert self.world.first_list is not None
-        assert self.world.last_list is not None
-        late = any(
+    def _hidden(self, change: _Change) -> str:
+        """Name the limit that hides a change, or return an empty text.
+
+        A name is no proof that a command had to miss the change. It says which
+        limit of the design applies, so that a test can expect or refuse it.
+        """
+        world = self.world
+        told = any(
             other.told and other.live is change.live and other.at >= change.at
-            for other in self.world.changes
+            for other in world.changes
         )
-        if change.at > self.world.last_list and not late:
-            return _LATE
-        booked = change.booked is not None and change.booked <= self.world.positions_at
-        if change.at < self.world.first_list and not booked:
-            return 'missing from late positions'
+        last = [
+            world.served[number]
+            for number in world.answered
+            if number >= world.after_positions
+        ]
+        if not told and change.at > max(last):
+            return _AFTER
+        if not told and change.at > min(last) and not change.live.own:
+            # The read joins its answers, so the order still counts as working.
+            return _BETWEEN
+        late = change.booked is None or change.booked > world.positions_at
+        # The fill came first, and still the positions lacked it.
+        if late and change.at < min(world.positions_at, *world.served.values()):
+            return _REPORTED if told else _MISSING
         return ''
 
     def _agrees(self, state: _State) -> bool:
@@ -543,6 +569,17 @@ class Timeline(Desk):
             for perm, count in filled.items()
         }
 
+    def _misses_target(self, held: dict[int, int], filled: dict[int, int]) -> bool:
+        """Tell whether the command acted on something that was not so."""
+        world = self.world
+        if self.scope.command == 'cancel':
+            return self.pending.permId not in filled
+        there = {live.order.permId for live in world.lives if live.contract == TARGET}
+        return (
+            held.get(TARGET, 0) != world.read_positions.get(TARGET, 0)
+            or there & filled.keys() != there & world.read_orders.keys()
+        )
+
     def _judge(self, line: str) -> Outcome:
         reason = json.loads(line).get('reason', '') if self.world.sent is None else ''
         result = Outcome(self.world.sent is not None, reason, bool(self.world.changes))
@@ -551,10 +588,12 @@ class Timeline(Desk):
             return result
         if self._agrees(self.world.sent):
             return result
-        hidden = {self._known(change) for change in self.world.changes} - {''}
-        visible = [change for change in self.world.changes if not self._known(change)]
-        listed = [c for c in self.world.changes if self._known(c) != _LATE]
-        if self._agrees(self._state(visible, listed)):
+        result.target = self._misses_target(*self.world.sent)
+        limits = [(change, self._hidden(change)) for change in self.world.changes]
+        booked = [change for change, limit in limits if not limit]
+        listed = [change for change, limit in limits if limit not in {_AFTER, _BETWEEN}]
+        hidden = {limit for _, limit in limits} - {''}
+        if self._agrees(self._state(booked, listed)):
             result.excused = ', '.join(sorted(hidden))
         else:
             read = self.world.read_positions, self.world.read_orders

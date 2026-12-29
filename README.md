@@ -414,6 +414,12 @@ does not replace it. After midnight each `close` therefore stops with
 Opening and closing auctions use `MKT/OPG` and `MOC/DAY`, respectively.
 An intraday reduction uses `MKT/DAY`. All placements require a clear book
 on the contract. A change received after a list ends invalidates the read.
+`open`, `close`, `reduce` and `cancel` read the working orders before and after the
+positions and stop with `snapshot changed` if the two reads do not agree. Run the
+command again. This check is for the paper account only (design section 4.11).
+**A cancel request can still go to an order that filled or ended while the command
+was reading.** IB is expected to refuse it. After every `cancel`, whatever its
+result, run `status` on a new connection, and `record` if there were fills.
 The account can still change between the final check and broker processing.
 Malformed messages discarded by the library and concurrent trading are
 outside these checks. No scheduler, monitor, heartbeat, alert or automatic
