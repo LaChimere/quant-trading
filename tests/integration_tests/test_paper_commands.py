@@ -969,6 +969,98 @@ def test_second_answer_after_a_late_unasked_list(desk: Desk):
     desk.run(*args, writes=1)
 
 
+def _unanswered(desk: Desk, action: str) -> str:
+    """Send a leg that IB takes without a callback. Return its reference."""
+    if action == 'close':
+        desk.filled()
+    desk.reply = ''
+    answer = desk.run(action, str(desk.path), writes=1, code=3)
+    assert (answer['result'], answer['events'], answer['perm_id']) == ('unknown', [], 0)
+    desk.listed = 'PendingSubmit'
+    _work(desk, 901)
+    return answer['ref']
+
+
+def _records(desk: Desk) -> list[dict[str, Any]]:
+    rows = [json.loads(line) for line in desk.journal.read_text().splitlines()]
+    return [row for row in rows if row['event'] == 'record']
+
+
+@pytest.mark.parametrize('action', ['open', 'close'])
+@pytest.mark.parametrize('beside', [False, True])
+@pytest.mark.parametrize('late', [False, True])
+def test_record_beside_own_orders(desk: Desk, action: str, *, beside: bool, late: bool):
+    """Save the permanent id of a leg that works after an unknown reply."""
+    if beside:
+        _select(desk, 'b2', 902)
+        desk.open()
+        _work(desk, 902)
+        _select(desk, 'a1', 901)
+    ref = _unanswered(desk, action)
+    order = desk.placed[-1]
+    if late:
+        desk.unasked.side_effect = None
+        desk.answers = [desk.push, desk.answer]
+    # Exit 1 says that the working leg has no confirmed quantity yet.
+    result = desk.run('record', str(desk.path), code=1)
+    assert not desk.answers
+    assert result['result'] == 'record'
+    *earlier, leg = result['legs']
+    assert (leg['ref'], leg['perm_id'], leg['perm_source']) == (
+        ref,
+        order.permId,
+        'working',
+    )
+    assert not leg['conflict']
+    assert leg['confirmed'] is None
+    assert [row['confirmed'] for row in earlier] == [10] * (action == 'close')
+    assert _records(desk)[-1]['perm_id'] == order.permId
+    desk.unasked.side_effect = desk.push
+    desk.reply = 'Cancelled'
+    assert desk.run('cancel', ref, writes=1)['result'] == 'cancelled'
+    assert desk.cancelled == [order.orderId]
+
+
+@pytest.mark.parametrize('change', ['status', 'order', 'execution', 'completed'])
+@pytest.mark.parametrize('when', ['with the end marker', 'at the clock check'])
+def test_record_refuses_a_change(desk: Desk, change: str, when: str):
+    """Record nothing from lists that changed, then record without the change."""
+    _unanswered(desk, 'close')
+    own = desk.working[0]
+    other = replace(own, clientId=18, orderId=45, permId=80, orderRef='other')
+
+    def update() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if change == 'status':
+            desk.status(own, 'PreSubmitted')
+        elif change == 'order':
+            wrapper.openOrder(45, CONTRACT, other, OrderState(status='Submitted'))
+        elif change == 'completed':
+            wrapper.completedOrder(CONTRACT, other, OrderState(status='Cancelled'))
+        else:
+            _inject(desk, change, wrapper)
+
+    def answer() -> None:
+        desk.answer()
+        update()
+
+    def clock(_zone: object) -> Any:
+        update()
+        return desk.now
+
+    unchanged = desk.clock.now.side_effect
+    if when == 'with the end marker':
+        desk.answers = [answer]
+    else:
+        desk.clock.now.side_effect = clock
+    desk.run('record', str(desk.path), code=1, reason='snapshot changed')
+    assert not desk.answers
+    assert not _records(desk)
+    desk.clock.now.side_effect = unchanged
+    result = desk.run('record', str(desk.path), code=1)
+    assert result['legs'][-1]['perm_source'] == 'working'
+
+
 def test_status_beside_a_late_unasked_list(desk: Desk):
     """Show another client's order even if the unasked list ends the first request."""
     _beside_own_orders(desk, 'open')

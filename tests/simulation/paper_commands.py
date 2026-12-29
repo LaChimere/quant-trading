@@ -96,6 +96,7 @@ class Desk:
         self.updates: list[Callable[[], None]] = []
         self.working_contract = CONTRACT
         self.contracts: dict[int, Contract] = {}
+        self.listed = 'Submitted'
         self.unasked = Mock(side_effect=self.push)
         self.answers: list[Callable[[], None]] = []
         self.perm = 100
@@ -207,9 +208,9 @@ class Desk:
                 order.orderId,
                 self._contract(order, self.working_contract),
                 order,
-                OrderState(status='Submitted'),
+                OrderState(status=self.listed),
             )
-            self.status(order, 'Submitted')
+            self.status(order, self.listed)
 
     def push(self) -> None:
         """List this client's orders unasked, as the Gateway does on connecting.
@@ -283,7 +284,8 @@ class Desk:
     def _cancel(self, number: int, _request: object) -> None:
         self.cancelled.append(number)
         if self.reply:
-            self.status(self.working[0], self.reply)
+            (order,) = (row for row in self.working if row.orderId == number)
+            self.status(order, self.reply)
         self.after(self.ib.wrapper)
 
     def run(
