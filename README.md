@@ -401,9 +401,25 @@ All times below are Eastern. Clock checks allow three seconds of skew.
 | `cancel` | Use the exact `ref` from a submission. Only one matching working order with a recorded permanent id can be cancelled. Check again on a fresh connection. |
 | `record` | **Run promptly on each fill day.** IB returns executions since midnight. The time zone needs verification. Include an instruction id on `reduce` to record its fills and fees here. For unlinked reductions save the day's `status` output. Repeat for late commissions. A later-day close requires the opening day's saved quantity. A recorded conflict blocks `close`. |
 
+**Send a same-day `close` before midnight on the Gateway computer's clock.** On
+2026-12-29 the paper Gateway no longer listed that day's earlier executions and
+completed orders after its computer's local midnight. This was seen once, and the
+cause is not confirmed. On a computer set to UTC+8, midnight is 11:00 Eastern, or
+12:00 during daylight saving time. A `close` on the day of the opening fill needs
+that fill from IB in the same call. A saved `record` is checked for conflicts but
+does not replace it. After midnight each `close` therefore stops with
+`unconfirmed opening fill`, and only `reduce` can close the position that day. A
+`close` on a later day uses the saved `record` and is not affected.
+
 Opening and closing auctions use `MKT/OPG` and `MOC/DAY`, respectively.
 An intraday reduction uses `MKT/DAY`. All placements require a clear book
 on the contract. A change received after a list ends invalidates the read.
+`open`, `close`, `reduce` and `cancel` read the working orders before and after the
+positions and stop with `snapshot changed` if the two reads do not agree. Run the
+command again. This check is for the paper account only (design section 4.11).
+**A cancel request can still go to an order that filled or ended while the command
+was reading.** IB is expected to refuse it. After every `cancel`, whatever its
+result, run `status` on a new connection, and `record` if there were fills.
 The account can still change between the final check and broker processing.
 Malformed messages discarded by the library and concurrent trading are
 outside these checks. No scheduler, monitor, heartbeat, alert or automatic

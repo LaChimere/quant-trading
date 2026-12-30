@@ -181,7 +181,7 @@ class PaperBroker:
             raise SnapshotError(message, self._messages.fault or SessionFault.CLOSED)
 
     def check_snapshot(self) -> None:
-        """Reject updates received after the corresponding end marker."""
+        """Reject reads that later or contradictory reports may have outdated."""
         self.check_session()
         if self._messages.changed:
             message = 'snapshot changed'
@@ -261,13 +261,21 @@ class PaperBroker:
 
     def positions(self) -> dict[int, int]:
         """Get signed whole shares."""
+        self._messages.ask('positions')
         return self._reads.positions()
 
     def holdings(self) -> dict[int, tuple[int, Decimal | None]]:
-        """Get signed shares and USD stock cost on the same read."""
+        """Get signed shares and USD stock cost on the same read.
+
+        The orders are read first. A command that then calls `open_orders` has
+        one list before the positions and one after them. `check_snapshot`
+        accepts the positions only if the two agree.
+        """
         # Reduce and cancel have no execution request. Invalidate on a live
         # fill just as for a fill after the execution list's end marker.
         self._messages.finished.add('executions')
+        self._snapshot()
+        self._messages.ask('positions')
         rows = _read(self._ib.reqPositions)
         positions = positions_from(rows, self._connection.account)
         return {
@@ -283,6 +291,7 @@ class PaperBroker:
 
     def completed_orders(self) -> list[BrokerOrder]:
         """Preserve every completion before the library merges repeated ids."""
+        self._messages.ask('completed')
         start = len(self._messages.completed)
         self._reads.completed_orders()
         return [
@@ -294,6 +303,7 @@ class PaperBroker:
         """Pair raw executions with their commission reports."""
         budget = self._budget(wait_seconds)
         account = self._connection.account
+        self._messages.ask('executions')
         start = len(self._messages.fills)
         _read(lambda: self._ib.reqExecutions(ExecutionFilter(acctCode=account)))
         fills = self._messages.fills[start:]
@@ -438,11 +448,14 @@ class PaperBroker:
                 _read(lambda: ib.cancelMktData(contract))
 
     def _snapshot(self) -> list[tuple[Trade, str | None]]:
-        """Join only this request's callbacks, including overlapping live updates."""
+        """Join only this read's callbacks, including overlapping live updates."""
         self._listed.clear()
         messages = self._messages
-        messages.updates.clear()
-        _read(self._ib.reqAllOpenOrders)
+        messages.ask_orders()
+        while 'orders' not in messages.finished:
+            # Each request returns after at least one end marker, or raises.
+            messages.order_requests += 1
+            _read(self._ib.reqAllOpenOrders)
         permanent: dict[tuple[int, int] | int, int] = {}
 
         def identity(client: int, number: int, perm_id: int) -> tuple[int, int] | int:
@@ -473,6 +486,7 @@ class PaperBroker:
                 trade.orderStatus = status
             if trade.orderStatus.status not in FINISHED:
                 result.append((trade, status.whyHeld if status is not None else None))
+        messages.progress.settle()
         return result
 
     def open_orders(self) -> list[WorkingOrder]:

@@ -1,6 +1,7 @@
 """Exercise the actual ib_async client with a disconnected transport."""
 
 import math
+from collections.abc import Callable
 from dataclasses import fields, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -30,7 +31,11 @@ from quant_trading.broker.port import (
     StaleCompletedOrderError,
 )
 from quant_trading.instruction_broker.events import Messages
-from quant_trading.instruction_broker.ib import paper_broker
+from quant_trading.instruction_broker.ib import (
+    PaperBroker,
+    SnapshotError,
+    paper_broker,
+)
 from quant_trading.instruction_broker.port import (
     Availability,
     OrderEvent,
@@ -76,7 +81,7 @@ class Gateway:
         ib.wrapper.accounts = [ACCOUNT]
         self.types = ['INDIVIDUAL']
         self.extra: list[tuple[str, str]] = []
-        self.connect = Mock(return_value=ib)
+        self.connect = Mock(side_effect=self._connect)
         self.disconnect = Mock()
         self.wait = Mock(return_value=False)
         self.place = Mock()
@@ -95,7 +100,8 @@ class Gateway:
         patch.setattr(ib.client, 'cancelAccountSummary', Mock())
         patch.setattr(ib.client, 'placeOrder', self.place)
         patch.setattr(ib.client, 'cancelOrder', self.cancel)
-        patch.setattr(ib.client, 'reqAllOpenOrders', self._list)
+        self.list = Mock(side_effect=self._list)
+        patch.setattr(ib.client, 'reqAllOpenOrders', self.list)
         self.rows: list[Order] = []
         self.hold: str | None = 'locate'
 
@@ -109,8 +115,18 @@ class Gateway:
             wrapper.accountSummary(request_id, account, tag, '7', 'USD')
         wrapper.accountSummaryEnd(request_id)
 
+    def _connect(self, *_args: object, **_options: object) -> IB:
+        """List this client's orders unasked, with an end marker, if it has any."""
+        own = [order for order in self.rows if order.clientId == CLIENT]
+        if own:
+            self._send(own)
+        return self.ib
+
     def _list(self) -> None:
-        for order in self.rows:
+        self._send(self.rows)
+
+    def _send(self, rows: list[Order]) -> None:
+        for order in rows:
             self.ib.wrapper.openOrder(
                 order.orderId, CONTRACT, order, OrderState(status='PreSubmitted')
             )
@@ -1033,10 +1049,12 @@ def test_overlapping_live_and_list_rows(gateway: Gateway):
     """An overlapping update and the snapshot identify the same order."""
     gateway.rows = [listed(), replace(listed(), totalQuantity=D(11))]
     with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        unasked = len(broker.events())
         (row,) = broker.open_orders()
         assert row.order.quantity == 11
         assert row.order.filled_quantity == 1
-        assert [event.filled for event in broker.events()] == [None, D(1), None, D(1)]
+        events = broker.events()[unasked:]
+        assert [event.filled for event in events] == [None, D(1), None, D(1)]
         broker.cancel(row)
     gateway.cancel.assert_called_once()
 
@@ -1095,6 +1113,146 @@ def test_latest_row_does_not_inherit_a_previous_hold(
         assert row.order.status == 'Submitted'
         assert row.why_held is None
         assert row.order.filled_quantity is None
+
+
+Read = Callable[[PaperBroker], object]
+READS: dict[str, tuple[Read, str, tuple[object, ...]]] = {
+    'positions': (
+        PaperBroker.positions,
+        'position',
+        (ACCOUNT, CONTRACT, D(3), D(50)),
+    ),
+    'holdings': (
+        PaperBroker.holdings,
+        'position',
+        (ACCOUNT, CONTRACT, D(3), D(50)),
+    ),
+    'executions': (
+        lambda broker: broker.executions(wait_seconds=0),
+        'execDetails',
+        (-1, CONTRACT, Execution(acctNumber=ACCOUNT, execId='late')),
+    ),
+    'completed': (
+        PaperBroker.completed_orders,
+        'completedOrder',
+        (
+            CONTRACT,
+            Order(account=ACCOUNT, clientId=CLIENT, orderId=52, permId=54),
+            OrderState(completedStatus='Cancelled'),
+        ),
+    ),
+    'orders': (
+        PaperBroker.open_orders,
+        'orderStatus',
+        (51, 'Submitted', D(2), D(5), None, 53, 0, None, CLIENT, ''),
+    ),
+    'listed': (
+        PaperBroker.listed_orders,
+        'orderStatus',
+        (51, 'Submitted', D(2), D(5), None, 53, 0, None, CLIENT, ''),
+    ),
+}
+
+
+def _answer_everything(gateway: Gateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every section one row, so that a second answer has something to repeat."""
+    wrapper = gateway.ib.wrapper
+    done = Order(
+        account=ACCOUNT,
+        clientId=CLIENT + 1,
+        orderId=7,
+        permId=8,
+        action='BUY',
+        totalQuantity=D(1),
+        orderType='MKT',
+        filledQuantity=D(1),
+    )
+    fill = Execution(
+        execId='first',
+        acctNumber=ACCOUNT,
+        side='BOT',
+        shares=D(1),
+        cumQty=D(1),
+        price=D(9),
+        time=datetime(2026, 3, 3, 15, tzinfo=UTC),
+    )
+
+    def positions() -> None:
+        wrapper.position(ACCOUNT, CONTRACT, D(1), D(50))
+        wrapper.positionEnd()
+
+    def executions(number: int, _query: object) -> None:
+        wrapper.execDetails(number, CONTRACT, replace(fill))
+        wrapper.execDetailsEnd(number)
+
+    def completed(_api: object) -> None:
+        state = OrderState(completedStatus='Filled')
+        wrapper.completedOrder(CONTRACT, replace(done), state)
+        wrapper.completedOrdersEnd()
+
+    client = gateway.ib.client
+    monkeypatch.setattr(client, 'reqPositions', positions)
+    monkeypatch.setattr(client, 'reqExecutions', executions)
+    monkeypatch.setattr(client, 'reqCompletedOrders', completed)
+    gateway.rows = [listed()]
+
+
+@pytest.mark.parametrize('section', READS)
+def test_only_rows_after_the_last_answer_are_updates(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, section: str
+):
+    """A second answer replaces the first, and what follows it is a change."""
+    _answer_everything(gateway, monkeypatch)
+    read, callback, values = READS[section]
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        for _ in range(3):
+            read(broker)
+            broker.check_snapshot()
+        getattr(gateway.ib.wrapper, callback)(*values)
+        with pytest.raises(SnapshotError, match='snapshot changed'):
+            broker.check_snapshot()
+
+
+def test_all_sections_can_follow_each_other(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """No answer counts as an update of another section, in either order."""
+    _answer_everything(gateway, monkeypatch)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        for section in ('completed', 'holdings', 'executions', 'orders', 'positions'):
+            READS[section][0](broker)
+            broker.check_snapshot()
+
+
+def test_a_new_answer_settles_only_its_own_section(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+):
+    """A fill seen since the last execution list still counts after other reads."""
+    _answer_everything(gateway, monkeypatch)
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        broker.executions(wait_seconds=0)
+        _, callback, values = READS['executions']
+        getattr(gateway.ib.wrapper, callback)(*values)
+        for section in ('holdings', 'orders'):
+            READS[section][0](broker)
+        with pytest.raises(SnapshotError, match='snapshot changed'):
+            broker.check_snapshot()
+        broker.executions(wait_seconds=0)
+        broker.check_snapshot()
+
+
+@pytest.mark.parametrize('own', [False, True])
+def test_requests_for_one_order_list(gateway: Gateway, *, own: bool):
+    """Ask twice until the unasked list is known to have come, then once."""
+    gateway.rows = [listed() if own else listed(CLIENT + 1)]
+    first = 1 if own else 2
+    with paper_broker(CONNECTION, gateway=gateway.ib) as broker:
+        assert len(broker.open_orders()) == 1
+        assert gateway.list.call_count == first
+        broker.check_snapshot()
+        assert len(broker.open_orders()) == 1
+        assert gateway.list.call_count == 2 * first
+        broker.check_snapshot()
 
 
 def test_conflicting_permanent_ids_fail_both_lists(gateway: Gateway):

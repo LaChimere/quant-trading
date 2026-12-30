@@ -16,6 +16,7 @@ from tests.simulation.instructions import ACCOUNT, CONFIG
 from tests.simulation.paper_commands import CONTRACT, OPEN, REDUCE, STOCK, Desk
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 LIVE = 'U' + '0' * 7
@@ -514,6 +515,7 @@ def test_old_reference(desk: Desk, source: str):
     ref = 'pi-b2-open'
     if source == 'orders':
         desk.working = [replace(desk.placed[0], orderRef=ref)]
+        desk.completions.clear()
     if source == 'fills':
         desk.executions[0].orderRef = ref
     if source == 'completed':
@@ -568,6 +570,8 @@ def test_close_refusals(desk: Desk, change: str, reason: str):
         desk.executions.clear()
     if change == 'working':
         desk.working = [desk.placed[0]]
+        desk.completions.clear()
+        desk.executions.clear()
     if change == 'other':
         desk.working = [
             replace(desk.placed[0], clientId=18, permId=555, orderRef='other')
@@ -754,6 +758,621 @@ def test_final_read(desk: Desk, command: str, change: str):
     result = desk.run(*args, code=1, reason=reason)
     desk.inject.assert_called_once()
     assert ('session_fault' in result) == (reason == 'session invalid')
+
+
+def _select(desk: Desk, instruction_id: str, contract_id: int) -> None:
+    """Use another instruction, for another stock, from here on."""
+    desk.data['id'] = instruction_id
+    desk.path = desk.path.with_name(f'{instruction_id}.json')
+    desk.details[0].contract = replace(CONTRACT, conId=contract_id)
+
+
+def _work(desk: Desk, contract_id: int) -> None:
+    """Keep the last order working, as an auction order is until its auction."""
+    order = desk.placed[-1]
+    desk.contracts[order.permId] = replace(CONTRACT, conId=contract_id)
+    desk.working.append(order)
+
+
+def _beside_own_orders(desk: Desk, case: str) -> tuple[str, ...]:
+    """Leave orders of this client working. Return the next command to send."""
+    if case == 'close':
+        desk.filled()
+        _select(desk, 'b2', 902)
+        desk.now = desk.now.replace(hour=9)
+        order = desk.open()
+        desk.now = desk.now.replace(hour=10)
+        desk.contracts[order.permId] = replace(CONTRACT, conId=902)
+        desk.positions[902] = 10
+        desk.completions.append((replace(order, filledQuantity=Decimal(10)), 'Filled'))
+        desk.executions.append(
+            replace(
+                desk.executions[0],
+                execId='xyz',
+                orderId=order.orderId,
+                permId=order.permId,
+                orderRef=order.orderRef,
+            )
+        )
+        desk.run('close', str(desk.path), writes=1)
+        _work(desk, 902)
+        _select(desk, 'a1', 901)
+        return 'close', str(desk.path)
+    _select(desk, 'b2', 902)
+    desk.open()
+    _work(desk, 902)
+    if case == 'cancel':
+        desk.reply = 'Cancelled'
+        return 'cancel', 'pi-b2-open'
+    if case == 'reduce':
+        _select(desk, 'a1', 901)
+        desk.positions = {901: 10}
+        desk.now = desk.now.replace(hour=10)
+        return REDUCE
+    if case == 'open beside two':
+        _select(desk, 'c3', 903)
+        desk.open()
+        _work(desk, 903)
+    _select(desk, 'a1', 901)
+    return 'open', str(desk.path)
+
+
+CASES = ['open', 'open beside two', 'close', 'reduce', 'cancel']
+
+
+@pytest.mark.parametrize('case', CASES)
+def test_send_beside_own_orders(desk: Desk, case: str):
+    """Orders of this client that only wait for their auction block no command."""
+    args = _beside_own_orders(desk, case)
+    waiting = [order.orderId for order in desk.working]
+    placed = len(desk.placed)
+    result = desk.run(*args, writes=1)
+    desk.unasked.assert_called()
+    if case == 'cancel':
+        assert result['result'] == 'cancelled'
+        assert desk.cancelled == waiting
+        return
+    assert result['result'] == 'accepted'
+    assert not desk.cancelled
+    (order,) = desk.placed[placed:]
+    special: dict[str, tuple[Any, ...]] = {
+        'close': ('SELL', 10, 'MOC', 'DAY', 'pi-a1-close'),
+        'reduce': ('SELL', 4, 'MKT', 'DAY', result['ref']),
+    }
+    expected = special.get(case, ('BUY', 10, 'MKT', 'OPG', OPEN))
+    assert (
+        order.action,
+        order.totalQuantity,
+        order.orderType,
+        order.tif,
+        order.orderRef,
+    ) == expected
+
+
+@pytest.mark.parametrize('case', CASES)
+@pytest.mark.parametrize(
+    'change', ['status', 'filled', 'position', 'order', 'execution']
+)
+@pytest.mark.parametrize('when', ['with the end marker', 'at the account check'])
+def test_change_beside_own_orders(desk: Desk, case: str, change: str, when: str):
+    """Refuse a change after the list, then send the same command without one."""
+    args = _beside_own_orders(desk, case)
+
+    def update(_wrapper: Any = None) -> None:
+        if change == 'status':
+            desk.status(desk.working[0], 'PreSubmitted')
+        elif change == 'filled':
+            desk.status(desk.working[0], 'Filled', 10)
+        else:
+            _inject(desk, change, desk.ib.wrapper)
+
+    def answer() -> None:
+        desk.answer()
+        update()
+
+    reason = 'snapshot changed'
+    if when == 'with the end marker':
+        # The orders are read before and after the positions.
+        desk.answers = [desk.answer, answer]
+        if change in {'filled', 'order'}:
+            # The list itself shows these two. Other checks can refuse first.
+            reason = ''
+    else:
+        desk.inject.side_effect = update
+    desk.run(*args, code=1, reason=reason)
+    assert not desk.answers
+    desk.inject.side_effect = None
+    desk.run(*args, writes=1)
+
+
+@pytest.mark.parametrize('case', CASES)
+@pytest.mark.parametrize(
+    'arrival',
+    [
+        'before the answer',
+        'with the answer',
+        'within the answer',
+        'after both answers',
+    ],
+)
+def test_late_unasked_list(desk: Desk, case: str, arrival: str):
+    """The unasked list's marker never stands for the answer to a request."""
+    args = _beside_own_orders(desk, case)
+    other = Order(
+        account=ACCOUNT,
+        clientId=18,
+        orderId=45,
+        permId=80,
+        action='BUY',
+        totalQuantity=Decimal(1),
+    )
+    desk.contracts[80] = CONTRACT
+    own = list(desk.working)
+
+    def end() -> None:
+        desk.ib.wrapper.openOrderEnd()
+
+    def both() -> None:
+        first, second = desk.push, desk.answer
+        if arrival == 'after both answers':
+            first, second = second, first
+        first()
+        second()
+
+    def mixed() -> None:
+        # The other client's row comes first, then the unasked list ends.
+        desk.rows([*desk.working[len(own) :], *own])
+        end()
+
+    def rest() -> None:
+        desk.rows(own)
+        end()
+
+    scripts: dict[str, list[Callable[[], None]]] = {
+        'before the answer': [desk.push, desk.answer],
+        'with the answer': [both],
+        'within the answer': [mixed, rest],
+        'after both answers': [desk.answer, both],
+    }
+    last = arrival == 'after both answers'
+    desk.unasked.side_effect = None
+    if case != 'cancel':
+        # The unasked list lacks this order. The command must still see it.
+        desk.working.append(other)
+        desk.answers = scripts[arrival].copy()
+        reason = 'snapshot changed' if last else 'working order on contract'
+        desk.run(*args, code=1, reason=reason)
+        assert not desk.answers
+        desk.working.remove(other)
+    desk.answers = scripts[arrival].copy()
+    if last:
+        desk.run(*args, code=1, reason='snapshot changed')
+        assert not desk.answers
+        desk.unasked.side_effect = desk.push
+    desk.run(*args, writes=1)
+    assert not desk.answers
+
+
+def test_second_answer_after_a_late_unasked_list(desk: Desk):
+    """Rows of the answer still due are refused, although nothing has changed."""
+    args = _beside_own_orders(desk, 'open')
+    desk.unasked.side_effect = None
+    desk.answers = [desk.push, desk.answer]
+
+    def answer(_wrapper: Any) -> None:
+        desk.answer()
+
+    desk.inject.reset_mock()
+    desk.inject.side_effect = answer
+    desk.run(*args, code=1, reason='snapshot changed')
+    desk.inject.assert_called_once()
+    desk.inject.side_effect = None
+    desk.unasked.side_effect = desk.push
+    desk.run(*args, writes=1)
+
+
+def _selling(desk: Desk, command: str) -> tuple[str, ...]:
+    """Leave one own order working that changes what the command relies on."""
+    if command == 'open':
+        return _beside_own_orders(desk, 'open')
+    desk.filled()
+    sell = (*REDUCE[:3], '10', *REDUCE[4:])
+    desk.run(*sell, writes=1)
+    _work(desk, 901)
+    return sell if command == 'reduce' else ('close', str(desk.path))
+
+
+def _refused(desk: Desk, args: tuple[str, ...], reason: str) -> None:
+    """Send nothing and leave the journal as it was."""
+    journal = desk.journal.read_bytes()
+    desk.run(*args, code=1, reason=reason)
+    assert desk.journal.read_bytes() == journal
+    assert not desk.answers
+
+
+STAGES = [
+    'in the first list',
+    'between two answers',
+    'in the positions',
+    'after the positions',
+    'in the last list',
+]
+
+
+def _during(desk: Desk, stage: str, change: Callable[[], None]) -> None:
+    """Let something happen while the next command reads."""
+
+    def first() -> None:
+        desk.answer()
+        change()
+
+    def last() -> None:
+        desk.rows(desk.working)
+        change()
+        desk.ib.wrapper.openOrderEnd()
+
+    if stage == 'in the positions':
+        desk.in_positions.side_effect = change
+    elif stage == 'after the positions':
+        desk.after_positions.side_effect = change
+    elif stage == 'in the first list':
+        desk.before_end.side_effect = change
+    elif stage == 'between two answers':
+        desk.unasked.side_effect = None
+        desk.answers = [first, desk.answer]
+    else:
+        desk.answers = [desk.answer, last]
+
+
+@pytest.mark.parametrize('command', ['open', 'close', 'reduce'])
+@pytest.mark.parametrize('stage', STAGES)
+@pytest.mark.parametrize('end', ['Filled', 'Cancelled'])
+def test_fill_missing_from_the_positions(
+    desk: Desk, command: str, stage: str, end: str
+):
+    """Refuse positions that lack a fill which an order status reports."""
+    args = _selling(desk, command)
+    order = desk.working[0]
+
+    def fill() -> None:
+        desk.working.clear()
+        desk.status(order, end, 10 if end == 'Filled' else 3)
+
+    _during(desk, stage, fill)
+    _refused(desk, args, 'snapshot changed')
+
+
+@pytest.mark.parametrize('command', ['open', 'close', 'reduce'])
+@pytest.mark.parametrize('stage', ['in the positions', 'after the positions'])
+def test_order_gone_without_a_status(desk: Desk, command: str, stage: str):
+    """IB does not report every fill with a status. The order only disappears."""
+    args = _selling(desk, command)
+    _during(desk, stage, desk.working.clear)
+    _refused(desk, args, 'snapshot changed')
+
+
+@pytest.mark.parametrize('source', ['completed', 'executions'])
+def test_known_fill_reported_again(desk: Desk, source: str):
+    """A fill read before the positions is no news, whichever list had it."""
+    desk.filled()
+    if source == 'completed':
+        desk.executions.clear()
+    else:
+        desk.completions.clear()
+    order = desk.placed[0]
+    _during(desk, 'after the positions', partial(desk.status, order, 'Filled', 10))
+    desk.run('close', str(desk.path), writes=1)
+
+
+@pytest.mark.parametrize('stage', STAGES)
+def test_cancel_without_a_fill(desk: Desk, stage: str):
+    """An order that ended without any fill leaves the positions valid."""
+    args = _selling(desk, 'reduce')
+    order = desk.working[0]
+
+    def end() -> None:
+        desk.working.clear()
+        desk.status(order, 'Cancelled')
+
+    _during(desk, stage, end)
+    desk.run(*args, writes=1)
+
+
+@pytest.mark.parametrize('case', CASES)
+@pytest.mark.parametrize('late', [False, True])
+def test_unchanged_partial_fill(desk: Desk, case: str, *, late: bool):
+    """A fill from before the command is in the positions and stops nothing."""
+    args = _beside_own_orders(desk, case)
+    desk.part = 3
+    if late:
+        desk.unasked.side_effect = None
+        desk.answers = [desk.push, desk.answer]
+    desk.run(*args, writes=1)
+    assert not desk.answers
+
+
+@pytest.mark.parametrize('end', ['Filled', 'Cancelled'])
+@pytest.mark.parametrize('replay', ['late unasked list', 'answer'])
+@pytest.mark.parametrize('command', ['cancel', 'record'])
+def test_old_row_after_the_end(desk: Desk, end: str, replay: str, command: str):
+    """An older working row cannot bring a finished order back."""
+    ref = _unanswered(desk, 'open')
+    args = ('record', str(desk.path))
+    if command == 'cancel':
+        desk.run(*args, code=1)
+        args = ('cancel', ref)
+    order = desk.working[0]
+
+    def finish() -> None:
+        desk.status(order, end, 10 if end == 'Filled' else 0)
+
+    def first() -> None:
+        desk.answer()
+        finish()
+
+    if replay == 'answer':
+        # The order ended after the unasked list and before the answer.
+        def connect() -> None:
+            desk.push()
+            finish()
+
+        desk.unasked.side_effect = connect
+    else:
+        desk.unasked.side_effect = None
+        desk.answers = [first, desk.push]
+    _refused(desk, args, 'snapshot changed')
+    assert not desk.cancelled
+
+
+@pytest.mark.parametrize('stage', ['after the positions', 'in the first list'])
+def test_only_a_working_status(desk: Desk, stage: str):
+    """A status that no list confirms is a doubt, although nothing has ended.
+
+    The order traded 3 shares and left without a list row or a final status.
+    """
+    args = _selling(desk, 'reduce')
+    order = desk.working[0]
+    desk.unasked.side_effect = None
+
+    def trade() -> None:
+        desk.working.clear()
+        desk.status(order, 'Submitted', 3)
+
+    def first() -> None:
+        trade()
+        desk.answer()
+
+    if stage == 'after the positions':
+        desk.after_positions.side_effect = trade
+    else:
+        desk.answers = [first, desk.answer]
+    _refused(desk, args, 'snapshot changed')
+
+
+@pytest.mark.parametrize('together', [False, True])
+def test_unasked_row_without_an_answer(desk: Desk, *, together: bool):
+    """A list without the order outweighs an older row that still has it."""
+    args = _beside_own_orders(desk, 'cancel')
+    desk.unasked.side_effect = None
+
+    def first() -> None:
+        desk.push()
+        desk.working.clear()
+        if together:
+            desk.answer()
+
+    desk.answers = [first] if together else [first, desk.answer]
+    _refused(desk, args, 'no unique working order')
+    assert not desk.cancelled
+
+
+@pytest.mark.parametrize('first', ['on connecting', 'after connecting'])
+def test_two_unasked_lists(desk: Desk, first: str):
+    """The second read shows another client's order that two lists had hidden."""
+    args = _beside_own_orders(desk, 'open')
+    other = replace(desk.working[0], clientId=18, permId=80, orderRef='other')
+    desk.contracts[80] = CONTRACT
+    desk.working.append(other)
+    desk.answers = [desk.push]
+    if first == 'after connecting':
+        desk.unasked.side_effect = None
+        desk.answers.append(desk.push)
+    _refused(desk, args, 'snapshot changed')
+
+
+@pytest.mark.parametrize('answer', ['late', 'later'])
+def test_old_answer_after_two_unasked_lists(desk: Desk, answer: str):
+    """Known gap: two unasked lists let an answer from before a change pass as new.
+
+    The markers name no request. The first read takes the unasked lists for its
+    answer, and the second read takes the first answer for its own. The command
+    refuses if the real second answer comes before it sends (`late`). It cancels
+    an order that is gone if that comes after (`later`).
+    """
+    args = _beside_own_orders(desk, 'cancel')
+    old = list(desk.working)
+
+    def first_answer() -> None:
+        desk.rows(old)
+        desk.ib.wrapper.openOrderEnd()
+
+    def second_answer(_wrapper: Any) -> None:
+        desk.answer()
+
+    desk.after_positions.side_effect = desk.working.clear
+    desk.answers = [desk.push, first_answer]
+    if answer == 'late':
+        desk.inject.side_effect = second_answer
+        _refused(desk, args, 'snapshot changed')
+        return
+    desk.run(*args, code=3, writes=1)
+    assert desk.cancelled == [old[0].orderId]
+
+
+@pytest.mark.parametrize('source', ['none', 'live', 'late unasked list'])
+def test_other_row_in_the_last_read(desk: Desk, source: str):
+    """Known gap: a cancel can go to an order that filled during the last read.
+
+    A row that is no part of the answer arrives before the empty answer ends. No
+    fill or final status arrives before sending. A row names no request, so this
+    one passes for a part of the answer. Without it the command refuses.
+    """
+    args = _beside_own_orders(desk, 'cancel')
+    (order,) = desk.working
+
+    def end(_wrapper: Any = None) -> None:
+        desk.ib.wrapper.openOrderEnd()
+
+    def last_answer() -> None:
+        if source == 'live':
+            # The Gateway sends no status and no quantity with it.
+            state = OrderState(status=desk.listed)
+            contract = desk.contracts[order.permId]
+            desk.ib.wrapper.openOrder(order.orderId, contract, order, state)
+        elif source == 'late unasked list':
+            desk.rows([order])
+        desk.working.clear()
+        end()
+
+    desk.answers = [desk.answer, last_answer]
+    if source == 'late unasked list':
+        # Until that list has ended, each read takes two requests. Its own end
+        # comes after the read, and by then it looks like the one allowed marker.
+        desk.inject.reset_mock()
+        desk.inject.side_effect = end
+        desk.unasked.side_effect = None
+        desk.answers = [desk.answer] * 3 + [last_answer]
+    if source == 'none':
+        _refused(desk, args, 'no unique working order')
+        return
+    desk.run(*args, code=3, writes=1)
+    assert desk.cancelled == [order.orderId]
+
+
+@pytest.mark.parametrize('when', ['on connecting', 'before sending'])
+def test_too_many_end_markers(desk: Desk, when: str):
+    """More markers than one unasked list explains disprove the count."""
+
+    def end(_wrapper: Any = None) -> None:
+        desk.ib.wrapper.openOrderEnd()
+
+    def twice() -> None:
+        end()
+        end()
+
+    if when == 'on connecting':
+        desk.unasked.side_effect = twice
+    else:
+        desk.unasked.side_effect = end
+        desk.inject.side_effect = end
+    desk.run('open', str(desk.path), code=1, reason='snapshot changed')
+    desk.inject.side_effect = None
+    desk.unasked.side_effect = end
+    desk.run('open', str(desk.path), writes=1)
+
+
+def _unanswered(desk: Desk, action: str) -> str:
+    """Send a leg that IB takes without a callback. Return its reference."""
+    if action == 'close':
+        desk.filled()
+    desk.reply = ''
+    answer = desk.run(action, str(desk.path), writes=1, code=3)
+    assert (answer['result'], answer['events'], answer['perm_id']) == ('unknown', [], 0)
+    desk.listed = 'PendingSubmit'
+    _work(desk, 901)
+    return answer['ref']
+
+
+def _records(desk: Desk) -> list[dict[str, Any]]:
+    rows = [json.loads(line) for line in desk.journal.read_text().splitlines()]
+    return [row for row in rows if row['event'] == 'record']
+
+
+@pytest.mark.parametrize('action', ['open', 'close'])
+@pytest.mark.parametrize('beside', [False, True])
+@pytest.mark.parametrize('late', [False, True])
+def test_record_beside_own_orders(desk: Desk, action: str, *, beside: bool, late: bool):
+    """Save the permanent id of a leg that works after an unknown reply."""
+    if beside:
+        _select(desk, 'b2', 902)
+        desk.open()
+        _work(desk, 902)
+        _select(desk, 'a1', 901)
+    ref = _unanswered(desk, action)
+    order = desk.placed[-1]
+    if late:
+        desk.unasked.side_effect = None
+        desk.answers = [desk.push, desk.answer]
+    # Exit 1 says that the working leg has no confirmed quantity yet.
+    result = desk.run('record', str(desk.path), code=1)
+    assert not desk.answers
+    assert result['result'] == 'record'
+    *earlier, leg = result['legs']
+    assert (leg['ref'], leg['perm_id'], leg['perm_source']) == (
+        ref,
+        order.permId,
+        'working',
+    )
+    assert not leg['conflict']
+    assert leg['confirmed'] is None
+    assert [row['confirmed'] for row in earlier] == [10] * (action == 'close')
+    assert _records(desk)[-1]['perm_id'] == order.permId
+    desk.unasked.side_effect = desk.push
+    desk.reply = 'Cancelled'
+    assert desk.run('cancel', ref, writes=1)['result'] == 'cancelled'
+    assert desk.cancelled == [order.orderId]
+
+
+@pytest.mark.parametrize('change', ['status', 'order', 'execution', 'completed'])
+@pytest.mark.parametrize('when', ['with the end marker', 'at the clock check'])
+def test_record_refuses_a_change(desk: Desk, change: str, when: str):
+    """Record nothing from lists that changed, then record without the change."""
+    _unanswered(desk, 'close')
+    own = desk.working[0]
+    other = replace(own, clientId=18, orderId=45, permId=80, orderRef='other')
+
+    def update() -> None:
+        wrapper: Any = desk.ib.wrapper
+        if change == 'status':
+            desk.status(own, 'PreSubmitted')
+        elif change == 'order':
+            wrapper.openOrder(45, CONTRACT, other, OrderState(status='Submitted'))
+        elif change == 'completed':
+            wrapper.completedOrder(CONTRACT, other, OrderState(status='Cancelled'))
+        else:
+            _inject(desk, change, wrapper)
+
+    def answer() -> None:
+        desk.answer()
+        update()
+
+    def clock(_zone: object) -> Any:
+        update()
+        return desk.now
+
+    unchanged = desk.clock.now.side_effect
+    if when == 'with the end marker':
+        desk.answers = [answer]
+    else:
+        desk.clock.now.side_effect = clock
+    desk.run('record', str(desk.path), code=1, reason='snapshot changed')
+    assert not desk.answers
+    assert not _records(desk)
+    desk.clock.now.side_effect = unchanged
+    result = desk.run('record', str(desk.path), code=1)
+    assert result['legs'][-1]['perm_source'] == 'working'
+
+
+def test_status_beside_a_late_unasked_list(desk: Desk):
+    """Show another client's order even if the unasked list ends the first request."""
+    _beside_own_orders(desk, 'open')
+    desk.working.append(replace(desk.working[0], clientId=18, permId=80, orderRef='x'))
+    expected = desk.run('status')
+    assert len(expected['orders']) == 2
+    desk.unasked.side_effect = None
+    desk.answers = [desk.push, desk.answer]
+    assert desk.run('status') == expected
+    assert not desk.answers
 
 
 @pytest.mark.parametrize('action', ['open', 'close'])

@@ -23,6 +23,7 @@ lazy from ib_async import (
 )
 
 from quant_trading.instruction_broker.port import OrderEvent, Problem, SessionFault
+from quant_trading.instruction_broker.progress import Progress
 lazy from quant_trading.instruction_broker.port import Source
 
 _PAPER_ACCOUNT = re.compile(r'DU[A-Z]?[0-9]+')
@@ -65,8 +66,13 @@ class Messages:
         self.client_id = client_id
         self.account = account
         self.fault: SessionFault | None = None
-        self.changed = False
         self.finished: set[str] = set()
+        self.updated: set[str] = set()
+        self.order_requests = 0
+        self._order_ends = 0
+        self._other_ends = 1
+        self._extra_list = False
+        self.progress = Progress(client_id)
         self.references: set[str] = set()
         self.completed: list[Trade] = []
         self.fills: list[Fill] = []
@@ -81,6 +87,11 @@ class Messages:
     def invalid(self) -> bool:
         """Tell whether anything has ended the session."""
         return self.fault is not None
+
+    @property
+    def changed(self) -> bool:
+        """Tell whether what was read may be outdated or incomplete."""
+        return bool(self.updated) or self._extra_list or self.progress.doubtful
 
     def _fail(self, fault: SessionFault) -> None:
         """Keep the first cause. What follows it, such as a disconnect, is an effect."""
@@ -137,10 +148,39 @@ class Messages:
         value = self._generics.get((request, tick))
         return source, int(value) if value in {0, 1, 2} else None
 
+    def ask(self, section: str) -> None:
+        """Expect a new answer. Its rows are not updates of an earlier one."""
+        self.finished.discard(section)
+        self.updated.discard(section)
+        if section == 'positions':
+            self.progress.positions_requested = True
+
+    def ask_orders(self) -> None:
+        """Expect a list of every client's orders, which can take two requests.
+
+        Unasked, the Gateway sends this client's orders after connecting, with an
+        end marker. That marker names no request, so a late one looks like the end
+        of the answer. The list is taken as complete after more markers than the
+        earlier requests and one unasked list can account for. Nothing in the
+        protocol confirms that there is only one.
+        """
+        self.ask('orders')
+        self.progress.start()
+        self.updates.clear()
+        self._other_ends = self.order_requests + 1
+
+    def _orders_end(self) -> None:
+        self._order_ends += 1
+        self.progress.end()
+        # More than one marker came unasked, so counting them proves nothing.
+        self._extra_list |= self._order_ends > self.order_requests + 1
+        if self._order_ends > self._other_ends:
+            self.finished.add('orders')
+
     def _update(self, section: str) -> None:
         # End callbacks can share a network packet with the next live update.
         if section in self.finished:
-            self.changed = True
+            self.updated.add(section)
 
     def _watch(self, ib: IB, stack: ExitStack) -> None:
         wrapper = ib.wrapper
@@ -173,6 +213,9 @@ class Messages:
             self.check(order.account)
             self.references.add(order.orderRef)
             self._update('completed')
+            self.progress.past(
+                (order.clientId, order.orderId, order.permId), order.filledQuantity
+            )
             raw = state.completedStatus or state.status
             status = OrderStatus.terminalFromCompleted(raw) or raw
             self.completed.append(Trade(contract, order, OrderStatus(status=status)))
@@ -186,6 +229,7 @@ class Messages:
             self.check(row.acctNumber)
             self.references.add(row.orderRef)
             self._update('executions')
+            self.progress.past((row.clientId, row.orderId, row.permId), row.cumQty)
             # The library reuses the first fill for a repeated execution id.
             wrapper_exec(reqId, contract, row)
             fill = wrapper.fills[row.execId]
@@ -204,7 +248,7 @@ class Messages:
         self._watch_accounts(watch, position)
         watch('completedOrder', completed)
         watch('positionEnd', lambda: self.finished.add('positions'))
-        watch('openOrderEnd', lambda: self.finished.add('orders'))
+        watch('openOrderEnd', self._orders_end)
         watch('completedOrdersEnd', lambda: self.finished.add('completed'))
         watch('execDetailsEnd', execution_end)
 
@@ -257,6 +301,12 @@ class Messages:
             self.check(order.account)
             self.references.add(order.orderRef)
             self._update('orders')
+            if 'orders' in self.finished:
+                # Outside a read, a row could stand in for one the next list lacks.
+                self.progress.moved = True
+            self.progress.row(
+                (order.clientId, orderId, order.permId), orderState.status
+            )
             if order.clientId == self.client_id:
                 self.own_ids.add(orderId)
             self.updates.append(
@@ -306,6 +356,7 @@ class Messages:
                 mktCapPrice,
             )
             self._update('orders')
+            self.progress.status((clientId, orderId, permId), status, filled)
             if clientId == self.client_id:
                 self.own_ids.add(orderId)
             self.updates.append(OrderStatus(*values))
